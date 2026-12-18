@@ -696,7 +696,7 @@ describe("M4 executeTurn integration (R3 + R4 + R5 + draftStreamer + group statu
 		expect(finalText).toContain("<footer>Gemini 4 Hydrogen · 12.4k tok · 52.2k/512k (10.2%)</footer>");
 	});
 
-	test("merges metrics into existing <footer>, ignores <footer> inside code fences, and adds /compact at >=80% of 512k", async () => {
+	test("always appends metrics <footer> as the final line below agent footer and buttons", async () => {
 		const dup = setupTurnHarness({
 			modelLabel: "Gemini 4 Hydrogen",
 			cacheUsage: { used: 52_200, size: 1_000_000 },
@@ -717,9 +717,10 @@ describe("M4 executeTurn integration (R3 + R4 + R5 + draftStreamer + group statu
 				(dupSend?.payload.rich_message as { markdown?: string } | undefined)?.markdown ??
 				"",
 		);
-		expect(dupText.match(/<footer/gi)?.length).toBe(1);
-		expect(dupText).toContain(
-			"<footer>Already here · Gemini 4 Hydrogen · 8.1k tok · 52.2k/512k (10.2%)</footer>",
+		expect(dupText.match(/<footer/gi)?.length).toBe(2);
+		expect(dupText).toContain("<footer>Already here</footer>");
+		expect(dupText.endsWith("<footer>Gemini 4 Hydrogen · 8.1k tok · 52.2k/512k (10.2%)</footer>")).toBe(
+			true,
 		);
 
 		const fenced = setupTurnHarness({
@@ -746,7 +747,7 @@ describe("M4 executeTurn integration (R3 + R4 + R5 + draftStreamer + group statu
 				"",
 		);
 		const realFooter = "<footer>Model &lt;A&amp;B&gt; · 2.5k tok · 420k/512k (82%) · /compact</footer>";
-		expect(fencedText).toContain(realFooter);
-		expect(fencedText.indexOf(realFooter)).toBeLessThan(fencedText.indexOf('<tg-button type="url"'));
+		expect(fencedText.endsWith(realFooter)).toBe(true);
+		expect(fencedText.indexOf(realFooter)).toBeGreaterThan(fencedText.indexOf('<tg-button type="url"'));
 	});
 });

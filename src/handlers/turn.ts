@@ -685,50 +685,8 @@ async function executeTurn(
 				: undefined,
 		].filter((p): p is string => Boolean(p));
 		if (metaParts.length > 0) {
-			const metaText = metaParts.map(escapeHtml).join(" · ");
-			const footerTag = `<footer>${metaText}</footer>`;
-			// Locate the last <footer>...</footer> outside fenced and inline code blocks.
-			const codeMaskRanges: Array<[number, number]> = [];
-			for (const m of finalMarkdown.matchAll(/(^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n\2(?=\n|$)/g)) {
-				codeMaskRanges.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
-			}
-			for (const m of finalMarkdown.matchAll(/`[^`\r\n]+`/g)) {
-				const start = m.index ?? 0;
-				const end = start + m[0].length;
-				if (!codeMaskRanges.some(([cs, ce]) => start >= cs && end <= ce)) {
-					codeMaskRanges.push([start, end]);
-				}
-			}
-			const isInsideCode = (pos: number): boolean =>
-				codeMaskRanges.some(([cs, ce]) => pos >= cs && pos < ce);
-			let lastFooterMatch: { start: number; end: number; inner: string } | undefined;
-			for (const m of finalMarkdown.matchAll(/<footer\b[^>]*>([\s\S]*?)<\/footer>/gi)) {
-				const start = m.index ?? 0;
-				if (!isInsideCode(start)) {
-					lastFooterMatch = { start, end: start + m[0].length, inner: (m[1] ?? "").trim() };
-				}
-			}
-			if (lastFooterMatch) {
-				const alreadyHasMeta =
-					lastFooterMatch.inner.includes(metaText) ||
-					(ctxUsage !== undefined && lastFooterMatch.inner.includes(ctxUsage.ratioText));
-				if (!alreadyHasMeta) {
-					const merged = lastFooterMatch.inner
-						? `<footer>${lastFooterMatch.inner} · ${metaText}</footer>`
-						: footerTag;
-					finalMarkdown = `${finalMarkdown.slice(0, lastFooterMatch.start)}${merged}${finalMarkdown.slice(lastFooterMatch.end)}`;
-				}
-			} else {
-				const trailingButtonsMatch = finalMarkdown.match(
-					/(\n+(?:<tg-button-row\b[^>]*>[\s\S]*?<\/tg-button-row>\s*)+)$/,
-				);
-				if (trailingButtonsMatch) {
-					const idx = finalMarkdown.length - trailingButtonsMatch[1]!.length;
-					finalMarkdown = `${finalMarkdown.slice(0, idx)}\n\n${footerTag}\n\n${trailingButtonsMatch[1]!.trimStart()}`;
-				} else {
-					finalMarkdown = `${finalMarkdown}\n\n${footerTag}`;
-				}
-			}
+			const footerTag = `<footer>${metaParts.map(escapeHtml).join(" · ")}</footer>`;
+			finalMarkdown = `${finalMarkdown.trimEnd()}\n\n${footerTag}`;
 		}
 
 		if (groupStatusMsgId) {
