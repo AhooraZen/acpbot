@@ -93,6 +93,31 @@ function summarizeArgs(args: unknown): string {
 	return "";
 }
 
+/** Format model display name with effort level when the model exposes a thought_level option. */
+export function formatModelWithEffort(
+	cache: ReturnType<BotDeps["acp"]["getSessionCache"]>,
+	fallbackModelId?: string | null,
+): string | undefined {
+	const modelOpt = cache?.configOptions.find((o) => o.id === "model");
+	const modelName =
+		modelOpt?.options.find((o) => o.value === modelOpt.currentValue)?.name ??
+		cache?.models?.currentModelId ??
+		fallbackModelId ??
+		undefined;
+	if (!modelName) return undefined;
+	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
+	if (!effortOpt || effortOpt.options.length === 0 || !effortOpt.currentValue) {
+		return modelName;
+	}
+	const effortLabel =
+		effortOpt.options.find((o) => o.value === effortOpt.currentValue)?.name ??
+		effortOpt.currentValue;
+	const trimmed = effortLabel.trim();
+	if (!trimmed || trimmed.toLowerCase() === "default") return modelName;
+	if (modelName.toLowerCase().includes(trimmed.toLowerCase())) return modelName;
+	return `${modelName} ${trimmed}`;
+}
+
 const EFFORT_FALLBACK_LADDER = ["xhigh", "high", "medium", "low"] as const;
 
 export async function applyThoughtLevelWithFallback(
@@ -669,11 +694,7 @@ async function executeTurn(
 		}
 
 		const cache = deps.acp.getSessionCache(sessionId);
-		const modelOpt = cache?.configOptions.find((o) => o.id === "model");
-		const modelName =
-			modelOpt?.options.find((o) => o.value === modelOpt.currentValue)?.name ??
-			cache?.models?.currentModelId ??
-			session.record.modelId;
+		const modelName = formatModelWithEffort(cache, session.record.modelId);
 		const ctxUsage = cache?.usage ? resolveContextUsage(cache.usage) : undefined;
 		const metaParts = [
 			modelName,

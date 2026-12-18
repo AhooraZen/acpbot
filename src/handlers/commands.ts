@@ -3,7 +3,7 @@ import { join, relative, resolve, sep } from "node:path";
 import type { Bot, Context } from "grammy";
 import type { Message } from "grammy/types";
 import type { AcpSessionSummary } from "../acp/types";
-import { fetchAgyEnvironment, fetchAgyUsage, resolveContextUsage } from "../acp/usage";
+import { formatTokenCount, fetchAgyEnvironment, fetchAgyUsage, resolveContextUsage } from "../acp/usage";
 import { dispatchRichEdit, dispatchRichReply } from "../telegram/commands/rich-reply";
 import { chatKey } from "../store";
 import {
@@ -38,6 +38,7 @@ export const BOT_MENU_COMMANDS = [
 	{ command: "send", description: "Send a local file to Telegram" },
 	{ command: "fork", description: "Fork current session" },
 	{ command: "status", description: "Session & context status" },
+	{ command: "compact", description: "Compact session context" },
 	{ command: "env", description: "MCP servers, plugins & runtime env" },
 	{ command: "commands", description: "List Antigravity slash commands & skills" },
 	{ command: "stop", description: "Cancel active turn" },
@@ -61,6 +62,7 @@ export const BUILTIN_BOT_COMMANDS = new Set<string>([
 	"ls",
 	"send",
 	"status",
+	"compact",
 	"env",
 	"commands",
 	"stop",
@@ -213,8 +215,16 @@ async function buildDashboardView(
 		"default";
 	const modeLabel = cache?.modes?.currentModeId ?? rec.modeId ?? "default";
 
-	const ctxUsage = resolveContextUsage(cache?.usage);
-	const bar = renderProgressBar(ctxUsage.limit > 0 ? Math.min(1, ctxUsage.used / ctxUsage.limit) : 0, 10);
+	const hasLiveUsage = Boolean(cache?.usage);
+	const ctxUsage = hasLiveUsage ? resolveContextUsage(cache?.usage) : undefined;
+	const bar = ctxUsage
+		? renderProgressBar(ctxUsage.limit > 0 ? Math.min(1, ctxUsage.used / ctxUsage.limit) : 0, 10)
+		: "";
+	const contextCell = ctxUsage
+		? `\`${bar}\` ${ctxUsage.ratioText} (${ctxUsage.pctText})`
+		: rec.sessionId
+			? "_unknown (syncs after next turn)_"
+			: "_0/512k (new session)_";
 
 	const sidShort = rec.sessionId ? `\`${rec.sessionId.slice(0, 8)}\`` : "_auto on prompt_";
 	const title = cache?.title ?? rec.title;
@@ -239,7 +249,7 @@ async function buildDashboardView(
 		["Model", `\`${escapeCell(modelLabel)}\``],
 		["Effort", `\`${escapeCell(effortLabel)}\``],
 		["Mode", `\`${escapeCell(modeLabel)}\``],
-		["Context", `\`${bar}\` ${ctxUsage.ratioText} (${ctxUsage.pctText})`],
+		["Context", contextCell],
 		[
 			"ACP",
 			deps.acp.pid ? `PID \`${deps.acp.pid}\` (${formatDurationUptime(deps.acp.uptimeMs)})` : "standby",
@@ -263,6 +273,7 @@ async function buildDashboardView(
 		],
 		[
 			{ text: "Usage", data: "menu:usage", style: "primary" },
+			{ text: "Compact", data: "menu:compact" },
 			{ text: "Sessions", data: "sess:page:0" },
 			{ text: "New Session", data: "sess:new", style: "success" },
 		],
@@ -755,29 +766,164 @@ export async function handleStopCommand(ctx: Context, deps: BotDeps): Promise<vo
 	await dispatchRichReply(ctx, note, { noCollapse: true, replyToCaller: true });
 }
 
+function buildStartView(): { md: string } {
+	const md = [
+		"## Antigravity ACP",
+		"",
+		"Telegram bridge for Antigravity sessions with live draft streaming, native Rich Messages, and interactive approvals.",
+		"",
+		"<details open><summary>Commands &amp; Capabilities</summary>",
+		"",
+		"- `/status` — live session, model, effort & 512k context usage",
+		"- `/compact` — compact active session context",
+		"- `/usage` — account quota limits & reset timers",
+		"- `/new [cwd]` — new session (optional directory)",
+		"- `/sessions [page|query]` — browse, search & resume sessions",
+		"- `/resume <id-prefix>` · `/fork` — resume or fork session",
+		"- `/model` · `/effort` · `/mode` — switch model, thinking, mode",
+		"- `/cwd [path]` (`cd`) · `/add_dir <path>` · `/dirs [clear]` — workspace dirs",
+		"- `/ls [subpath]` · `/send <path> [caption]` — browse & send local files",
+		"- `/env` · `/commands` — MCPs, plugins & Antigravity slash commands",
+		"- `/stop` — cancel active turn",
+		"- Send photos, voice, audio, video, docs, or albums directly; any other `/slash` forwards to Antigravity.",
+		"",
+		"</details>",
+		"",
+		renderButtonRows([
+			[
+				{ text: "Status", data: "menu:status", style: "primary" },
+				{ text: "Usage", data: "menu:usage" },
+				{ text: "Sessions", data: "sess:page:0" },
+			],
+			[
+				{ text: "Model", data: "menu:model" },
+				{ text: "New Session", data: "sess:new", style: "success" },
+			],
+		]),
+	].join("\n");
+	return { md };
+}
+
+/** Run Antigravity `/compact` with a native thinking indicator and report context change. */
+export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise<void> {
+	const chatId = ctx.chat?.id;
+	if (!chatId) return;
+	const threadId = getThreadId(ctx);
+	const userId = ctx.from?.id;
+
+	if (getActiveTurn(chatId, userId)) {
+		await dispatchRichReply(ctx, "A turn is currently running. Wait for it to finish or send `/stop` first.", {
+			noCollapse: true,
+			replyToCaller: true,
+		});
+		return;
+	}
+
+	const session = await ensureChatSession(deps, chatId, threadId);
+	const beforeRaw = deps.acp.getSessionCache(session.sessionId)?.usage;
+	const beforeCtx = beforeRaw ? resolveContextUsage(beforeRaw) : undefined;
+
+	const isPrivate = ctx.chat?.type === "private";
+	const draftId = isPrivate ? (Date.now() & 0x7fffffff) || 1 : 0;
+	let statusMsgId: number | undefined;
+	if (isPrivate) {
+		try {
+			await (ctx.api as unknown as { raw: { sendRichMessageDraft: (p: Record<string, unknown>) => Promise<unknown> } }).raw.sendRichMessageDraft({
+				chat_id: chatId,
+				draft_id: draftId,
+				...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+				rich_message: { markdown: "<tg-thinking>Compacting session context...</tg-thinking>" },
+			});
+		} catch {
+			// Fall back to regular status message below.
+		}
+	} else {
+		const sent = await ctx.api
+			.sendMessage(chatId, "Compacting session context...", {
+				...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+			})
+			.catch(() => undefined);
+		statusMsgId = sent?.message_id;
+	}
+
+	let latestUsage = beforeRaw;
+	let replyText = "";
+	const unsubscribe = deps.acp.onSessionUpdate(session.sessionId, (update) => {
+		if (update.sessionUpdate === "usage_update") {
+			latestUsage = { used: update.used, size: update.size };
+		} else if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && update.content.text) {
+			replyText += update.content.text;
+		}
+	});
+
+	let promptUsageTotal = 0;
+	try {
+		const res = await deps.acp.prompt(session.sessionId, [{ type: "text", text: "/compact" }]);
+		promptUsageTotal = res.usage?.totalTokens ?? 0;
+	} catch (err) {
+		if (statusMsgId) {
+			await ctx.api.deleteMessage(chatId, statusMsgId).catch(() => {});
+		}
+		await dispatchRichReply(ctx, `**Compact failed:** \`${cleanErrorMessage(err)}\``, {
+			noCollapse: true,
+			replyToCaller: true,
+		});
+		return;
+	} finally {
+		unsubscribe();
+		if (statusMsgId) {
+			await ctx.api.deleteMessage(chatId, statusMsgId).catch(() => {});
+		}
+	}
+
+	const afterRaw = deps.acp.getSessionCache(session.sessionId)?.usage ?? latestUsage;
+	const afterCtx = afterRaw ? resolveContextUsage(afterRaw) : undefined;
+	const cleanReply = replyText.trim();
+	const meaningfulReply =
+		cleanReply && !/command produced no output|no output/i.test(cleanReply) ? cleanReply : "";
+
+	const rows: string[] = [];
+	if (beforeCtx) rows.push(`| **Before** | ${beforeCtx.ratioText} (${beforeCtx.pctText}) |`);
+	if (afterCtx) rows.push(`| **After** | ${afterCtx.ratioText} (${afterCtx.pctText}) |`);
+	if (beforeCtx && afterCtx && beforeCtx.used > afterCtx.used) {
+		const saved = beforeCtx.used - afterCtx.used;
+		rows.push(`| **Saved** | ${formatTokenCount(saved)} tok |`);
+	}
+	if (!beforeCtx && !afterCtx && promptUsageTotal > 0) {
+		rows.push(`| **Reported** | ${formatTokenCount(promptUsageTotal)} tok |`);
+	}
+
+	const body =
+		rows.length > 0
+			? ["| Metric | Value |", "|:-------|:------|", ...rows].join("\n")
+			: "_Context compaction completed. Live context count will sync on the next turn._";
+
+	const md = [
+		"### Context Compacted",
+		"",
+		body,
+		...(meaningfulReply ? ["", meaningfulReply] : []),
+		"",
+		renderButtonRows([
+			[
+				{ text: "Status", data: "menu:status", style: "primary" },
+				{ text: "Usage", data: "menu:usage" },
+			],
+		]),
+	].join("\n");
+
+	await dispatchRichReply(ctx, md, { noCollapse: true });
+}
+
 /** Register all bot commands, inline menu callbacks, and Antigravity slash pass-through. */
 export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 	bot.command(["start", "help"], async (ctx) => {
-		const chatId = ctx.chat.id;
-		const threadId = getThreadId(ctx);
-		const helpSection = [
-			"<details><summary>Commands &amp; Capabilities</summary>",
-			"",
-			"- `/usage` — account quota limits & reset timers",
-			"- `/new [cwd]` — new session (optional directory)",
-			"- `/sessions [page|query]` — browse, search & resume sessions",
-			"- `/resume <id-prefix>` · `/fork` — resume or fork session",
-			"- `/model` · `/effort` · `/mode` — switch model, thinking, mode",
-			"- `/cwd [path]` (`cd`) · `/add_dir <path>` · `/dirs [clear]` — workspace dirs",
-			"- `/ls [subpath]` · `/send <path> [caption]` — browse & send local files",
-			"- `/env` · `/commands` · `/status` — MCPs, plugins, commands & session state",
-			"- `/stop` — cancel active turn",
-			"- Send photos, voice, audio, video, docs, or albums directly; any other `/slash` forwards to Antigravity.",
-			"",
-			"</details>",
-		].join("\n");
-		const dash = await buildDashboardView(deps, chatId, threadId, helpSection);
-		await dispatchRichReply(ctx, dash.md, { noCollapse: true });
+		const view = buildStartView();
+		await dispatchRichReply(ctx, view.md, { noCollapse: true });
+	});
+
+	bot.command("compact", async (ctx) => {
+		await handleCompactCommand(ctx, deps);
 	});
 
 	bot.command("status", async (ctx) => {
@@ -1095,6 +1241,11 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				await ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildUsageView(deps);
 				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				return;
+			}
+			if (data === "menu:compact") {
+				await ctx.answerCallbackQuery({ text: "Compacting context..." }).catch(() => {});
+				await handleCompactCommand(ctx, deps);
 				return;
 			}
 			if (data === "menu:env") {
