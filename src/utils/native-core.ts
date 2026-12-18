@@ -864,24 +864,41 @@ export function sanitizeMarkdownLinksNative(markdown: string): string {
 	return callFormatterUnaryString((s) => s.fast_sanitize_markdown_links, markdown);
 }
 
-const MD_LINK_URL_STRIP_RE = /\[([^\]]+)\]\([^)]+\)/g;
+const MD_LINK_URL_STRIP_RE = /(!?\[([^\]]+)\]\(([^)]+)\))/g;
+const TG_TIME_MD_RE = /!\[[^\]]*\]\(tg:\/\/time\?[^)\s]+\)/g;
 const STRIP_TG_BTN_ROW_RE = /<tg-button-row\b[^>]*>[\s\S]*?<\/tg-button-row>/gi;
 const STRIP_TG_BTN_RE = /<tg-button(?:\s[^>]*)?>[\s\S]*?<\/tg-button>/gi;
 
 export function stripMarkdownLinkUrlsNative(markdown: string): string {
 	if (!markdown || !markdown.includes("](")) return markdown || "";
+	const stashedTimeTags: string[] = [];
+	const input = markdown.includes("tg://time?")
+		? markdown.replace(TG_TIME_MD_RE, (m) => {
+				const idx = stashedTimeTags.push(m) - 1;
+				return `\u0000TG_TIME_${idx}\u0000`;
+			})
+		: markdown;
+	let out: string | undefined;
 	const ffi = loadUnifiedFfi();
 	const fn = ffi?.symbols?.fast_strip_markdown_link_urls;
 	if (typeof fn === "function") {
 		try {
-			const { ptrVal, len, _keepAlive } = encodeArgSafe(markdown);
+			const { ptrVal, len, _keepAlive } = encodeArgSafe(input);
 			sharedOutLenBuf[0] = 0n;
 			const resPtr = fn(ptrVal, len, sharedOutLenPtr);
 			keepAlive(_keepAlive, sharedOutLenBuf);
-			return readScratchStringOrUnchanged(resPtr, markdown);
+			out = readScratchStringOrUnchanged(resPtr, input);
 		} catch {}
 	}
-	return markdown.replace(MD_LINK_URL_STRIP_RE, "$1");
+	if (out === undefined) {
+		out = input.replace(MD_LINK_URL_STRIP_RE, (match, _full, label, url) =>
+			String(url).startsWith("tg://time?") ? match : String(label),
+		);
+	}
+	if (stashedTimeTags.length > 0) {
+		out = out.replace(/\u0000TG_TIME_(\d+)\u0000/g, (_m, i) => stashedTimeTags[Number(i)] ?? "");
+	}
+	return out;
 }
 
 export function sanitizeNativeCopyButtonsNative(text: string): string {

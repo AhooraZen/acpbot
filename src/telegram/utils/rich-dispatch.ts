@@ -516,10 +516,14 @@ export async function sendRichMessage(
 				typeof err === "object" &&
 				typeof (err as { parameters?: { retry_after?: unknown } }).parameters?.retry_after ===
 					"number";
+			const nestedErr =
+				err && typeof err === "object" ? (err as { error?: unknown }).error : undefined;
+			const nestedErrMsg = nestedErr instanceof Error ? nestedErr.message : nestedErr ? String(nestedErr) : "";
 			const isUnknownDeliveryError =
 				(typeof errCode === "number" && errCode >= 500 && errCode < 600) ||
 				(err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
-				UNKNOWN_DELIVERY_RE.test(errMsg);
+				UNKNOWN_DELIVERY_RE.test(errMsg) ||
+				(nestedErrMsg.length > 0 && UNKNOWN_DELIVERY_RE.test(nestedErrMsg));
 			const isTerminalOrRateLimitError =
 				errCode === 429 ||
 				errCode === 403 ||
@@ -758,10 +762,14 @@ export async function editRichMessage(
 				typeof err === "object" &&
 				typeof (err as { parameters?: { retry_after?: unknown } }).parameters?.retry_after ===
 					"number";
+			const nestedErr =
+				err && typeof err === "object" ? (err as { error?: unknown }).error : undefined;
+			const nestedErrMsg = nestedErr instanceof Error ? nestedErr.message : nestedErr ? String(nestedErr) : "";
 			const isUnknownDeliveryError =
 				(typeof errCode === "number" && errCode >= 500 && errCode < 600) ||
 				(err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
-				UNKNOWN_DELIVERY_RE.test(errMsg);
+				UNKNOWN_DELIVERY_RE.test(errMsg) ||
+				(nestedErrMsg.length > 0 && UNKNOWN_DELIVERY_RE.test(nestedErrMsg));
 			const isTerminalOrRateLimitError =
 				errCode === 429 ||
 				errCode === 403 ||

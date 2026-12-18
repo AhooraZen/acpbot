@@ -130,7 +130,7 @@ function formatIsoTimestampTag(iso?: string): string {
 	if (!Number.isFinite(ms)) return "-";
 	const unix = Math.floor(ms / 1000);
 	const fallback = iso.slice(0, 16).replace("T", " ");
-	return `![${fallback}](tg://time?unix=${unix}&format=r)`;
+	return `<tg-time unix="${unix}" format="r">${fallback}</tg-time>`;
 }
 
 function formatBytesHuman(bytes: number): string {
@@ -499,7 +499,7 @@ async function buildUsageView(deps: BotDeps) {
 		table,
 		...(detailsBlock ? ["", detailsBlock] : []),
 		"",
-		"<footer>Google Antigravity Quota · 5-hour & weekly pools</footer>",
+		"<footer>Google Antigravity Quota · 5-hour &amp; weekly pools</footer>",
 		"",
 		buttons,
 	].join("\n");

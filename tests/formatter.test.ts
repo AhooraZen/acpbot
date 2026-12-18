@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { renderMiraThinkingText, renderToolStatusTable } from "../src/telegram/utils/formatter/cards";
 import { extractRichAndCopyButtonsAsInlineKeyboard } from "../src/telegram/utils/formatter/code-parser";
-import { formatSmartTelegramRichMarkdown } from "../src/telegram/utils/formatter/rich-markdown";
+import {
+	formatSmartTelegramRichMarkdown,
+	stripMarkdownLinkUrls,
+} from "../src/telegram/utils/formatter/rich-markdown";
 import { repairUnclosedMarkdown } from "../src/telegram/utils/formatter/splitter";
 import { shouldUseRichMessage } from "../src/telegram/utils/rich-dispatch";
 import { extractTelegramQuote } from "../src/telegram/utils/quote";
@@ -79,5 +82,16 @@ describe("native formatter and rich dispatch helpers", () => {
 		expect(formatted).toContain("E = mc^2");
 		const repaired = repairUnclosedMarkdown("```ts\nconst x = 1");
 		expect(repaired).toContain("```");
+	});
+
+	test("preserves tg://time markdown and <tg-time> tags when stripping link URLs", () => {
+		const md =
+			"Reset: ![2026-12-23 05:14](tg://time?unix=1797990282&format=r) · [docs](https://example.com)";
+		expect(stripMarkdownLinkUrls(md)).toBe(
+			"Reset: ![2026-12-23 05:14](tg://time?unix=1797990282&format=r) · docs",
+		);
+		const tag = 'Reset: <tg-time unix="1797990282" format="r">2026-12-23 05:14</tg-time>';
+		expect(stripMarkdownLinkUrls(tag)).toBe(tag);
+		expect(shouldUseRichMessage(tag)).toBe(true);
 	});
 });
