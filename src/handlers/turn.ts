@@ -668,28 +668,57 @@ async function executeTurn(
 			finalMarkdown = `${finalMarkdown}\n\n${toolSection}`;
 		}
 
-		const nonCodeMd = finalMarkdown
-			.replace(/(^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n\2(?=\n|$)/g, "$1")
-			.replace(/`[^`\r\n]+`/g, "");
-		if (!/<footer[\s>]/i.test(nonCodeMd)) {
-			const cache = deps.acp.getSessionCache(sessionId);
-			const modelOpt = cache?.configOptions.find((o) => o.id === "model");
-			const modelName =
-				modelOpt?.options.find((o) => o.value === modelOpt.currentValue)?.name ??
-				cache?.models?.currentModelId ??
-				session.record.modelId;
-			const ctxUsage = cache?.usage ? resolveContextUsage(cache.usage) : undefined;
-			const metaParts = [
-				modelName,
-				turnTokens > 0 ? `${formatTokenCount(turnTokens)} tok` : undefined,
-				ctxUsage
-					? ctxUsage.pct >= 80
-						? `${ctxUsage.pctText} (${ctxUsage.ratioText}) · /compact`
-						: `${ctxUsage.pctText} (${ctxUsage.ratioText})`
-					: undefined,
-			].filter((p): p is string => Boolean(p));
-			if (metaParts.length > 0) {
-				const footerTag = `<footer>${metaParts.map(escapeHtml).join(" · ")}</footer>`;
+		const cache = deps.acp.getSessionCache(sessionId);
+		const modelOpt = cache?.configOptions.find((o) => o.id === "model");
+		const modelName =
+			modelOpt?.options.find((o) => o.value === modelOpt.currentValue)?.name ??
+			cache?.models?.currentModelId ??
+			session.record.modelId;
+		const ctxUsage = cache?.usage ? resolveContextUsage(cache.usage) : undefined;
+		const metaParts = [
+			modelName,
+			turnTokens > 0 ? `${formatTokenCount(turnTokens)} tok` : undefined,
+			ctxUsage
+				? ctxUsage.pct >= 80
+					? `${ctxUsage.ratioText} (${ctxUsage.pctText}) · /compact`
+					: `${ctxUsage.ratioText} (${ctxUsage.pctText})`
+				: undefined,
+		].filter((p): p is string => Boolean(p));
+		if (metaParts.length > 0) {
+			const metaText = metaParts.map(escapeHtml).join(" · ");
+			const footerTag = `<footer>${metaText}</footer>`;
+			// Locate the last <footer>...</footer> outside fenced and inline code blocks.
+			const codeMaskRanges: Array<[number, number]> = [];
+			for (const m of finalMarkdown.matchAll(/(^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n\2(?=\n|$)/g)) {
+				codeMaskRanges.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
+			}
+			for (const m of finalMarkdown.matchAll(/`[^`\r\n]+`/g)) {
+				const start = m.index ?? 0;
+				const end = start + m[0].length;
+				if (!codeMaskRanges.some(([cs, ce]) => start >= cs && end <= ce)) {
+					codeMaskRanges.push([start, end]);
+				}
+			}
+			const isInsideCode = (pos: number): boolean =>
+				codeMaskRanges.some(([cs, ce]) => pos >= cs && pos < ce);
+			let lastFooterMatch: { start: number; end: number; inner: string } | undefined;
+			for (const m of finalMarkdown.matchAll(/<footer\b[^>]*>([\s\S]*?)<\/footer>/gi)) {
+				const start = m.index ?? 0;
+				if (!isInsideCode(start)) {
+					lastFooterMatch = { start, end: start + m[0].length, inner: (m[1] ?? "").trim() };
+				}
+			}
+			if (lastFooterMatch) {
+				const alreadyHasMeta =
+					lastFooterMatch.inner.includes(metaText) ||
+					(ctxUsage !== undefined && lastFooterMatch.inner.includes(ctxUsage.ratioText));
+				if (!alreadyHasMeta) {
+					const merged = lastFooterMatch.inner
+						? `<footer>${lastFooterMatch.inner} · ${metaText}</footer>`
+						: footerTag;
+					finalMarkdown = `${finalMarkdown.slice(0, lastFooterMatch.start)}${merged}${finalMarkdown.slice(lastFooterMatch.end)}`;
+				}
+			} else {
 				const trailingButtonsMatch = finalMarkdown.match(
 					/(\n+(?:<tg-button-row\b[^>]*>[\s\S]*?<\/tg-button-row>\s*)+)$/,
 				);

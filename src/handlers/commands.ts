@@ -239,7 +239,7 @@ async function buildDashboardView(
 		["Model", `\`${escapeCell(modelLabel)}\``],
 		["Effort", `\`${escapeCell(effortLabel)}\``],
 		["Mode", `\`${escapeCell(modeLabel)}\``],
-		["Context", `\`${bar}\` ${ctxUsage.pctText} (${ctxUsage.ratioText})`],
+		["Context", `\`${bar}\` ${ctxUsage.ratioText} (${ctxUsage.pctText})`],
 		[
 			"ACP",
 			deps.acp.pid ? `PID \`${deps.acp.pid}\` (${formatDurationUptime(deps.acp.uptimeMs)})` : "standby",
