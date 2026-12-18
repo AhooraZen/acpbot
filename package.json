@@ -1,0 +1,25 @@
+{
+	"name": "acpbot",
+	"version": "0.1.0",
+	"description": "Full Antigravity environment Telegram bot over ACP (Agent Client Protocol)",
+	"main": "src/index.ts",
+	"type": "module",
+	"scripts": {
+		"start": "bun run src/index.ts",
+		"dev": "bun run --watch src/index.ts",
+		"typecheck": "bunx tsc --noEmit",
+		"test": "bun test --timeout 30000"
+	},
+	"dependencies": {
+		"@grammyjs/runner": "^2.0.3",
+		"grammy": "^1.46.0",
+		"zod": "^4.6.5"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.4.4",
+		"typescript": "^5.7.2"
+	},
+	"engines": {
+		"bun": ">=1.4.4"
+	}
+}

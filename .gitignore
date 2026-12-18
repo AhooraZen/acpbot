@@ -1,0 +1,33 @@
+# Dependencies & build output
+node_modules/
+dist/
+.tsbuildinfo
+*.tsbuildinfo
+
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Runtime data, databases & uploads
+data/
+.acpbot-uploads/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.pid
+
+# Logs & temporary files
+*.log
+acpbot.log
+*.tmp
+*.swp
+*~
+.DS_Store
+
+# Optional compiled native core (falls back to TypeScript)
+bin/*.so
+bin/*.dylib
+bin/*.dll
