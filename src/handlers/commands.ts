@@ -882,16 +882,25 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 	const meaningfulReply =
 		cleanReply && !/command produced no output|no output/i.test(cleanReply) ? cleanReply : "";
 
+	const shrunk = Boolean(beforeCtx && afterCtx && afterCtx.used < beforeCtx.used);
 	const rows: string[] = [];
 	if (beforeCtx) rows.push(`| **Before** | ${beforeCtx.ratioText} (${beforeCtx.pctText}) |`);
-	if (afterCtx) rows.push(`| **After** | ${afterCtx.ratioText} (${afterCtx.pctText}) |`);
-	if (beforeCtx && afterCtx && beforeCtx.used > afterCtx.used) {
+	if (shrunk && beforeCtx && afterCtx) {
 		const saved = beforeCtx.used - afterCtx.used;
+		rows.push(`| **After** | ${afterCtx.ratioText} (${afterCtx.pctText}) |`);
 		rows.push(`| **Saved** | ${formatTokenCount(saved)} tok |`);
-	}
-	if (!beforeCtx && !afterCtx && promptUsageTotal > 0) {
+	} else if (beforeCtx) {
+		rows.push("| **After** | _syncs on next turn_ |");
+	} else if (afterCtx) {
+		rows.push(`| **After** | ${afterCtx.ratioText} (${afterCtx.pctText}) |`);
+	} else if (promptUsageTotal > 0) {
 		rows.push(`| **Reported** | ${formatTokenCount(promptUsageTotal)} tok |`);
 	}
+
+	const note =
+		beforeCtx && !shrunk
+			? "_Note: Antigravity emits the new post-compaction context size on the next turn (the update during `/compact` includes the summarization pass itself)._"
+			: "";
 
 	const body =
 		rows.length > 0
@@ -902,6 +911,7 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 		"### Context Compacted",
 		"",
 		body,
+		...(note ? ["", note] : []),
 		...(meaningfulReply ? ["", meaningfulReply] : []),
 		"",
 		renderButtonRows([
