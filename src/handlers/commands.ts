@@ -13,7 +13,7 @@ import {
 } from "../telegram/utils/active-turns";
 import { renderProgressBar } from "../telegram/utils/formatter/persian";
 import { escapeHtml } from "../telegram/utils/formatter/sanitizer";
-import { sendLocalFileToTelegram } from "../telegram/utils/send-file";
+import { expandHome, sendLocalFileToTelegram } from "../telegram/utils/send-file";
 import { cleanErrorMessage } from "../utils/secret-redactor";
 import {
 	applyPersistedSettings,
@@ -91,7 +91,7 @@ function getCommandArgs(ctx: Context): string {
 }
 
 function resolveExistingDirectory(rawPath: string, baseCwd: string): string | null {
-	const trimmed = rawPath.trim();
+	const trimmed = expandHome(rawPath.trim());
 	if (!trimmed) return null;
 	const target = resolve(baseCwd, trimmed);
 	if (!existsSync(target)) return null;
@@ -146,7 +146,7 @@ function resolveAllowedDirectory(
 	cwd: string,
 	allowedRoots: readonly string[],
 ): string | null {
-	const candidate = resolve(cwd, rawPath || ".");
+	const candidate = resolve(cwd, expandHome(rawPath.trim()) || ".");
 	if (!existsSync(candidate)) return null;
 	try {
 		const realTarget = realpathSync(candidate);

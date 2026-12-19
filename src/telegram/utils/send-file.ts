@@ -1,5 +1,6 @@
 import { existsSync, statSync } from "node:fs";
-import { basename, extname, isAbsolute, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { type Api, InputFile } from "grammy";
 import type {
 	InputMediaAudio,
@@ -68,6 +69,13 @@ function maxUploadBytesForRoot(apiRoot?: string): number {
 	return isLocal ? LOCAL_BOT_API_MAX_UPLOAD_BYTES : STANDARD_BOT_API_MAX_UPLOAD_BYTES;
 }
 
+/** Expand a leading `~` or `~/` to the current user's home directory. */
+export function expandHome(rawPath: string): string {
+	if (rawPath === "~") return homedir();
+	if (rawPath.startsWith("~/")) return join(homedir(), rawPath.slice(2));
+	return rawPath;
+}
+
 export function resolveFileOnDisk(
 	rawPath: string,
 	cwd: string,
@@ -79,6 +87,7 @@ export function resolveFileOnDisk(
 	} else if (cleaned.startsWith("file://")) {
 		cleaned = cleaned.slice("file://".length);
 	}
+	cleaned = expandHome(cleaned);
 	if (!cleaned) {
 		throw new Error("File path is empty");
 	}
