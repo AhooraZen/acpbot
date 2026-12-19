@@ -163,6 +163,17 @@ export function replaceRichUnderline(input: string): string {
 	});
 }
 
+const INLINE_CODE_TG_BTN_RE = /`([^`\n]*<\/?tg-button[^`\n]*)`/gi;
+const TG_BTN_TAG_IN_CODE_RE = /<(\/?)(tg-button)/gi;
+
+/** Break Telegram's XML button parser on literal `<tg-button>` mentions inside inline code. */
+function neutralizeInlineCodeTgButtons(markdown: string): string {
+	if (!markdown.includes("tg-button") || !markdown.includes("`")) return markdown;
+	return markdown.replace(INLINE_CODE_TG_BTN_RE, (m) =>
+		m.replace(TG_BTN_TAG_IN_CODE_RE, "<\u200b$1$2"),
+	);
+}
+
 export function formatSmartTelegramRichMarkdown(
 	text: string,
 	options?: {
@@ -174,10 +185,14 @@ export function formatSmartTelegramRichMarkdown(
 ): string {
 	if (!text) return "";
 	const isFa = options?.isFa ?? PERSIAN_ARABIC_RE.test(text);
+	const mergedOptions = {
+		...options,
+		injectRichCopyButtons: options?.injectRichCopyButtons ?? false,
+	};
 	let formatted = formatSmartTelegramRichMarkdownNative(
-		text,
+		neutralizeInlineCodeTgButtons(text),
 		isFa,
-		options ? JSON.stringify(options) : undefined,
+		JSON.stringify(mergedOptions),
 	);
 	if (!isNativeFormatterAvailable() && formatted.includes("++")) {
 		formatted = replaceRichUnderline(formatted);

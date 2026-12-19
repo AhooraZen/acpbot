@@ -216,9 +216,8 @@ export function extractCodeAndCommandCopyItems(
 	});
 }
 
-export function injectRichCodeCopyButtons(markdown: string, isFa: boolean = true): string {
-	if (!markdown || !markdown.includes("```")) return markdown;
-	return injectRichCodeCopyButtonsNative(markdown, isFa);
+export function injectRichCodeCopyButtons(markdown: string, _isFa: boolean = true): string {
+	return markdown;
 }
 
 export function extractRichAndCopyButtonsAsInlineKeyboard(
@@ -226,40 +225,9 @@ export function extractRichAndCopyButtonsAsInlineKeyboard(
 	isFa: boolean = true,
 ): Array<Array<Record<string, unknown>>> {
 	if (!rawText) return [];
-	// Fast path: when there are no <tg-button tags, stashing code spans is unnecessary
-	// and a single native call handles both fenced code blocks and shell commands.
 	const hasTgButtons = TG_BUTTON_SUBSTR_RE.test(rawText);
-	const inputForNative = hasTgButtons ? stashCodeSpansForButtonParsing(rawText) : rawText;
+	if (!hasTgButtons) return [];
+	const inputForNative = stashCodeSpansForButtonParsing(rawText);
 	const extractedRows = extractRichButtonsNative(inputForNative, isFa).inlineKeyboard;
-	const rows = sanitizeFallbackInlineKeyboard(extractedRows);
-
-	// Preserve automatic copy_text buttons for fenced code blocks masked by stashing
-	if (hasTgButtons && rawText.includes("```")) {
-		const existingCopyTexts = new Set<string>();
-		for (const row of rows) {
-			for (const btn of row) {
-				const ct = btn.copy_text as { text?: string } | undefined;
-				if (typeof ct?.text === "string") {
-					existingCopyTexts.add(ct.text);
-				}
-			}
-		}
-		const codeItems = extractCodeAndCommandCopyItems(rawText, isFa);
-		for (const item of codeItems) {
-			const clean = item.cleanCopyText;
-			if (!clean || clean.length > MAX_TELEGRAM_COPY_TEXT_LENGTH || existingCopyTexts.has(clean)) {
-				continue;
-			}
-			existingCopyTexts.add(clean);
-			rows.push([
-				{
-					text: item.copyLabel || (isFa ? "◈ کپی کد" : "◈ Copy Code"),
-					copy_text: { text: clean },
-					style: "primary",
-				},
-			]);
-		}
-	}
-
-	return rows;
+	return sanitizeFallbackInlineKeyboard(extractedRows);
 }

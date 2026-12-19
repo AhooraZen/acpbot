@@ -564,7 +564,8 @@ export async function sendRichMessage(
 			const isButtonError =
 				errMsg.includes("BUTTON_URL_INVALID") ||
 				errMsg.includes("BUTTON_COPY_TEXT_INVALID") ||
-				errMsg.includes("BUTTON_DATA_INVALID");
+				errMsg.includes("BUTTON_DATA_INVALID") ||
+				errMsg.includes("BUTTON_TEXT_EMPTY");
 			const isRichRetryableError =
 				isButtonError || errCode === 400 || RICH_RETRYABLE_RE.test(errMsg);
 
@@ -796,7 +797,8 @@ export async function editRichMessage(
 			const isButtonError =
 				errMsg.includes("BUTTON_URL_INVALID") ||
 				errMsg.includes("BUTTON_COPY_TEXT_INVALID") ||
-				errMsg.includes("BUTTON_DATA_INVALID");
+				errMsg.includes("BUTTON_DATA_INVALID") ||
+				errMsg.includes("BUTTON_TEXT_EMPTY");
 			const isRichRetryableError =
 				isButtonError || errCode === 400 || RICH_RETRYABLE_RE.test(errMsg);
 
