@@ -68,9 +68,19 @@ export function matchAndStripPrefixTrigger(text: string): {
 	return { matched: false, stripped: text };
 }
 
+const groupBotMentionRegexCache = new Map<string, RegExp>();
+
 function getGroupBotMentionRegex(username: string): RegExp {
-	const escaped = username.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
-	return new RegExp(`(?:^|(?<=\\W))@${escaped}\\b`, "gi");
+	const key = username.toLowerCase();
+	let cached = groupBotMentionRegexCache.get(key);
+	if (!cached) {
+		const escaped = username.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+		cached = new RegExp(`(?:^|(?<=\\W))@${escaped}\\b`, "gi");
+		if (groupBotMentionRegexCache.size >= 32) groupBotMentionRegexCache.clear();
+		groupBotMentionRegexCache.set(key, cached);
+	}
+	cached.lastIndex = 0;
+	return cached;
 }
 
 function setBoundedExpiry(map: Map<string, number>, key: string, expiresAt: number): void {

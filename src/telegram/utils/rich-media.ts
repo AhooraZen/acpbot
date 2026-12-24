@@ -111,7 +111,10 @@ export function prepareRichMessageDispatchPayload(
 	const finalRichMarkdown = appended.includes("tg://document?id=")
 		? appended.replace(DOC_URI_MD_RE, "📄 **$1**")
 		: appended;
-	const hasRichButtons = hasRichButtonsOutsideCode(finalRichMarkdown);
+	const mayHaveRichButtons = /<tg-button[\s>]/i.test(finalRichMarkdown);
+	const hasRichButtons =
+		mayHaveRichButtons &&
+		(hasRichButtonsOutsideCode(finalRichMarkdown) || hasRichButtonsOutsideCode(safeRaw));
 	const richMessagePayload: Record<string, unknown> = {
 		markdown: finalRichMarkdown,
 		...(options.isFa ? { is_rtl: true } : {}),

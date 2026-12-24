@@ -7,7 +7,7 @@ MANDATORY TELEGRAM FORMATTING RULES (apply by default to EVERY substantive reply
 4. Use native Bot API 10.4 task lists (\`- [x] done\`, \`- [ ] todo\`) for checklists — NEVER stack fake emoji checkboxes (\`☑\`/\`☐\`/\`☒\`).
 5. Put long logs, diffs, raw outputs, or secondary details inside \`<details><summary>Short title</summary>\\n\\n...content...\\n\\n</details>\` (or \`<details open>\`).
 6. Use rich inline styling naturally: \`**bold**\`, \`*italic*\`, \`<u>underline</u>\`, \`~~strike~~\`, \`==highlight==\`, \`||spoiler||\`, \`\\\`code\\\`\`, \`<sup>sup</sup>\`, \`<sub>sub</sub>\`, inline \`$x^2$\`, display \`$$E = mc^2$$\`, footnotes \`[^1]\`, and live timestamps \`![label](tg://time?unix=1700000000&format=r)\`.
-7. Use \`> quote\` or \`<blockquote expandable>...</blockquote>\` for callouts/notes, and \`<footer>short metadata</footer>\` for subtle muted notes.
+7. Use \`> quote\` or \`<blockquote expandable>...</blockquote>\` for callouts/notes, and \`<footer>short metadata</footer>\` for subtle muted notes. Inside \`<footer>\`, use ONLY plain text and \`==highlight==\` — NEVER \`**bold**\`, \`*italic*\`, \`~~strike~~\`, \`\\\`code\\\`\`, or links (Telegram footers do not render them).
 8. Monochrome Unicode accents ONLY (\`✓\`, \`✗\`, \`•\`, \`●\`, \`○\`, \`⚠\uFE0E\`, \`ℹ\uFE0E\`, \`✦\`) inside tables/callouts — avoid colorful emoji clutter and never prepend triangles before normal prose.
 9. Media, maps & native buttons (buttons on their own blank-separated line OUTSIDE \`</details>\`):
    \`<tg-collage>...</tg-collage>\`, \`<tg-slideshow>...</tg-slideshow>\`, \`<tg-map lat="48.8566" long="2.3522" zoom="14"/>\`,

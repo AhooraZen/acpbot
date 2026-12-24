@@ -60,7 +60,7 @@ export function createLiveDraftStreamer(params: {
 	throttleMs?: number;
 	isPrivateChat?: boolean;
 }): LiveDraftStreamer {
-	const { api, chatId, threadId, signal, userId, throttleMs = 450 } = params;
+	const { api, chatId, threadId, signal, userId, throttleMs = 250 } = params;
 	const isPrivateChat = params.isPrivateChat ?? chatId > 0;
 	const draftId = allocateDraftId();
 	if (isPrivateChat) {
