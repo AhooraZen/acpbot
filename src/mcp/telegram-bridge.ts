@@ -48,9 +48,10 @@ const SendRichMessageArgsSchema = z
 		is_rtl: z.boolean().optional(),
 		no_collapse: z.boolean().optional(),
 	})
-	.refine((v) => Boolean(v.markdown || v.html || v.blocks), {
-		message: "Provide exactly one of markdown, html, or blocks",
-	});
+	.refine(
+		(v) => [v.markdown, v.html, v.blocks].filter((x) => x !== undefined).length === 1,
+		{ message: "Provide exactly one of markdown, html, or blocks" },
+	);
 
 const JsonRpcReqSchema = z.object({
 	jsonrpc: z.string().optional(),
@@ -196,7 +197,11 @@ export class TelegramMcpBridge {
 	}
 
 	registerTarget(chatKey: string, target: TelegramBridgeTarget): void {
-		this.targets.set(chatKey, target);
+		const threadId =
+			typeof target.threadId === "number" && target.threadId > 0
+				? target.threadId
+				: undefined;
+		this.targets.set(chatKey, { ...target, threadId });
 	}
 
 	getServerSpec(chatKey: string): AcpHttpMcpServer {
@@ -226,7 +231,12 @@ export class TelegramMcpBridge {
 			return new Response("Forbidden", { status: 403 });
 		}
 		const rawKey = url.pathname.slice(prefix.length);
-		const chatKey = decodeURIComponent(rawKey);
+		let chatKey: string;
+		try {
+			chatKey = decodeURIComponent(rawKey);
+		} catch {
+			return new Response("Invalid chat key encoding", { status: 400 });
+		}
 		if (!chatKey) {
 			return new Response("Missing chat key", { status: 400 });
 		}
@@ -372,9 +382,16 @@ export class TelegramMcpBridge {
 				};
 				const sent = await rawSend({
 					chat_id: target.chatId,
-					...(target.threadId !== undefined ? { message_thread_id: target.threadId } : {}),
+					...(target.threadId !== undefined && target.threadId > 0
+						? { message_thread_id: target.threadId }
+						: {}),
 					...(target.replyMsgId !== undefined
-						? { reply_parameters: { message_id: target.replyMsgId } }
+						? {
+								reply_parameters: {
+									message_id: target.replyMsgId,
+									allow_sending_without_reply: true,
+								},
+							}
 						: {}),
 					rich_message: richPayload,
 				});

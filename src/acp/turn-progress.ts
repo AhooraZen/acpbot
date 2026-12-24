@@ -1,4 +1,5 @@
 import type { ChatSessionRecord } from "../store";
+import { escapeHtml } from "../telegram/utils/formatter/sanitizer";
 import { redactSensitiveSecrets } from "../utils/secret-redactor";
 import type { AcpSessionCache, AcpSessionUpdate } from "./types";
 
@@ -16,6 +17,16 @@ export interface TrackedTaskItem {
 	running: boolean;
 	model: string;
 	effort: string;
+	isSwarm?: boolean;
+}
+
+export interface GroupToolDisplayItem {
+	name: string;
+	title?: string;
+	preview?: string;
+	status: "running" | "done" | "error";
+	startTime: number;
+	durationMs?: number;
 }
 
 export interface SessionModelEffortContext {
@@ -27,6 +38,7 @@ interface InternalTaskEntry {
 	key: string;
 	item: TrackedTaskItem;
 	isDaemon: boolean;
+	isSwarm: boolean;
 	aliases: Set<string>;
 }
 
@@ -383,24 +395,44 @@ export function renderStepsMarkdown(
 	return lines.join("\n");
 }
 
-/** Render spawned subagents and background tasks as a clean GFM pipe table. */
+/** Render spawned subagents, swarm roster, and background tasks as a clean GFM pipe table. */
 export function renderTasksMarkdown(
 	tasks: readonly TrackedTaskItem[],
-	options?: { maxChars?: number },
+	options?: { maxChars?: number; swarmTitle?: string },
 ): string {
 	if (tasks.length === 0) return "";
 	const maxChars = options?.maxChars ?? 1200;
-	const header = ["| Subagent / Task | Status | Model | Effort |", "|:----------------|:-------|:------|:-------|"];
-	const lines: string[] = [...header];
-	let usedChars = header.join("\n").length;
+	const hasSwarm = Boolean(options?.swarmTitle) || tasks.some((t) => t.isSwarm);
+	const lines: string[] = [];
+	let usedChars = 0;
+
+	if (hasSwarm) {
+		const activeCount = tasks.filter((t) => t.running).length;
+		const title = options?.swarmTitle ? sanitizeInlineLabel(options.swarmTitle, 48) : "Swarm";
+		const heading = `**${title}** (\`${activeCount}/${tasks.length}\` active)`;
+		lines.push(heading, "");
+		usedChars = heading.length + 2;
+	}
+
+	const col1 = hasSwarm ? "Member / Task" : "Subagent / Task";
+	const header = [`| ${col1} | Status | Model | Effort |`, "|:----------------|:-------|:------|:-------|"];
+	lines.push(...header);
+	usedChars += header.join("\n").length;
 
 	for (const task of tasks) {
-		const statusLabel = task.running ? "● Running" : "○ Not running";
-		const name = sanitizeInlineLabel(task.name, 40) || task.kind;
+		const statusLabel = task.running
+			? task.isSwarm
+				? "● Active"
+				: "● Running"
+			: task.isSwarm
+				? "○ Idle"
+				: "○ Not running";
+		const rawName = sanitizeInlineLabel(task.name, 40) || task.kind;
+		const name = task.isSwarm && !rawName.startsWith("@") ? `@${rawName}` : rawName;
 		const model = sanitizeInlineLabel(task.model, 36) || "default";
 		const effort = sanitizeInlineLabel(task.effort, 20) || "default";
 		const line = `| **${name}** | ${statusLabel} | \`${model}\` | \`${effort}\` |`;
-		if (usedChars + 1 + line.length > maxChars && lines.length > header.length) {
+		if (usedChars + 1 + line.length > maxChars && lines.length > header.length + (hasSwarm ? 2 : 0)) {
 			break;
 		}
 		lines.push(line);
@@ -414,6 +446,7 @@ export function renderTurnProgressMarkdown(params: {
 	tasks: readonly TrackedTaskItem[];
 	maxChars?: number;
 	collapsibleSteps?: boolean;
+	swarmTitle?: string;
 }): string {
 	const maxChars = params.maxChars ?? 1800;
 	const hasSteps = params.steps.length > 0;
@@ -427,11 +460,12 @@ export function renderTurnProgressMarkdown(params: {
 		});
 	}
 	if (!hasSteps && hasTasks) {
-		return renderTasksMarkdown(params.tasks, { maxChars });
+		return renderTasksMarkdown(params.tasks, { maxChars, swarmTitle: params.swarmTitle });
 	}
 
 	const tasksBlock = renderTasksMarkdown(params.tasks, {
 		maxChars: Math.floor(maxChars * 0.45),
+		swarmTitle: params.swarmTitle,
 	});
 	const stepsBudget = Math.max(260, maxChars - tasksBlock.length - 2);
 	const stepsBlock = renderStepsMarkdown(params.steps, {
@@ -439,6 +473,125 @@ export function renderTurnProgressMarkdown(params: {
 		collapsible: params.collapsibleSteps ?? false,
 	});
 	return [stepsBlock, tasksBlock].filter(Boolean).join("\n\n");
+}
+
+function formatCompactDur(ms: number): string {
+	const sec = Math.max(0.1, ms / 1000);
+	if (sec < 10) return `${sec.toFixed(1)}s`;
+	const s = Math.round(sec);
+	if (s < 60) return `${s}s`;
+	const m = Math.floor(s / 60);
+	const rem = s % 60;
+	return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+}
+
+function renderMiniBar(done: number, total: number, width = 8): string {
+	if (total <= 0) return "";
+	const filled = Math.max(0, Math.min(width, Math.round((done / total) * width)));
+	return `${"█".repeat(filled)}${"░".repeat(width - filled)}`;
+}
+
+/**
+ * Render a clean, compact, scannable Telegram HTML status card for group chats.
+ * Safe for repeated editMessageText updates without raw markdown leakage.
+ */
+export function renderGroupProgressHtml(params: {
+	tools: readonly GroupToolDisplayItem[];
+	steps: readonly StepProgressItem[];
+	tasks: readonly TrackedTaskItem[];
+	elapsedMs?: number;
+	swarmTitle?: string;
+	maxChars?: number;
+}): string {
+	const maxChars = params.maxChars ?? 3600;
+	const now = Date.now();
+	const elapsedText =
+		params.elapsedMs !== undefined && params.elapsedMs >= 0
+			? ` · <i>${escapeHtml(formatCompactDur(params.elapsedMs))}</i>`
+			: "";
+
+	const hasSwarm = Boolean(params.swarmTitle) || params.tasks.some((t) => t.isSwarm);
+	const runningTasks = params.tasks.filter((t) => t.running);
+	let activeTool: GroupToolDisplayItem | undefined;
+	for (let i = params.tools.length - 1; i >= 0; i--) {
+		if (params.tools[i]!.status === "running") {
+			activeTool = params.tools[i];
+			break;
+		}
+	}
+
+	let header: string;
+	if (hasSwarm) {
+		const title = escapeHtml(sanitizeInlineLabel(params.swarmTitle || "Swarm", 42));
+		header = `<blockquote><b>${title}</b> · <code>${runningTasks.length}/${params.tasks.length} active</code>${elapsedText}</blockquote>`;
+	} else if (activeTool) {
+		const toolName = escapeHtml(sanitizeInlineLabel(activeTool.name, 28));
+		const rawTarget = activeTool.preview || activeTool.title || "";
+		const target =
+			rawTarget && rawTarget !== activeTool.name
+				? ` <code>${escapeHtml(sanitizeInlineLabel(rawTarget, 44))}</code>`
+				: "";
+		header = `<blockquote>⏳ <b>${toolName}</b>${target}${elapsedText}</blockquote>`;
+	} else if (runningTasks.length > 0) {
+		const first = sanitizeInlineLabel(runningTasks[0]!.name, 32);
+		const extra = runningTasks.length > 1 ? ` +${runningTasks.length - 1}` : "";
+		header = `<blockquote>⏳ <b>Waiting on</b> <code>${escapeHtml(first)}${extra}</code>${elapsedText}</blockquote>`;
+	} else if (params.tools.length > 0) {
+		const doneCount = params.tools.filter((t) => t.status === "done").length;
+		header = `<blockquote><b>Working</b> · <code>${doneCount}/${params.tools.length} tools</code>${elapsedText}</blockquote>`;
+	} else {
+		header = `<blockquote><b>Thinking…</b>${elapsedText}</blockquote>`;
+	}
+
+	const sections: string[] = [header];
+
+	if (params.steps.length > 0) {
+		const done = params.steps.filter((s) => s.status === "done").length;
+		const bar = renderMiniBar(done, params.steps.length, 6);
+		const currentStep = params.steps.find((s) => s.status === "in_progress");
+		const stepSuffix = currentStep
+			? ` — ${escapeHtml(sanitizeInlineLabel(currentStep.label, 42))}`
+			: "";
+		sections.push(`<code>${bar}</code> <b>Steps ${done}/${params.steps.length}</b>${stepSuffix}`);
+	}
+
+	if (params.tools.length > 0) {
+		const recent = params.tools.slice(-4);
+		const toolLines = recent.map((t) => {
+			const icon = t.status === "done" ? "✓" : t.status === "error" ? "✗" : "▸";
+			const name = escapeHtml(sanitizeInlineLabel(t.name, 24));
+			const durMs = t.durationMs ?? Math.max(0, now - t.startTime);
+			const dur = escapeHtml(formatCompactDur(durMs));
+			const rawDetail = t.preview || t.title || "";
+			const detail =
+				rawDetail && rawDetail !== t.name
+					? ` · ${escapeHtml(sanitizeInlineLabel(rawDetail, 34))}`
+					: "";
+			return `${icon} <code>${name}</code>${detail} <i>(${dur})</i>`;
+		});
+		if (params.tools.length > recent.length) {
+			toolLines.unshift(`<i>… ${params.tools.length - recent.length} earlier</i>`);
+		}
+		sections.push(toolLines.join("\n"));
+	}
+
+	if (params.tasks.length > 0) {
+		const taskLines = params.tasks.slice(0, 6).map((t) => {
+			const icon = t.running ? "●" : "○";
+			const rawName = sanitizeInlineLabel(t.name, 30) || t.kind;
+			const label = t.isSwarm && !rawName.startsWith("@") ? `@${rawName}` : rawName;
+			const model = t.model && t.model !== "default" ? ` <code>${escapeHtml(sanitizeInlineLabel(t.model, 22))}</code>` : "";
+			return `${icon} <b>${escapeHtml(label)}</b>${model}`;
+		});
+		if (params.tasks.length > 6) {
+			taskLines.push(`<i>… +${params.tasks.length - 6} more</i>`);
+		}
+		sections.push(taskLines.join("\n"));
+	}
+
+	const combined = sections.join("\n");
+	if (combined.length <= maxChars) return combined;
+	return sections.slice(0, 2).join("\n").slice(0, maxChars);
 }
 
 export function renderGroupProgressLine(params: {
@@ -485,6 +638,7 @@ export class TurnProgressTracker {
 	private readonly taskAlias = new Map<string, string>();
 	private readonly stepToolCallIds = new Set<string>();
 	private readonly toolNameByCallId = new Map<string, string>();
+	private swarmTitle: string | undefined;
 
 	constructor(private readonly getContext: () => SessionModelEffortContext = () => ({})) {}
 
@@ -507,9 +661,35 @@ export class TurnProgressTracker {
 		return this.taskOrder.length > 0;
 	}
 
+	hasSwarm(): boolean {
+		if (this.swarmTitle) return true;
+		for (const entry of this.tasks.values()) {
+			if (entry.isSwarm) return true;
+		}
+		return false;
+	}
+
+	getSwarmTitle(): string | undefined {
+		return this.swarmTitle;
+	}
+
 	hasRunningTasks(): boolean {
 		for (const entry of this.tasks.values()) {
 			if (entry.item.running) return true;
+		}
+		return false;
+	}
+
+	hasRunningBackgroundCommands(): boolean {
+		for (const entry of this.tasks.values()) {
+			if (entry.item.running && entry.item.kind === "background_task") return true;
+		}
+		return false;
+	}
+
+	hasRunningSubagentsOrSwarms(): boolean {
+		for (const entry of this.tasks.values()) {
+			if (entry.item.running && (entry.item.kind === "subagent" || entry.isSwarm)) return true;
 		}
 		return false;
 	}
@@ -518,7 +698,13 @@ export class TurnProgressTracker {
 		const names: string[] = [];
 		for (const k of this.taskOrder) {
 			const entry = this.tasks.get(k);
-			if (entry?.item.running) names.push(entry.item.name);
+			if (entry?.item.running) {
+				names.push(
+					entry.isSwarm && !entry.item.name.startsWith("@")
+						? `@${entry.item.name}`
+						: entry.item.name,
+				);
+			}
 		}
 		return names;
 	}
@@ -528,7 +714,7 @@ export class TurnProgressTracker {
 	}
 
 	renderTasks(maxChars = 900): string {
-		return renderTasksMarkdown(this.getTasks(), { maxChars });
+		return renderTasksMarkdown(this.getTasks(), { maxChars, swarmTitle: this.swarmTitle });
 	}
 
 	renderFinal(maxChars = 2200): string {
@@ -537,6 +723,7 @@ export class TurnProgressTracker {
 			tasks: this.getTasks(),
 			maxChars,
 			collapsibleSteps: true,
+			swarmTitle: this.swarmTitle,
 		});
 	}
 
@@ -557,16 +744,19 @@ export class TurnProgressTracker {
 		effort?: string;
 		running: boolean;
 		isDaemon: boolean;
+		isSwarm?: boolean;
 	}): boolean {
 		const existingKey =
 			this.taskAlias.get(params.callId) ??
 			(params.externalId ? this.taskAlias.get(params.externalId) : undefined);
+		const isSwarm = params.isSwarm === true;
 
 		if (!existingKey) {
 			const entryKey = params.callId;
 			const entry: InternalTaskEntry = {
 				key: entryKey,
 				isDaemon: params.isDaemon,
+				isSwarm,
 				aliases: new Set([params.callId, ...(params.externalId ? [params.externalId] : [])]),
 				item: {
 					id: params.externalId ?? params.callId,
@@ -575,6 +765,7 @@ export class TurnProgressTracker {
 					running: params.running,
 					model: params.model || "default",
 					effort: params.effort || "default",
+					...(isSwarm ? { isSwarm: true } : {}),
 				},
 			};
 			this.tasks.set(entryKey, entry);
@@ -590,6 +781,12 @@ export class TurnProgressTracker {
 		const entry = this.tasks.get(existingKey);
 		if (!entry) return false;
 		let changed = false;
+
+		if (isSwarm && !entry.isSwarm) {
+			entry.isSwarm = true;
+			entry.item.isSwarm = true;
+			changed = true;
+		}
 
 		if (params.externalId && !entry.aliases.has(params.externalId)) {
 			entry.aliases.add(params.externalId);
@@ -811,12 +1008,27 @@ export class TurnProgressTracker {
 
 		if (normName === "swarm") {
 			const action = (readStringField(inputRec, ["action", "Action"]) ?? "").toLowerCase();
-			if (action === "status" || action === "models" || action === "title") {
+			if (action === "title") {
+				const rawTitle = readStringField(inputRec, ["title", "Title"]);
+				const cleanTitle = rawTitle ? sanitizeInlineLabel(rawTitle, 48) : undefined;
+				const changed = Boolean(cleanTitle && cleanTitle !== this.swarmTitle);
+				if (cleanTitle) this.swarmTitle = cleanTitle;
 				return {
 					isStepTool: false,
 					isSubagentOrTaskTool: true,
 					suppressPreview: true,
-					hideFromToolList: action === "status" || action === "models",
+					hideFromToolList: true,
+					safePreview: cleanTitle ? `swarm: ${cleanTitle}` : "swarm (title)",
+					stepsUpdated: false,
+					tasksUpdated: changed,
+				};
+			}
+			if (action === "status" || action === "models") {
+				return {
+					isStepTool: false,
+					isSubagentOrTaskTool: true,
+					suppressPreview: true,
+					hideFromToolList: true,
 					safePreview: `swarm (${action})`,
 					stepsUpdated: false,
 					tasksUpdated: false,
@@ -836,15 +1048,61 @@ export class TurnProgressTracker {
 					isStepTool: false,
 					isSubagentOrTaskTool: true,
 					suppressPreview: true,
-					safePreview: `swarm kill ${memberName}`,
+					safePreview: `swarm kill @${memberName}`,
 					stepsUpdated: false,
 					tasksUpdated: changed,
 				};
 			}
-			if ((action === "add" || action === "model") && memberName) {
+			if (action === "add" && memberName) {
+				const running = !isFailureToolStatus(update.status);
+				const tasksArr = readStringArrayField(inputRec, ["tasks", "Tasks"]);
+				const rawCount = typeof inputRec?.n === "number" ? Math.floor(inputRec.n) : 1;
+				const spawnCount = tasksArr.length > 0 ? tasksArr.length : Math.max(1, Math.min(rawCount, 12));
+				let tasksUpdated = false;
+				if (spawnCount > 1) {
+					for (let i = 1; i <= spawnCount; i++) {
+						const shardName = `${memberName}-${i}`;
+						const updated = this.upsertTaskEntry({
+							callId: `${callId}:${i}`,
+							externalId: shardName.toLowerCase(),
+							kind: "subagent",
+							name: shardName,
+							explicitName: true,
+							model: resolved.model,
+							effort: resolved.effort,
+							running,
+							isDaemon: false,
+							isSwarm: true,
+						});
+						if (updated) tasksUpdated = true;
+					}
+				} else {
+					tasksUpdated = this.upsertTaskEntry({
+						callId,
+						externalId: memberName.toLowerCase(),
+						kind: "subagent",
+						name: memberName,
+						explicitName: true,
+						model: resolved.model,
+						effort: resolved.effort,
+						running,
+						isDaemon: false,
+						isSwarm: true,
+					});
+				}
+				return {
+					isStepTool: false,
+					isSubagentOrTaskTool: true,
+					suppressPreview: true,
+					safePreview: spawnCount > 1 ? `@${memberName} x${spawnCount} (add)` : `@${memberName} (add)`,
+					stepsUpdated: false,
+					tasksUpdated,
+				};
+			}
+			if (action === "model" && memberName) {
 				const running = !isFailureToolStatus(update.status);
 				const tasksUpdated = this.upsertTaskEntry({
-					callId: action === "model" ? (this.taskAlias.get(memberName.toLowerCase()) ?? callId) : callId,
+					callId: this.taskAlias.get(memberName.toLowerCase()) ?? callId,
 					externalId: memberName.toLowerCase(),
 					kind: "subagent",
 					name: memberName,
@@ -852,13 +1110,14 @@ export class TurnProgressTracker {
 					model: resolved.model,
 					effort: resolved.effort,
 					running,
-					isDaemon: true,
+					isDaemon: false,
+					isSwarm: true,
 				});
 				return {
 					isStepTool: false,
 					isSubagentOrTaskTool: true,
 					suppressPreview: true,
-					safePreview: `${memberName} (${action})`,
+					safePreview: `@${memberName} (model)`,
 					stepsUpdated: false,
 					tasksUpdated,
 				};

@@ -3,12 +3,12 @@ import type { Context } from "grammy";
 import type { Message } from "grammy/types";
 import type { AcpClient } from "../acp/client";
 import { TELEGRAM_SYSTEM_PROMPT_APPEND } from "../acp/telegram-prompt";
-import type { AcpSessionUpdate } from "../acp/types";
-import { renderGroupProgressLine, TurnProgressTracker } from "../acp/turn-progress";
+import type { AcpPromptResult, AcpSessionUpdate } from "../acp/types";
+import { renderGroupProgressHtml, TurnProgressTracker } from "../acp/turn-progress";
 import { formatTokenCount, resolveContextUsage } from "../acp/usage";
 import type { AppConfig } from "../config";
 import type { TelegramMcpBridge } from "../mcp/telegram-bridge";
-import { type ChatSessionRecord, chatKey, type SessionStore } from "../store";
+import { type ChatSessionRecord, chatKey, normalizeThreadId, type SessionStore } from "../store";
 import {
 	cleanupTurnArtifacts,
 	registerActiveTurn,
@@ -20,13 +20,12 @@ import { createLiveDraftStreamer } from "../telegram/utils/draft-streamer";
 const PERSIAN_ARABIC_RE = /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
 import {
 	formatDurationShort,
-	renderSingleLineToolMarkdown,
 	renderToolStatusTable,
 	type ToolPipelineItem,
 } from "../telegram/utils/formatter/cards";
 import { escapeHtml } from "../telegram/utils/formatter/sanitizer";
 import { enhanceReplyToRichMarkdown } from "../telegram/utils/rich-auto";
-import { sendRichMessage } from "../telegram/utils/rich-dispatch";
+import { editRichMessage, sendRichMessage } from "../telegram/utils/rich-dispatch";
 import { ChatActionHeartbeat } from "../telegram/utils/typing";
 import { cleanErrorMessage } from "../utils/secret-redactor";
 import { buildPromptFromMessages } from "./media";
@@ -321,20 +320,32 @@ export async function ensureChatSession(
 	});
 }
 
+const DEFAULT_BG_COMMAND_IDLE_MS = 4_000;
+const DEFAULT_LONG_RUNNING_FLUSH_MS = 30_000;
+const DEFAULT_PARTIAL_EDIT_THROTTLE_MS = 2_000;
+
+export interface RunTurnOptions {
+	readonly overrideText?: string;
+	readonly messages?: readonly Message[];
+	readonly bgCommandIdleMs?: number;
+	readonly longRunningFlushMs?: number;
+	readonly partialEditThrottleMs?: number;
+}
+
 /** Execute one Antigravity turn for a Telegram message, album, or slash pass-through. */
 export async function runTurn(
 	ctx: Context,
 	deps: BotDeps,
-	options?: { readonly overrideText?: string; readonly messages?: readonly Message[] },
+	options?: RunTurnOptions,
 ): Promise<void> {
 	const primaryMsg = options?.messages?.[0] ?? ctx.message ?? ctx.editedMessage;
 	const chatId = ctx.chat?.id;
 	if (!primaryMsg || !chatId) return;
 
-	const threadId = primaryMsg.message_thread_id;
+	const threadId = normalizeThreadId(primaryMsg);
 	const key = chatKey(chatId, threadId);
 	await enqueueChatTurn(key, () =>
-		executeTurn(ctx, deps, primaryMsg, options?.messages ?? [primaryMsg], options?.overrideText),
+		executeTurn(ctx, deps, primaryMsg, options?.messages ?? [primaryMsg], options),
 	);
 }
 
@@ -343,10 +354,14 @@ async function executeTurn(
 	deps: BotDeps,
 	msg: Message,
 	messages: readonly Message[],
-	overrideText?: string,
+	options?: RunTurnOptions,
 ): Promise<void> {
+	const overrideText = options?.overrideText;
+	const bgCommandIdleMs = options?.bgCommandIdleMs ?? DEFAULT_BG_COMMAND_IDLE_MS;
+	const longRunningFlushMs = options?.longRunningFlushMs ?? DEFAULT_LONG_RUNNING_FLUSH_MS;
+	const partialEditThrottleMs = options?.partialEditThrottleMs ?? DEFAULT_PARTIAL_EDIT_THROTTLE_MS;
 	const chatId = msg.chat.id;
-	const threadId = msg.message_thread_id;
+	const threadId = normalizeThreadId(msg);
 	const userId = ctx.from?.id;
 	const key = chatKey(chatId, threadId);
 
@@ -375,6 +390,31 @@ async function executeTurn(
 	let sessionId: string | null = null;
 	let unsubscribe: (() => void) | null = null;
 	let groupStatusMsgId: number | undefined;
+	let bgIdleTimer: ReturnType<typeof setTimeout> | null = null;
+	let longRunningTimer: ReturnType<typeof setTimeout> | null = null;
+	let partialEditTimer: ReturnType<typeof setTimeout> | null = null;
+	const flushState: { inFlight: Promise<void> | null } = { inFlight: null };
+	let flushedMsgId: number | undefined;
+	let lastFlushedMarkdown = "";
+	let lastPartialEditAt = 0;
+	let turnFinished = false;
+	let stoppedDelivered = false;
+	let deliverStoppedSnapshot: ((usage?: AcpPromptResult["usage"]) => Promise<void>) | null = null;
+
+	const clearFlushTimers = () => {
+		if (bgIdleTimer) {
+			clearTimeout(bgIdleTimer);
+			bgIdleTimer = null;
+		}
+		if (longRunningTimer) {
+			clearTimeout(longRunningTimer);
+			longRunningTimer = null;
+		}
+		if (partialEditTimer) {
+			clearTimeout(partialEditTimer);
+			partialEditTimer = null;
+		}
+	};
 
 	try {
 		const session = await ensureChatSession(deps, chatId, threadId);
@@ -400,6 +440,7 @@ async function executeTurn(
 		}
 
 		const isPrivate = chatId > 0;
+		const turnStartedAt = Date.now();
 		const initialTextSample = blocks.find((b) => b.type === "text")?.text ?? "";
 		let isFa = PERSIAN_ARABIC_RE.test(initialTextSample);
 
@@ -407,7 +448,8 @@ async function executeTurn(
 			draftStreamer.startThinking(isFa);
 		} else {
 			const sent = await ctx.api
-				.sendMessage(chatId, "Thinking...", {
+				.sendMessage(chatId, "<blockquote><b>Thinking…</b></blockquote>", {
+					parse_mode: "HTML",
 					...(threadId !== undefined ? { message_thread_id: threadId } : {}),
 					reply_parameters: { message_id: msg.message_id },
 				})
@@ -427,25 +469,294 @@ async function executeTurn(
 			cache: sessionId ? deps.acp.getSessionCache(sessionId) : undefined,
 			record: deps.store.getChatSession(key) ?? session.record,
 		}));
+		const allowedRoots = [session.cwd, ...session.record.additionalDirs];
 
 		const getOrderedTools = (): ToolPipelineItem[] =>
 			toolOrder.map((id) => toolMap.get(id)).filter((x): x is ToolPipelineItem => Boolean(x));
+
+		const computeTurnTokens = (usage?: AcpPromptResult["usage"]): number =>
+			usage?.totalTokens && usage.totalTokens > 0
+				? usage.totalTokens
+				: (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0) + (usage?.thoughtTokens ?? 0);
+
+		const buildFooterTag = (usage?: AcpPromptResult["usage"], prefix?: string): string => {
+			const cache = sessionId ? deps.acp.getSessionCache(sessionId) : undefined;
+			const modelName = formatModelWithEffort(cache, session.record.modelId);
+			const turnTokens = computeTurnTokens(usage);
+			const ctxUsage = cache?.usage ? resolveContextUsage(cache.usage) : undefined;
+			const metaParts = [
+				prefix,
+				modelName,
+				turnTokens > 0 ? `${formatTokenCount(turnTokens)} tok` : undefined,
+				ctxUsage
+					? ctxUsage.pct >= 80
+						? `${ctxUsage.ratioText} (${ctxUsage.pctText}) · /compact`
+						: `${ctxUsage.ratioText} (${ctxUsage.pctText})`
+					: undefined,
+			].filter((p): p is string => Boolean(p));
+			return metaParts.length > 0 ? `<footer>${metaParts.map(escapeHtml).join(" · ")}</footer>` : "";
+		};
+
+		const buildStillRunningNotice = (): string => {
+			const names = progress
+				.getRunningTaskNames()
+				.slice(0, 6)
+				.map((n) => `\`${n.replace(/`/g, "")}\``);
+			return names.length > 0
+				? `> ⏳ **Still running:** ${names.join(", ")} — updates will edit this message.`
+				: "> ⏳ **Background work still running** — updates will edit this message.";
+		};
+
+		const buildTurnResponseMarkdown = (opts?: {
+			stopReason?: string;
+			usage?: AcpPromptResult["usage"];
+			stoppedByUser?: boolean;
+			stillRunning?: boolean;
+			finalizeTools?: boolean;
+		}): { markdown: string; hasAuthorStructure: boolean; orderedTools: ToolPipelineItem[]; progressSection: string } => {
+			const now = Date.now();
+			const orderedTools = getOrderedTools().map((item) =>
+				opts?.finalizeTools && item.status === "running"
+					? {
+							...item,
+							status: "done" as const,
+							endTime: now,
+							durationMs: Math.max(0, now - item.startTime),
+						}
+					: item,
+			);
+			const rawReply = accumulatedText.trim();
+			let markdown = rawReply
+				? enhanceReplyToRichMarkdown(rawReply, { isFa })
+				: opts?.stoppedByUser
+					? "_Stopped before generating output._"
+					: opts?.stillRunning
+						? "_Working in the background…_"
+						: opts?.stopReason === "cancelled"
+							? "_Turn cancelled._"
+							: "_Completed with no text output._";
+
+			const progressSection = progress.renderFinal(1400);
+			if (progressSection) {
+				markdown = `${markdown}\n\n${progressSection}`;
+			}
+
+			const hasAuthorStructure =
+				orderedTools.length > 0 ||
+				Boolean(progressSection) ||
+				Boolean(opts?.stillRunning) ||
+				/<(?:details|aside|footer|tg-button-row|tg-collage|tg-slideshow|tg-map)[\s>]/i.test(
+					markdown,
+				) ||
+				/^\s*#{1,6}\s+\S/m.test(markdown) ||
+				/^\s*\|.+\|\s*$/m.test(markdown);
+
+			const turnTokens = computeTurnTokens(opts?.usage);
+			if (orderedTools.length > 0) {
+				const tokenPart = turnTokens > 0 ? ` · ${formatTokenCount(turnTokens)} tok` : "";
+				const totalDurMs = orderedTools.reduce((acc, it) => acc + (it.durationMs ?? 0), 0);
+				const durPart = totalDurMs > 0 ? ` · ${formatDurationShort(totalDurMs, isFa)}` : "";
+				const table = renderToolStatusTable(orderedTools, isFa);
+				const toolSection = table
+					? `<details><summary>Tools (${orderedTools.length})${durPart}${tokenPart}</summary>\n\n${table}\n</details>`
+					: `<details><summary>Tools (${orderedTools.length})${durPart}${tokenPart}</summary>\n\n${orderedTools.map((t) => `- \`${t.name}\` (${t.status})`).join("\n")}\n</details>`;
+				markdown = `${markdown}\n\n${toolSection}`;
+			}
+
+			if (opts?.stillRunning) {
+				markdown = `${markdown.trimEnd()}\n\n${buildStillRunningNotice()}`;
+			}
+
+			const footerTag = buildFooterTag(opts?.usage, opts?.stoppedByUser ? "Stopped" : undefined);
+			if (footerTag) {
+				markdown = `${markdown.trimEnd()}\n\n${footerTag}`;
+			}
+
+			return { markdown, hasAuthorStructure, orderedTools, progressSection };
+		};
+
+		const flushOrEditPartial = async (stillRunning: boolean, usage?: AcpPromptResult["usage"]) => {
+			if (turnFinished || ac.signal.aborted) return;
+			const built = buildTurnResponseMarkdown({ stillRunning, usage });
+			if (flushedMsgId !== undefined && built.markdown === lastFlushedMarkdown) return;
+			lastFlushedMarkdown = built.markdown;
+			lastPartialEditAt = Date.now();
+
+			if (flushedMsgId === undefined) {
+				draftStreamer.finalize?.();
+				await draftStreamer.waitForInFlight?.();
+				if (groupStatusMsgId) {
+					await ctx.api.deleteMessage(chatId, groupStatusMsgId).catch(() => {});
+					groupStatusMsgId = undefined;
+				}
+				const sent = await sendRichMessage(ctx.api, chatId, built.markdown, {
+					draftId: isPrivate ? draftStreamer.draftId : undefined,
+					threadId,
+					replyMsgId: msg.message_id,
+					isFa,
+					noCollapse: true,
+					allowedRoots,
+				});
+				if (sent?.message_id) {
+					flushedMsgId = sent.message_id;
+				}
+				return;
+			}
+
+			await editRichMessage(ctx.api, chatId, flushedMsgId, built.markdown, {
+				threadId,
+				isFa,
+				noCollapse: true,
+				allowedRoots,
+			}).catch(() => {});
+		};
+
+		const triggerPartialFlush = () => {
+			if (turnFinished || ac.signal.aborted) return;
+			const run = async () => {
+				await flushOrEditPartial(progress.hasRunningTasks());
+			};
+			if (flushState.inFlight) {
+				flushState.inFlight = flushState.inFlight.then(run, run);
+			} else {
+				flushState.inFlight = run().finally(() => {
+					flushState.inFlight = null;
+				});
+			}
+		};
+
+		const schedulePartialEdit = () => {
+			if (turnFinished || ac.signal.aborted || flushedMsgId === undefined) return;
+			const elapsed = Date.now() - lastPartialEditAt;
+			if (elapsed >= partialEditThrottleMs) {
+				if (partialEditTimer) {
+					clearTimeout(partialEditTimer);
+					partialEditTimer = null;
+				}
+				triggerPartialFlush();
+				return;
+			}
+			if (partialEditTimer) return;
+			partialEditTimer = setTimeout(() => {
+				partialEditTimer = null;
+				triggerPartialFlush();
+			}, Math.max(50, partialEditThrottleMs - elapsed));
+			partialEditTimer.unref?.();
+		};
+
+		const hasRunningForegroundTool = (): boolean =>
+			getOrderedTools().some(
+				(t) =>
+					t.status === "running" &&
+					t.name !== "invoke_subagent" &&
+					t.name !== "swarm" &&
+					t.name !== "schedule" &&
+					t.name !== "run_command",
+			);
+
+		const scheduleBackgroundFlushChecks = (resetBgIdle: boolean) => {
+			if (turnFinished || ac.signal.aborted) return;
+			if (flushedMsgId !== undefined) {
+				schedulePartialEdit();
+				return;
+			}
+			if (!progress.hasRunningTasks()) {
+				if (bgIdleTimer) {
+					clearTimeout(bgIdleTimer);
+					bgIdleTimer = null;
+				}
+				if (longRunningTimer) {
+					clearTimeout(longRunningTimer);
+					longRunningTimer = null;
+				}
+				return;
+			}
+
+			// 30s cap for long-running subagents/swarms/background commands
+			if (!longRunningTimer) {
+				longRunningTimer = setTimeout(() => {
+					longRunningTimer = null;
+					if (bgIdleTimer) {
+						clearTimeout(bgIdleTimer);
+						bgIdleTimer = null;
+					}
+					triggerPartialFlush();
+				}, longRunningFlushMs);
+				longRunningTimer.unref?.();
+			}
+
+			// Faster idle flush when a background command is running and response text is already complete
+			if (
+				progress.hasRunningBackgroundCommands() &&
+				accumulatedText.trim().length > 0 &&
+				!hasRunningForegroundTool()
+			) {
+				if (resetBgIdle && bgIdleTimer) {
+					clearTimeout(bgIdleTimer);
+					bgIdleTimer = null;
+				}
+				if (!bgIdleTimer) {
+					bgIdleTimer = setTimeout(() => {
+						bgIdleTimer = null;
+						triggerPartialFlush();
+					}, bgCommandIdleMs);
+					bgIdleTimer.unref?.();
+				}
+			}
+		};
+
+		deliverStoppedSnapshot = async (usage?: AcpPromptResult["usage"]) => {
+			if (stoppedDelivered) return;
+			stoppedDelivered = true;
+			turnFinished = true;
+			clearFlushTimers();
+			if (flushState.inFlight) {
+				await flushState.inFlight.catch(() => {});
+			}
+			heartbeat.stop();
+			await draftStreamer.clearOnAbort();
+			if (groupStatusMsgId) {
+				await ctx.api.deleteMessage(chatId, groupStatusMsgId).catch(() => {});
+				groupStatusMsgId = undefined;
+			}
+			const built = buildTurnResponseMarkdown({
+				stopReason: "cancelled",
+				usage,
+				stoppedByUser: true,
+			});
+			if (flushedMsgId !== undefined) {
+				await editRichMessage(ctx.api, chatId, flushedMsgId, built.markdown, {
+					threadId,
+					isFa,
+					noCollapse: true,
+					allowedRoots,
+				}).catch(() => {});
+				return;
+			}
+			await sendRichMessage(ctx.api, chatId, built.markdown, {
+				threadId,
+				replyMsgId: msg.message_id,
+				isFa,
+				noCollapse: true,
+				allowedRoots,
+			}).catch(() => {});
+		};
 
 		const maybeUpdateGroupStatus = () => {
 			if (isPrivate || !groupStatusMsgId) return;
 			const now = Date.now();
 			if (now - lastGroupEditAt < 1800) return;
 			lastGroupEditAt = now;
-			const toolLine = renderSingleLineToolMarkdown(getOrderedTools(), isFa);
-			const line = renderGroupProgressLine({
-				toolSummary: toolLine,
+			const html = renderGroupProgressHtml({
+				tools: getOrderedTools(),
 				steps: progress.getSteps(),
 				tasks: progress.getTasks(),
+				elapsedMs: now - turnStartedAt,
+				swarmTitle: progress.getSwarmTitle(),
 			});
-			if (!line) return;
-			const clipped = line.length > 3800 ? `${line.slice(0, 3797)}...` : line;
+			if (!html) return;
 			void ctx.api
-				.editMessageText(chatId, groupStatusMsgId, escapeHtml(clipped), { parse_mode: "HTML" })
+				.editMessageText(chatId, groupStatusMsgId, html, { parse_mode: "HTML" })
 				.catch(() => {});
 		};
 
@@ -512,20 +823,25 @@ async function executeTurn(
 					if (disposition.tasksUpdated) {
 						const hasRunning = progress.hasRunningTasks();
 						const activeNames = progress.getRunningTaskNames();
+						const swarmTitle = progress.getSwarmTitle();
 						if (isPrivate) {
 							draftStreamer.updateTasks?.(
 								progress.renderTasks(),
 								hasRunning,
 								activeNames[0] ?? "",
+								swarmTitle ?? "",
 							);
 						}
 						setActiveTurnStatus(
 							chatId,
 							hasRunning
-								? `Waiting on ${activeNames.join(", ") || "subagent"}`
+								? swarmTitle
+									? `${swarmTitle}: ${activeNames.join(", ") || "active"}`
+									: `Waiting on ${activeNames.join(", ") || "subagent"}`
 								: `${progress.getTasks().length} task(s) finished`,
 							userId,
 						);
+						scheduleBackgroundFlushChecks(true);
 					}
 					if (disposition.hideFromToolList) {
 						if (!isPrivate) maybeUpdateGroupStatus();
@@ -577,6 +893,7 @@ async function executeTurn(
 					} else {
 						maybeUpdateGroupStatus();
 					}
+					scheduleBackgroundFlushChecks(true);
 					break;
 				}
 				case "agent_message_chunk": {
@@ -586,9 +903,10 @@ async function executeTurn(
 					if (!isFa && PERSIAN_ARABIC_RE.test(chunk)) {
 						isFa = true;
 					}
-					if (isPrivate) {
+					if (isPrivate && flushedMsgId === undefined) {
 						draftStreamer.pushDelta(accumulatedText);
 					}
+					scheduleBackgroundFlushChecks(true);
 					break;
 				}
 				case "session_info_update": {
@@ -633,89 +951,61 @@ async function executeTurn(
 		unsubscribe = deps.acp.onSessionUpdate(sessionId, onUpdate);
 		const result = await deps.acp.prompt(sessionId, blocks, ac.signal);
 
+		turnFinished = true;
+		clearFlushTimers();
+		if (flushState.inFlight) {
+			await flushState.inFlight.catch(() => {});
+		}
 		draftStreamer.finalize?.();
 		await draftStreamer.waitForInFlight?.();
 		heartbeat.stop();
 
 		if (ac.signal.aborted) {
+			if (ac.signal.reason === "user_stop") {
+				await deliverStoppedSnapshot?.(result.usage);
+			}
 			return;
 		}
 
 		progress.finalizeTurn();
 
-		const orderedTools = getOrderedTools().map((item) =>
-			item.status === "running"
-				? {
-						...item,
-						status: "done" as const,
-						endTime: Date.now(),
-						durationMs: Math.max(0, Date.now() - item.startTime),
-					}
-				: item,
-		);
-
-		const rawReply = accumulatedText.trim();
-		let finalMarkdown = rawReply
-			? enhanceReplyToRichMarkdown(rawReply, { isFa })
-			: result.stopReason === "cancelled"
-				? "_Turn cancelled._"
-				: "_Completed with no text output._";
-
-		const progressSection = progress.renderFinal(1400);
-		if (progressSection) {
-			finalMarkdown = `${finalMarkdown}\n\n${progressSection}`;
-		}
-
-		const hasAuthorStructure =
-			orderedTools.length > 0 ||
-			Boolean(progressSection) ||
-			/<(?:details|aside|footer|tg-button-row|tg-collage|tg-slideshow|tg-map)[\s>]/i.test(
-				finalMarkdown,
-			) ||
-			/^\s*#{1,6}\s+\S/m.test(finalMarkdown) ||
-			/^\s*\|.+\|\s*$/m.test(finalMarkdown);
-
-		const turnTokens =
-			result.usage?.totalTokens && result.usage.totalTokens > 0
-				? result.usage.totalTokens
-				: (result.usage?.inputTokens ?? 0) +
-					(result.usage?.outputTokens ?? 0) +
-					(result.usage?.thoughtTokens ?? 0);
-
-		if (orderedTools.length > 0) {
-			const tokenPart = turnTokens > 0 ? ` · ${formatTokenCount(turnTokens)} tok` : "";
-			const totalDurMs = orderedTools.reduce((acc, it) => acc + (it.durationMs ?? 0), 0);
-			const durPart = totalDurMs > 0 ? ` · ${formatDurationShort(totalDurMs, isFa)}` : "";
-			const table = renderToolStatusTable(orderedTools, isFa);
-			const toolSection = table
-				? `<details><summary>Tools (${orderedTools.length})${durPart}${tokenPart}</summary>\n\n${table}\n</details>`
-				: `<details><summary>Tools (${orderedTools.length})${durPart}${tokenPart}</summary>\n\n${orderedTools.map((t) => `- \`${t.name}\` (${t.status})`).join("\n")}\n</details>`;
-			finalMarkdown = `${finalMarkdown}\n\n${toolSection}`;
-		}
-
-		const cache = deps.acp.getSessionCache(sessionId);
-		const modelName = formatModelWithEffort(cache, session.record.modelId);
-		const ctxUsage = cache?.usage ? resolveContextUsage(cache.usage) : undefined;
-		const metaParts = [
-			modelName,
-			turnTokens > 0 ? `${formatTokenCount(turnTokens)} tok` : undefined,
-			ctxUsage
-				? ctxUsage.pct >= 80
-					? `${ctxUsage.ratioText} (${ctxUsage.pctText}) · /compact`
-					: `${ctxUsage.ratioText} (${ctxUsage.pctText})`
-				: undefined,
-		].filter((p): p is string => Boolean(p));
-		if (metaParts.length > 0) {
-			const footerTag = `<footer>${metaParts.map(escapeHtml).join(" · ")}</footer>`;
-			finalMarkdown = `${finalMarkdown.trimEnd()}\n\n${footerTag}`;
-		}
+		const {
+			markdown: finalMarkdown,
+			hasAuthorStructure,
+			orderedTools,
+			progressSection,
+		} = buildTurnResponseMarkdown({
+			stopReason: result.stopReason,
+			usage: result.usage,
+			finalizeTools: true,
+		});
 
 		if (groupStatusMsgId) {
 			await ctx.api.deleteMessage(chatId, groupStatusMsgId).catch(() => {});
 			groupStatusMsgId = undefined;
 		}
 
-		const allowedRoots = [session.cwd, ...session.record.additionalDirs];
+		if (flushedMsgId !== undefined) {
+			await editRichMessage(ctx.api, chatId, flushedMsgId, finalMarkdown, {
+				threadId,
+				isFa,
+				noCollapse: true,
+				allowedRoots,
+			}).catch(() => {});
+			const completedFooter = buildFooterTag(result.usage);
+			const completedMd = completedFooter
+				? `> ✓ **The agent completed**\n\n${completedFooter}`
+				: "> ✓ **The agent completed**";
+			await sendRichMessage(ctx.api, chatId, completedMd, {
+				threadId,
+				replyMsgId: flushedMsgId,
+				isFa,
+				noCollapse: true,
+				allowedRoots,
+			}).catch(() => {});
+			return;
+		}
+
 		if (
 			pendingQuestions.length > 0 &&
 			deps.questions &&
@@ -782,6 +1072,11 @@ async function executeTurn(
 			allowedRoots,
 		});
 	} catch (err) {
+		turnFinished = true;
+		clearFlushTimers();
+		if (flushState.inFlight) {
+			await flushState.inFlight.catch(() => {});
+		}
 		heartbeat.stop();
 		await draftStreamer.clearOnAbort();
 		if (groupStatusMsgId) {
@@ -789,7 +1084,9 @@ async function executeTurn(
 			groupStatusMsgId = undefined;
 		}
 		if (ac.signal.aborted) {
-			if (ac.signal.reason !== "user_stop") {
+			if (ac.signal.reason === "user_stop") {
+				await deliverStoppedSnapshot?.();
+			} else {
 				await cleanupTurnArtifacts(ctx.api as never, chatId, userId);
 			}
 			return;
@@ -802,6 +1099,7 @@ async function executeTurn(
 			noCollapse: true,
 		}).catch(() => {});
 	} finally {
+		clearFlushTimers();
 		unsubscribe?.();
 		heartbeat.stop();
 		if (sessionId) {

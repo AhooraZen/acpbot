@@ -5,7 +5,7 @@ import type { Message } from "grammy/types";
 import type { AcpSessionSummary } from "../acp/types";
 import { formatTokenCount, fetchAgyEnvironment, fetchAgyUsage, resolveContextUsage } from "../acp/usage";
 import { dispatchRichEdit, dispatchRichReply } from "../telegram/commands/rich-reply";
-import { chatKey } from "../store";
+import { chatKey, normalizeThreadId } from "../store";
 import {
 	abortActiveTurn,
 	cleanupTurnArtifacts,
@@ -81,7 +81,7 @@ const modelOptionCache = new Map<string, readonly string[]>();
 let sessionCacheEpoch = 0;
 
 function getThreadId(ctx: Context): number | undefined {
-	return ctx.message?.message_thread_id ?? ctx.callbackQuery?.message?.message_thread_id;
+	return normalizeThreadId(ctx.message) ?? normalizeThreadId(ctx.callbackQuery?.message);
 }
 
 function getCommandArgs(ctx: Context): string {
@@ -1225,7 +1225,7 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 		const data = ctx.callbackQuery.data;
 		const chatId = ctx.chat?.id ?? ctx.callbackQuery.message?.chat.id;
 		const msgId = ctx.callbackQuery.message?.message_id;
-		const threadId = ctx.callbackQuery.message?.message_thread_id;
+		const threadId = normalizeThreadId(ctx.callbackQuery.message);
 		if (!chatId || !msgId) return;
 		const key = chatKey(chatId, threadId);
 

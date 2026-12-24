@@ -18,7 +18,12 @@ export interface LiveDraftStreamer {
 	startThinking: (isFa?: boolean) => void;
 	updateTools: (items: ToolPipelineItem[], isFa?: boolean) => void;
 	updateSteps: (stepsMarkdown: string) => void;
-	updateTasks: (tasksMarkdown: string, hasRunningTasks?: boolean, activeTaskLabel?: string) => void;
+	updateTasks: (
+		tasksMarkdown: string,
+		hasRunningTasks?: boolean,
+		activeTaskLabel?: string,
+		swarmTitle?: string,
+	) => void;
 	setCustomThinking: (label: string) => void;
 	pushDelta: (accumulatedText: string) => void;
 	clearOnAbort: () => Promise<void>;
@@ -120,6 +125,7 @@ export function createLiveDraftStreamer(params: {
 	let cachedProgressSection = "";
 	let currentHasRunningTasks = false;
 	let currentActiveTaskLabel = "";
+	let currentSwarmTitle = "";
 	let currentIsFa = false;
 	let customThinkingLabel: string | null = null;
 	let lastThinkingHeader = "";
@@ -152,6 +158,9 @@ export function createLiveDraftStreamer(params: {
 			const taskPart = currentActiveTaskLabel
 				? redactSensitiveSecrets(currentActiveTaskLabel)
 				: "subagent";
+			if (currentSwarmTitle) {
+				return `${redactSensitiveSecrets(currentSwarmTitle)} · Waiting on ${taskPart} · ${elapsedText}`;
+			}
 			return `Waiting on ${taskPart} · ${elapsedText}`;
 		}
 		return renderMiraThinkingText(currentPipelineItems, currentIsFa, elapsedSec);
@@ -480,6 +489,7 @@ export function createLiveDraftStreamer(params: {
 			currentTasksMarkdown = "";
 			currentHasRunningTasks = false;
 			currentActiveTaskLabel = "";
+			currentSwarmTitle = "";
 			customThinkingLabel = null;
 			phaseStartedAt = Date.now();
 			void flushRichThinkingOnly(true);
@@ -531,19 +541,26 @@ export function createLiveDraftStreamer(params: {
 				void flushRichThinkingOnly(true);
 			}
 		},
-		updateTasks: (tasksMarkdown: string, hasRunningTasks = false, activeTaskLabel = "") => {
+		updateTasks: (
+			tasksMarkdown: string,
+			hasRunningTasks = false,
+			activeTaskLabel = "",
+			swarmTitle = "",
+		) => {
 			if (stopped || signal?.aborted || !isPrivateChat) return;
 			if (!richDraftSupported && !plainDraftSupported) return;
 			const runningChanged = hasRunningTasks !== currentHasRunningTasks;
 			const labelChanged = activeTaskLabel !== currentActiveTaskLabel;
 			const mdChanged = tasksMarkdown !== currentTasksMarkdown;
-			if (!runningChanged && !labelChanged && !mdChanged) return;
+			const swarmChanged = swarmTitle !== currentSwarmTitle;
+			if (!runningChanged && !labelChanged && !mdChanged && !swarmChanged) return;
 			if (hasRunningTasks && !currentHasRunningTasks) {
 				phaseStartedAt = Date.now();
 			}
 			currentTasksMarkdown = tasksMarkdown;
 			currentHasRunningTasks = hasRunningTasks;
 			currentActiveTaskLabel = activeTaskLabel;
+			currentSwarmTitle = swarmTitle;
 			if (hasRunningTasks) {
 				thinkingActive = true;
 				ensureThinkingTicker(5000);

@@ -57,6 +57,8 @@ const SetConfigResultSchema = z.object({
 	configOptions: z.array(AcpConfigOptionSchema),
 });
 
+const DEFAULT_CANCEL_GRACE_MS = 1_500;
+
 /** Persistent JSON-RPC 2.0 client over `agy acp --stdio`. */
 export class AcpClient {
 	private readonly options: AcpClientOptions;
@@ -555,6 +557,9 @@ export class AcpClient {
 		const parsed = SetConfigResultSchema.parse(res);
 		const cache = this.ensureSessionCache(sessionId);
 		cache.configOptions = parsed.configOptions;
+		if (configId === "model" && cache.models) {
+			cache.models = { ...cache.models, currentModelId: value };
+		}
 		return parsed.configOptions;
 	}
 
@@ -562,15 +567,28 @@ export class AcpClient {
 		sessionId: string,
 		prompt: readonly AcpContentBlock[],
 		signal?: AbortSignal,
+		cancelGraceMs = DEFAULT_CANCEL_GRACE_MS,
 	): Promise<AcpPromptResult> {
 		await this.ensureConnected();
 		if (signal?.aborted) {
 			throw new Error("Prompt aborted before start");
 		}
+		const rpcId = this.nextRpcId;
 		let onAbort: (() => void) | undefined;
+		let cancelTimer: ReturnType<typeof setTimeout> | undefined;
 		if (signal) {
 			onAbort = () => {
 				this.cancel(sessionId);
+				if (cancelGraceMs > 0) {
+					cancelTimer = setTimeout(() => {
+						const entry = this.pending.get(rpcId);
+						if (!entry) return;
+						if (entry.timer) clearTimeout(entry.timer);
+						this.pending.delete(rpcId);
+						entry.reject(new Error("Prompt cancelled"));
+					}, cancelGraceMs);
+					cancelTimer.unref?.();
+				}
 			};
 			signal.addEventListener("abort", onAbort, { once: true });
 		}
@@ -579,6 +597,7 @@ export class AcpClient {
 			const res = await this.sendRawRequest("session/prompt", { sessionId, prompt });
 			return AcpPromptResultSchema.parse(res);
 		} finally {
+			if (cancelTimer) clearTimeout(cancelTimer);
 			if (signal && onAbort) {
 				signal.removeEventListener("abort", onAbort);
 			}

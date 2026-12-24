@@ -150,4 +150,110 @@ describe("TelegramMcpBridge and send-file", () => {
 			"sendRichMessage",
 		]);
 	});
+
+	test("supports group chat IDs, forum threadId, allow_sending_without_reply, and strict validation", async () => {
+		sentCalls.length = 0;
+		const groupKey = "-1003994824667:42";
+		const groupSpec = bridge.getServerSpec(groupKey);
+		bridge.registerTarget(groupKey, {
+			chatId: -1003994824667,
+			threadId: 42,
+			cwd: tmpDir,
+			replyMsgId: 777,
+		});
+
+		const imgPath = join(tmpDir, "group.png");
+		writeFileSync(imgPath, new Uint8Array([137, 80, 78, 71]));
+
+		const fileResp = await fetch(groupSpec.url, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 10,
+				method: "tools/call",
+				params: { name: "telegram_send_file", arguments: { path: "group.png" } },
+			}),
+		});
+		const fileJson = (await fileResp.json()) as { result: { isError?: boolean } };
+		expect(fileJson.result.isError).toBeUndefined();
+		const fileCall = sentCalls.find((c) => c.method === "sendPhoto");
+		expect(fileCall?.chatId).toBe(-1003994824667);
+		expect((fileCall?.extra as Record<string, unknown>)?.message_thread_id).toBe(42);
+
+		const richResp = await fetch(groupSpec.url, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 11,
+				method: "tools/call",
+				params: {
+					name: "telegram_send_rich_message",
+					arguments: { html: "<b>Group alert</b>" },
+				},
+			}),
+		});
+		const richJson = (await richResp.json()) as { result: { isError?: boolean } };
+		expect(richJson.result.isError).toBeUndefined();
+		const richCall = sentCalls.find((c) => c.method === "sendRichMessage");
+		expect(richCall?.chatId).toBe(-1003994824667);
+		expect((richCall?.extra as Record<string, unknown>)?.message_thread_id).toBe(42);
+		expect((richCall?.extra as Record<string, unknown>)?.reply_parameters).toEqual({
+			message_id: 777,
+			allow_sending_without_reply: true,
+		});
+
+		// Reject both markdown and html together
+		const bothResp = await fetch(groupSpec.url, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 12,
+				method: "tools/call",
+				params: {
+					name: "telegram_send_rich_message",
+					arguments: { markdown: "hi", html: "<b>hi</b>" },
+				},
+			}),
+		});
+		const bothJson = (await bothResp.json()) as { result: { isError?: boolean } };
+		expect(bothJson.result.isError).toBe(true);
+
+		// Reject malformed percent-encoded chat key with HTTP 400
+		const badKeyUrl = groupSpec.url.replace(encodeURIComponent(groupKey), "%E0%A4%A");
+		const badKeyResp = await fetch(badKeyUrl, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ jsonrpc: "2.0", id: 13, method: "tools/list" }),
+		});
+		expect(badKeyResp.status).toBe(400);
+
+		// Normalize non-positive threadId to undefined
+		const noTopicKey = "-1003994824667";
+		const noTopicSpec = bridge.getServerSpec(noTopicKey);
+		bridge.registerTarget(noTopicKey, {
+			chatId: -1003994824667,
+			threadId: 0,
+			cwd: tmpDir,
+		});
+		const noTopicResp = await fetch(noTopicSpec.url, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 14,
+				method: "tools/call",
+				params: {
+					name: "telegram_send_rich_message",
+					arguments: { html: "<b>General</b>" },
+				},
+			}),
+		});
+		const noTopicJson = (await noTopicResp.json()) as { result: { isError?: boolean } };
+		expect(noTopicJson.result.isError).toBeUndefined();
+		const lastRich = [...sentCalls].reverse().find((c) => c.method === "sendRichMessage");
+		expect((lastRich?.extra as Record<string, unknown>)?.message_thread_id).toBeUndefined();
+	});
 });

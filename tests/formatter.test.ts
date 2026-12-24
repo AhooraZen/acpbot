@@ -3,6 +3,7 @@ import { renderMiraThinkingText, renderToolStatusTable } from "../src/telegram/u
 import { extractRichAndCopyButtonsAsInlineKeyboard } from "../src/telegram/utils/formatter/code-parser";
 import {
 	formatSmartTelegramRichMarkdown,
+	mdToTelegramHtml,
 	stripMarkdownLinkUrls,
 } from "../src/telegram/utils/formatter/rich-markdown";
 import { repairUnclosedMarkdown } from "../src/telegram/utils/formatter/splitter";
@@ -93,5 +94,40 @@ describe("native formatter and rich dispatch helpers", () => {
 		const tag = 'Reset: <tg-time unix="1797990282" format="r">2026-12-23 05:14</tg-time>';
 		expect(stripMarkdownLinkUrls(tag)).toBe(tag);
 		expect(shouldUseRichMessage(tag)).toBe(true);
+	});
+
+	test("formats ==highlight== in <aside> and inline markdown in <footer> and <cite>", () => {
+		const aside =
+			"<aside>Check ==highlighted== and **bold** and `==literal==`<cite>Author **Name** ==Tag==</cite></aside>";
+		const asideRich = formatSmartTelegramRichMarkdown(aside, { isFa: false, noCollapse: true });
+		expect(asideRich).toContain("<mark>highlighted</mark>");
+		expect(asideRich).not.toContain("==highlighted==");
+		expect(asideRich).toContain("<b>bold</b>");
+		expect(asideRich).toContain("<code>==literal==</code>");
+		expect(asideRich).toContain("<cite>Author <b>Name</b> <mark>Tag</mark></cite>");
+
+		const emptyCite = formatSmartTelegramRichMarkdown("<aside>Only ==one==<cite></cite></aside>", {
+			isFa: false,
+			noCollapse: true,
+		});
+		expect(emptyCite).toContain("<mark>one</mark><cite></cite>");
+
+		const footer =
+			"<footer>**bold** *italic* `code` ==highlight== <u>under</u> ~~strike~~ [docs](https://example.com/a_b)</footer>";
+		const footerRich = formatSmartTelegramRichMarkdown(footer, { isFa: false, noCollapse: true });
+		expect(footerRich).toContain("<footer>");
+		expect(footerRich).toContain("</footer>");
+		expect(footerRich).toContain("<b>bold</b>");
+		expect(footerRich).toContain("<i>italic</i>");
+		expect(footerRich).toContain("<code>code</code>");
+		expect(footerRich).toContain("<mark>highlight</mark>");
+		expect(footerRich).toContain("<u>under</u>");
+		expect(footerRich).toContain("<s>strike</s>");
+		expect(footerRich).toContain('<a href="https://example.com/a_b">docs</a>');
+
+		const asideHtml = mdToTelegramHtml(aside, false);
+		expect(asideHtml).toContain("<b><u>highlighted</u></b>");
+		expect(asideHtml).toContain("<code>==literal==</code>");
+		expect(asideHtml).toContain("<i>Author <b>Name</b> <b><u>Tag</u></b></i>");
 	});
 });

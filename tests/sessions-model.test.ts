@@ -22,7 +22,7 @@ import {
 	startFreshChatSession,
 } from "../src/handlers/turn";
 import type { TelegramMcpBridge } from "../src/mcp/telegram-bridge";
-import { chatKey, SessionStore } from "../src/store";
+import { chatKey, normalizeThreadId, SessionStore } from "../src/store";
 
 const tempDirs: string[] = [];
 const stores: SessionStore[] = [];
@@ -664,5 +664,30 @@ describe("R2 cross-project resumeChatSession and /sessions filter/ID callbacks",
 		expect(refreshedRtok).toBeDefined();
 		await h.clickCallback(refreshedRtok!);
 		expect(h.store.getChatSession(chatKey(1001))?.sessionId).toBe(longId);
+	});
+
+	test("normalizeThreadId ignores non-forum reply-chain IDs and preserves real forum topics", () => {
+		expect(
+			normalizeThreadId({ message_thread_id: 237762, chat: { is_forum: false } }),
+		).toBeUndefined();
+		expect(
+			normalizeThreadId({ message_thread_id: 237762, is_topic_message: false }),
+		).toBeUndefined();
+		expect(normalizeThreadId({ message_thread_id: 237762 })).toBeUndefined();
+		expect(
+			normalizeThreadId({ message_thread_id: 42, is_topic_message: true }),
+		).toBe(42);
+		expect(
+			normalizeThreadId({ message_thread_id: 42, chat: { is_forum: true } }),
+		).toBe(42);
+		expect(
+			normalizeThreadId({ message_thread_id: 0, is_topic_message: true }),
+		).toBeUndefined();
+		expect(
+			chatKey(-1003994824667, normalizeThreadId({ message_thread_id: 237762 })),
+		).toBe("-1003994824667");
+		expect(
+			chatKey(-1003994824667, normalizeThreadId({ message_thread_id: 42, is_topic_message: true })),
+		).toBe("-1003994824667:42");
 	});
 });

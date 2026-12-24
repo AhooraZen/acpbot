@@ -8,6 +8,7 @@ import type { AcpClient } from "../src/acp/client";
 import {
 	type NormalizedStepStatus,
 	normalizeStepStatus,
+	renderGroupProgressHtml,
 	renderStepsMarkdown,
 	renderTasksMarkdown,
 	stepStatusIcon,
@@ -24,6 +25,7 @@ import type { PermissionBroker } from "../src/handlers/permissions";
 import { type BotDeps, runTurn } from "../src/handlers/turn";
 import type { TelegramMcpBridge } from "../src/mcp/telegram-bridge";
 import { chatKey, SessionStore } from "../src/store";
+import { abortActiveTurn } from "../src/telegram/utils/active-turns";
 import { renderMiraThinkingText } from "../src/telegram/utils/formatter";
 
 const tempDirs: string[] = [];
@@ -749,5 +751,388 @@ describe("M4 executeTurn integration (R3 + R4 + R5 + draftStreamer + group statu
 		const realFooter = "<footer>Model &lt;A&amp;B&gt; · 2.5k tok · 420k/512k (82%) · /compact</footer>";
 		expect(fencedText.endsWith(realFooter)).toBe(true);
 		expect(fencedText.indexOf(realFooter)).toBeGreaterThan(fencedText.indexOf('<tg-button type="url"'));
+	});
+});
+
+describe("Swarm mode, group HTML tool display, background flush, and stop snapshot", () => {
+	test("tracks swarm title, sharded workers, kill, status, and morphs roster markdown", () => {
+		const tracker = new TurnProgressTracker(() => ({
+			cache: {
+				sessionId: "s-swarm",
+				configOptions: [
+					{ id: "model", name: "Model", type: "select", currentValue: "gemini-4", options: [] },
+					{ id: "thought_level", name: "Thought", type: "select", currentValue: "high", options: [] },
+				],
+				availableCommands: [],
+			},
+		}));
+
+		const titleDisp = tracker.ingestToolUpdate({
+			sessionUpdate: "tool_call",
+			toolCallId: "sw-title",
+			name: "swarm",
+			status: "completed",
+			args: { action: "title", title: "Fix acpbot" },
+		});
+		expect(titleDisp.hideFromToolList).toBe(true);
+		expect(tracker.hasSwarm()).toBe(true);
+		expect(tracker.getSwarmTitle()).toBe("Fix acpbot");
+
+		const addDisp = tracker.ingestToolUpdate({
+			sessionUpdate: "tool_call",
+			toolCallId: "sw-add-1",
+			name: "swarm",
+			status: "completed",
+			args: { action: "add", name: "worker", tasks: ["slice-a", "slice-b"], model: "flash" },
+		});
+		expect(addDisp.tasksUpdated).toBe(true);
+		expect(tracker.getTasks()).toHaveLength(2);
+		expect(tracker.hasRunningSubagentsOrSwarms()).toBe(true);
+		expect(tracker.getRunningTaskNames()).toEqual(["@worker-1", "@worker-2"]);
+
+		const statusDisp = tracker.ingestToolUpdate({
+			sessionUpdate: "tool_call",
+			toolCallId: "sw-stat",
+			name: "swarm",
+			status: "completed",
+			args: { action: "status" },
+		});
+		expect(statusDisp.hideFromToolList).toBe(true);
+		expect(statusDisp.tasksUpdated).toBe(false);
+
+		const killDisp = tracker.ingestToolUpdate({
+			sessionUpdate: "tool_call",
+			toolCallId: "sw-kill-1",
+			name: "swarm",
+			status: "completed",
+			args: { action: "kill", name: "worker-1" },
+		});
+		expect(killDisp.tasksUpdated).toBe(true);
+
+		const md = tracker.renderTasks();
+		expect(md).toContain("**Fix acpbot** (`1/2` active)");
+		expect(md).toContain("| Member / Task | Status | Model | Effort |");
+		expect(md).toContain("| **@worker-1** | ○ Idle | `Flash` | `High` |");
+		expect(md).toContain("| **@worker-2** | ● Active | `Flash` | `High` |");
+
+		tracker.finalizeTurn();
+		expect(tracker.hasRunningTasks()).toBe(false);
+	});
+
+	test("renderGroupProgressHtml renders clean escaped HTML with no raw markdown leakage", () => {
+		const html = renderGroupProgressHtml({
+			tools: [
+				{
+					name: "read_file",
+					preview: "src/<app>.ts",
+					status: "done",
+					startTime: Date.now() - 400,
+					durationMs: 400,
+				},
+				{
+					name: "run_command",
+					preview: "bun test && lint",
+					status: "running",
+					startTime: Date.now() - 3200,
+				},
+			],
+			steps: [
+				{ label: "Inspect <files>", status: "done" },
+				{ label: "Run tests", status: "in_progress" },
+			],
+			tasks: [
+				{
+					id: "w1",
+					kind: "subagent",
+					name: "turn-lifecycle",
+					running: true,
+					model: "Gemini 4",
+					effort: "High",
+					isSwarm: true,
+				},
+			],
+			elapsedMs: 12_300,
+			swarmTitle: "Polish & Fix",
+		});
+
+		expect(html).toContain("<blockquote><b>Polish &amp; Fix</b> · <code>1/1 active</code>");
+		expect(html).toContain("<b>Steps 1/2</b> — Run tests");
+		expect(html).toContain("✓ <code>read_file</code> · src/&lt;app&gt;.ts");
+		expect(html).toContain("● <b>@turn-lifecycle</b> <code>Gemini 4</code>");
+		expect(html).not.toContain("**");
+	});
+
+	test("flushes response while background task runs, edits on new output, and sends completion message", async () => {
+		const root = makeTempDir("acpbot-bg-");
+		const dataDir = join(root, "data");
+		const cwd = join(root, "proj");
+		mkdirSync(dataDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+
+		const store = new SessionStore(dataDir);
+		stores.push(store);
+		store.upsertChatSession(chatKey(3001), { sessionId: "sess-bg-1", cwd });
+		const listeners = new Map<string, Set<(u: AcpSessionUpdate) => void>>();
+
+		let finishPrompt!: () => void;
+		const promptGate = new Promise<void>((r) => {
+			finishPrompt = r;
+		});
+
+		const acp = {
+			isSessionAttached: () => true,
+			getSessionCache: () => ({
+				sessionId: "sess-bg-1",
+				configOptions: [
+					{ id: "model", name: "Model", type: "select", currentValue: "gemini-4", options: [] },
+				],
+				availableCommands: [],
+			}),
+			onSessionUpdate: (sid: string, fn: (u: AcpSessionUpdate) => void) => {
+				let set = listeners.get(sid);
+				if (!set) {
+					set = new Set();
+					listeners.set(sid, set);
+				}
+				set.add(fn);
+				return () => set?.delete(fn);
+			},
+			prompt: async (sid: string) => {
+				const emit = (u: AcpSessionUpdate) => {
+					for (const fn of listeners.get(sid) ?? []) fn(u);
+				};
+				emit({
+					sessionUpdate: "tool_call",
+					toolCallId: "bg-1",
+					name: "run_command",
+					status: "running",
+					args: { CommandLine: "bun run build", IsDaemon: true },
+					rawOutput: { TaskId: "task-bg-1" },
+				});
+				emit({
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "Build started in background." },
+				});
+				await promptGate;
+				emit({
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: " Done!" },
+				});
+				return { stopReason: "end_turn", usage: { totalTokens: 1200 } };
+			},
+			cancel: () => {},
+		} as unknown as AcpClient;
+
+		const deps: BotDeps = {
+			config: {
+				telegramBotToken: "123:TEST",
+				allowedUserIds: new Set([42]),
+				telegramApiRoot: "https://api.telegram.org",
+				defaultCwd: cwd,
+				agyBin: "agy",
+				acpSkipPermissions: true,
+				acpSandbox: false,
+				dataDir,
+			},
+			store,
+			acp,
+			permissions: {
+				bindSession() {},
+				unbindSession() {},
+				cancelForSession() {},
+			} as unknown as PermissionBroker,
+			mcpBridge: {
+				registerTarget() {},
+				getServerSpec: () => ({ type: "http", name: "telegram", url: "http://127.0.0.1:0", headers: [] }),
+			} as unknown as TelegramMcpBridge,
+		};
+
+		const bot = new Bot("123:TEST");
+		const apiCalls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+		bot.api.config.use(async (_prev, method, payload) => {
+			apiCalls.push({ method, payload: payload as Record<string, unknown> });
+			return {
+				ok: true,
+				result: {
+					message_id: 700 + apiCalls.length,
+					date: Math.floor(Date.now() / 1000),
+					chat: { id: 3001, type: "private" },
+					text: "ok",
+				},
+			} as never;
+		});
+
+		const ctx = {
+			chat: { id: 3001, type: "private" },
+			from: { id: 42, is_bot: false, first_name: "Test" },
+			message: {
+				message_id: 11,
+				date: Math.floor(Date.now() / 1000),
+				chat: { id: 3001, type: "private" },
+				text: "build it",
+			},
+			api: bot.api,
+		} as unknown as Parameters<typeof runTurn>[0];
+
+		const turnPromise = runTurn(ctx, deps, {
+			overrideText: "build it",
+			bgCommandIdleMs: 40,
+			longRunningFlushMs: 500,
+			partialEditThrottleMs: 20,
+		});
+
+		await new Promise((r) => setTimeout(r, 120));
+		const sendsBeforeDone = apiCalls.filter((c) => c.method === "sendRichMessage" || c.method === "sendMessage");
+		expect(sendsBeforeDone.length).toBeGreaterThanOrEqual(1);
+		const flushedText = String(
+			sendsBeforeDone[0]?.payload.text ??
+				(sendsBeforeDone[0]?.payload.rich_message as { markdown?: string } | undefined)?.markdown ??
+				"",
+		);
+		expect(flushedText).toContain("Build started in background.");
+		expect(flushedText).toContain("Still running:");
+
+		finishPrompt();
+		await turnPromise;
+
+		const edits = apiCalls.filter((c) => c.method === "editMessageText");
+		expect(edits.length).toBeGreaterThanOrEqual(1);
+		const allSentTexts = apiCalls
+			.filter((c) => c.method === "sendRichMessage" || c.method === "sendMessage")
+			.map((c) =>
+				String(
+					c.payload.text ??
+						(c.payload.rich_message as { markdown?: string } | undefined)?.markdown ??
+						"",
+				),
+			);
+		expect(allSentTexts.some((t) => t.includes("The agent completed"))).toBe(true);
+	});
+
+	test("user_stop delivers already-generated response, tools called, and token usage", async () => {
+		const root = makeTempDir("acpbot-stop-");
+		const dataDir = join(root, "data");
+		const cwd = join(root, "proj");
+		mkdirSync(dataDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+
+		const store = new SessionStore(dataDir);
+		stores.push(store);
+		store.upsertChatSession(chatKey(4001), { sessionId: "sess-stop-1", cwd });
+		const listeners = new Map<string, Set<(u: AcpSessionUpdate) => void>>();
+
+		let abortSeen!: () => void;
+		const cancelledGate = new Promise<void>((r) => {
+			abortSeen = r;
+		});
+
+		const acp = {
+			isSessionAttached: () => true,
+			getSessionCache: () => ({
+				sessionId: "sess-stop-1",
+				configOptions: [
+					{ id: "model", name: "Model", type: "select", currentValue: "gemini-4", options: [] },
+				],
+				availableCommands: [],
+			}),
+			onSessionUpdate: (sid: string, fn: (u: AcpSessionUpdate) => void) => {
+				let set = listeners.get(sid);
+				if (!set) {
+					set = new Set();
+					listeners.set(sid, set);
+				}
+				set.add(fn);
+				return () => set?.delete(fn);
+			},
+			prompt: async (sid: string, _blocks: unknown, signal?: AbortSignal) => {
+				const emit = (u: AcpSessionUpdate) => {
+					for (const fn of listeners.get(sid) ?? []) fn(u);
+				};
+				emit({
+					sessionUpdate: "tool_call",
+					toolCallId: "t-stop-1",
+					name: "read_file",
+					status: "completed",
+					args: { Path: "src/index.ts" },
+				});
+				emit({
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: "Partial answer before stop." },
+				});
+				signal?.addEventListener("abort", () => abortSeen(), { once: true });
+				await cancelledGate;
+				return { stopReason: "cancelled", usage: { totalTokens: 3400 } };
+			},
+			cancel: () => {},
+		} as unknown as AcpClient;
+
+		const deps: BotDeps = {
+			config: {
+				telegramBotToken: "123:TEST",
+				allowedUserIds: new Set([42]),
+				telegramApiRoot: "https://api.telegram.org",
+				defaultCwd: cwd,
+				agyBin: "agy",
+				acpSkipPermissions: true,
+				acpSandbox: false,
+				dataDir,
+			},
+			store,
+			acp,
+			permissions: {
+				bindSession() {},
+				unbindSession() {},
+				cancelForSession() {},
+			} as unknown as PermissionBroker,
+			mcpBridge: {
+				registerTarget() {},
+				getServerSpec: () => ({ type: "http", name: "telegram", url: "http://127.0.0.1:0", headers: [] }),
+			} as unknown as TelegramMcpBridge,
+		};
+
+		const bot = new Bot("123:TEST");
+		const apiCalls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+		bot.api.config.use(async (_prev, method, payload) => {
+			apiCalls.push({ method, payload: payload as Record<string, unknown> });
+			return {
+				ok: true,
+				result: {
+					message_id: 800 + apiCalls.length,
+					date: Math.floor(Date.now() / 1000),
+					chat: { id: 4001, type: "private" },
+					text: "ok",
+				},
+			} as never;
+		});
+
+		const ctx = {
+			chat: { id: 4001, type: "private" },
+			from: { id: 42, is_bot: false, first_name: "Test" },
+			message: {
+				message_id: 19,
+				date: Math.floor(Date.now() / 1000),
+				chat: { id: 4001, type: "private" },
+				text: "analyze",
+			},
+			api: bot.api,
+		} as unknown as Parameters<typeof runTurn>[0];
+
+		const turnPromise = runTurn(ctx, deps, { overrideText: "analyze" });
+		await new Promise((r) => setTimeout(r, 30));
+		expect(abortActiveTurn(4001, "user_stop", 42)).toBe(true);
+		await turnPromise;
+
+		const finalSend = [...apiCalls]
+			.reverse()
+			.find((c) => c.method === "sendRichMessage" || c.method === "sendMessage");
+		const text = String(
+			finalSend?.payload.text ??
+				(finalSend?.payload.rich_message as { markdown?: string } | undefined)?.markdown ??
+				"",
+		);
+		expect(text).toContain("Partial answer before stop.");
+		expect(text).toContain("Tools (1)");
+		expect(text).toContain("3.4k tok");
+		expect(text).toContain("Stopped");
 	});
 });

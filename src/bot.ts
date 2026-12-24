@@ -4,6 +4,7 @@ import type { AcpClient } from "./acp/client";
 import type { AppConfig } from "./config";
 import { AlbumCollector } from "./handlers/album";
 import {
+	BUILTIN_BOT_COMMANDS,
 	handleStatusCommand,
 	handleStopCommand,
 	handleUsageCommand,
@@ -13,7 +14,7 @@ import { PermissionBroker } from "./handlers/permissions";
 import { QuestionBroker } from "./handlers/questions";
 import { type BotDeps, runTurn } from "./handlers/turn";
 import { TelegramMcpBridge } from "./mcp/telegram-bridge";
-import { chatKey, type SessionStore } from "./store";
+import { chatKey, normalizeThreadId, type SessionStore } from "./store";
 import {
 	abortActiveTurn,
 	cleanupTurnArtifacts,
@@ -36,6 +37,54 @@ interface RawStopUpdate {
 		message_thread_id?: number;
 		draft_id?: number;
 	};
+}
+
+export const GROUP_TRIGGER_PHRASES = ["acp"] as const;
+const ADDRESSED_MEDIA_GROUP_TTL_MS = 2 * 60 * 1000;
+const EMPTY_TRIGGER_COOLDOWN_MS = 10 * 1000;
+const MAX_TRACKED_MEDIA_GROUPS = 500;
+const DEFAULT_REPLY_FALLBACK_TEXT = "Please review and reply to this message";
+const DEFAULT_FILE_FALLBACK_TEXT = "Please review and reply to this file";
+
+/** Match a leading group trigger word (case-insensitive, word/punctuation bounded) and strip it. */
+export function matchAndStripPrefixTrigger(text: string): {
+	readonly matched: boolean;
+	readonly stripped: string;
+} {
+	const trimmed = text.trim();
+	const lowerTrimmed = trimmed.toLowerCase();
+	for (const phrase of GROUP_TRIGGER_PHRASES) {
+		const isLatin = /^[a-z]/i.test(phrase);
+		const matched = isLatin
+			? lowerTrimmed.startsWith(phrase.toLowerCase())
+			: trimmed.startsWith(phrase);
+		if (!matched) continue;
+		const after = trimmed.slice(phrase.length);
+		if (after.length === 0 || /^[\s\u200c\u200d.,!?؟،؛:\-_]/.test(after)) {
+			const stripped = after.replace(/^[\s\u200c\u200d.,!?؟،؛:\-_]+/, "").trim();
+			return { matched: true, stripped };
+		}
+	}
+	return { matched: false, stripped: text };
+}
+
+function getGroupBotMentionRegex(username: string): RegExp {
+	const escaped = username.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+	return new RegExp(`(?:^|(?<=\\W))@${escaped}\\b`, "gi");
+}
+
+function setBoundedExpiry(map: Map<string, number>, key: string, expiresAt: number): void {
+	if (map.size >= MAX_TRACKED_MEDIA_GROUPS && !map.has(key)) {
+		const now = Date.now();
+		for (const [k, exp] of map) {
+			if (exp <= now) map.delete(k);
+		}
+		if (map.size >= MAX_TRACKED_MEDIA_GROUPS) {
+			const oldest = map.keys().next().value;
+			if (oldest !== undefined) map.delete(oldest);
+		}
+	}
+	map.set(key, expiresAt);
 }
 
 /** Create configured Grammy bot with pre-sequentialize stop/permission/album routing. */
@@ -62,8 +111,22 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 	const albums = new AlbumCollector((albumCtx, messages) =>
 		runTurn(albumCtx, deps, { messages }),
 	);
+	const addressedMediaGroups = new Map<string, number>();
+	const emptyTriggerCooldowns = new Map<number, number>();
+	let cachedMe: { id: number; username?: string } | null = null;
 
-	// 1. Pre-sequentialize 0ms middleware: auth gate, native draft stop, /stop, permissions, and album batching
+	const getBotIdentity = async (): Promise<{ id: number; username?: string }> => {
+		if (bot.botInfo) {
+			cachedMe = { id: bot.botInfo.id, username: bot.botInfo.username };
+			return cachedMe;
+		}
+		if (cachedMe) return cachedMe;
+		const me = await bot.api.getMe();
+		cachedMe = { id: me.id, username: me.username };
+		return cachedMe;
+	};
+
+	// 1. Pre-sequentialize 0ms middleware: auth gate, group trigger gate, native draft stop, /stop, permissions, and album batching
 	bot.use(async (ctx, next) => {
 		const raw = ctx.update as unknown as RawStopUpdate;
 
@@ -86,8 +149,9 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 			) {
 				return;
 			}
-			const key = chatKey(stopChatId, stop.message_thread_id);
-			const rec = store.getChatSession(key);
+			const rec =
+				store.getChatSession(chatKey(stopChatId, stop.message_thread_id)) ??
+				store.getChatSession(chatKey(stopChatId));
 			setChatAbortEpoch(stopChatId, Date.now(), stopUserId);
 			abortActiveTurn(stopChatId, "user_stop", stopUserId);
 			if (rec?.sessionId) {
@@ -118,6 +182,123 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 			return;
 		}
 
+		const msg = ctx.message ?? ctx.editedMessage;
+		const chatType = ctx.chat?.type;
+		const isGroupChat = chatType === "group" || chatType === "supergroup";
+		if (isGroupChat && msg && ctx.chat?.id) {
+			const groupChatId = ctx.chat.id;
+			const threadId = normalizeThreadId(msg);
+			const me = await getBotIdentity();
+			const mediaGroupId =
+				"media_group_id" in msg && msg.media_group_id ? String(msg.media_group_id) : undefined;
+			const groupKey = mediaGroupId ? `${groupChatId}:${mediaGroupId}` : undefined;
+			const markAddressedAlbum = () => {
+				if (groupKey) {
+					setBoundedExpiry(addressedMediaGroups, groupKey, Date.now() + ADDRESSED_MEDIA_GROUP_TTL_MS);
+				}
+			};
+			const rawContent =
+				("text" in msg && typeof msg.text === "string" ? msg.text : undefined) ??
+				("caption" in msg && typeof msg.caption === "string" ? msg.caption : undefined) ??
+				"";
+			const trimmedContent = rawContent.trim();
+
+			let addressed = false;
+			if (groupKey) {
+				const exp = addressedMediaGroups.get(groupKey);
+				if (exp && exp > Date.now()) {
+					addressed = true;
+				}
+			}
+
+			const replyTo = msg.reply_to_message;
+			const isForumTopicRootReply = Boolean(
+				replyTo &&
+					(("forum_topic_created" in replyTo && replyTo.forum_topic_created) ||
+						(threadId !== undefined && replyTo.message_id === threadId)),
+			);
+			// Direct reply to THIS bot only (never indirect chains through another/unauthorized user).
+			if (!addressed && !isForumTopicRootReply && replyTo?.from?.is_bot && replyTo.from.id === me.id) {
+				addressed = true;
+				markAddressedAlbum();
+			}
+
+			if (!addressed && trimmedContent.startsWith("/")) {
+				const cmdMatch = trimmedContent.match(/^\/([^\s@]+)(?:@([^\s@]+))?/);
+				const cmdName = cmdMatch?.[1]?.toLowerCase() ?? "";
+				const targetBot = cmdMatch?.[2];
+				if (targetBot && me.username && targetBot.toLowerCase() !== me.username.toLowerCase()) {
+					return;
+				}
+				const addressedByMention = Boolean(
+					targetBot && me.username && targetBot.toLowerCase() === me.username.toLowerCase(),
+				);
+				if (addressedByMention || BUILTIN_BOT_COMMANDS.has(cmdName)) {
+					addressed = true;
+					markAddressedAlbum();
+				} else {
+					return;
+				}
+			}
+
+			const replyBareHint = async (): Promise<void> => {
+				const now = Date.now();
+				const until = emptyTriggerCooldowns.get(userId);
+				if (until && until > now) return;
+				emptyTriggerCooldowns.set(userId, now + EMPTY_TRIGGER_COOLDOWN_MS);
+				const hint = `Send a prompt after \`${GROUP_TRIGGER_PHRASES[0]}\`, reply to my message, or @mention me.`;
+				await ctx.api
+					.sendMessage(groupChatId, hint, {
+						...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+						reply_parameters: {
+							message_id: msg.message_id,
+							allow_sending_without_reply: true,
+						},
+					})
+					.catch(() => {});
+			};
+
+			if (!addressed && trimmedContent) {
+				const prefixMatch = matchAndStripPrefixTrigger(trimmedContent);
+				if (prefixMatch.matched) {
+					if (!prefixMatch.stripped && !replyTo) {
+						await replyBareHint();
+						return;
+					}
+					if ("text" in msg && typeof msg.text === "string") {
+						msg.text = prefixMatch.stripped || DEFAULT_REPLY_FALLBACK_TEXT;
+					} else if ("caption" in msg && typeof msg.caption === "string") {
+						msg.caption = prefixMatch.stripped || DEFAULT_FILE_FALLBACK_TEXT;
+					}
+					addressed = true;
+					markAddressedAlbum();
+				}
+			}
+
+			if (!addressed && me.username && trimmedContent.includes("@")) {
+				const mentionRegex = getGroupBotMentionRegex(me.username);
+				if (mentionRegex.test(trimmedContent)) {
+					mentionRegex.lastIndex = 0;
+					const strippedMention = trimmedContent.replace(mentionRegex, "").trim();
+					if (!strippedMention && !replyTo) {
+						await replyBareHint();
+						return;
+					}
+					if ("text" in msg && typeof msg.text === "string") {
+						msg.text = strippedMention || DEFAULT_REPLY_FALLBACK_TEXT;
+					} else if ("caption" in msg && typeof msg.caption === "string") {
+						msg.caption = strippedMention || DEFAULT_FILE_FALLBACK_TEXT;
+					}
+					addressed = true;
+					markAddressedAlbum();
+				}
+			}
+
+			if (!addressed) {
+				return;
+			}
+		}
+
 		const text = ctx.message?.text?.trim();
 		if (text && /^\/stop(?:@\S+)?(?:\s|$)/i.test(text)) {
 			await handleStopCommand(ctx, deps);
@@ -133,7 +314,7 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 		}
 
 		if (ctx.message?.media_group_id && ctx.chat?.id) {
-			const key = chatKey(ctx.chat.id, ctx.message.message_thread_id);
+			const key = chatKey(ctx.chat.id, normalizeThreadId(ctx.message));
 			if (albums.push(ctx, key)) {
 				return;
 			}
@@ -148,7 +329,7 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 			const chatId = ctx.chat?.id;
 			if (!chatId) return undefined;
 			const threadId =
-				ctx.message?.message_thread_id ?? ctx.callbackQuery?.message?.message_thread_id;
+				normalizeThreadId(ctx.message) ?? normalizeThreadId(ctx.callbackQuery?.message);
 			return chatKey(chatId, threadId);
 		}),
 	);

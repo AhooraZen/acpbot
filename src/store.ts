@@ -26,6 +26,22 @@ interface RawChatRow {
 	updated_at: number;
 }
 
+export interface ThreadMessageLike {
+	readonly message_thread_id?: number;
+	readonly is_topic_message?: boolean;
+	readonly chat?: { readonly is_forum?: boolean };
+}
+
+/** Return message_thread_id only for real forum topics, ignoring non-forum reply-chain IDs. */
+export function normalizeThreadId(msg: ThreadMessageLike | undefined): number | undefined {
+	if (!msg) return undefined;
+	if (msg.is_topic_message === false) return undefined;
+	const tid = msg.message_thread_id;
+	if (typeof tid !== "number" || tid <= 0) return undefined;
+	if (msg.is_topic_message === true || msg.chat?.is_forum === true) return tid;
+	return undefined;
+}
+
 export function chatKey(chatId: number, threadId?: number): string {
 	return threadId !== undefined && threadId > 0 ? `${chatId}:${threadId}` : String(chatId);
 }
