@@ -223,16 +223,11 @@ export class PermissionBroker {
 		});
 
 		const decisionMark = isDenyOption(chosen) ? "✗" : "✓";
-		const ack = ctx.answerCallbackQuery({ text: chosen.name }).catch(() => {});
+		const ack = ctx.answerCallbackQuery({ text: `${decisionMark} ${chosen.name}` }).catch(() => {});
 		if (entry.messageId) {
-			const updated = `${entry.summaryMarkdown}\n\n<footer>${decisionMark} Decision: ==${sanitizeFooterText(chosen.name)}==</footer>`;
 			await Promise.all([
 				ack,
-				editRichMessage(this.api, entry.target.chatId, entry.messageId, updated, {
-					threadId: entry.target.threadId,
-					noCollapse: true,
-					other: { reply_markup: { inline_keyboard: [] } },
-				}).catch(() => {}),
+				this.api.deleteMessage(entry.target.chatId, entry.messageId).catch(() => {}),
 			]);
 		} else {
 			await ack;
