@@ -691,3 +691,134 @@ describe("R2 cross-project resumeChatSession and /sessions filter/ID callbacks",
 		).toBe("-1003994824667:42");
 	});
 });
+
+describe("R3 /model <query> and /effort <level> selection, fallback, and UI", () => {
+	test("/model ultra (single match) selects model and preserves xhigh effort", async () => {
+		const h = createHarness();
+		const key = chatKey(1001);
+		await h.sendCommand("/model");
+		await h.clickCallback("model:effort:xhigh");
+		expect(h.store.getChatSession(key)?.thoughtLevel).toBe("xhigh");
+
+		h.acp.calls.length = 0;
+		await h.sendCommand("/model ultra");
+		const sid = h.store.getChatSession(key)!.sessionId!;
+		expect(h.store.getChatSession(key)?.modelId).toBe(LONG_MODEL_ID);
+		expect(h.store.getChatSession(key)?.thoughtLevel).toBe("xhigh");
+		expect(h.acp.calls).toContainEqual({
+			method: "setConfigOption",
+			args: [sid, "model", LONG_MODEL_ID],
+		});
+		expect(h.acp.calls).toContainEqual({
+			method: "setConfigOption",
+			args: [sid, "thought_level", "xhigh"],
+		});
+		expect(h.lastMessageText()).toContain("Gemini Ultra Experimental");
+		expect(h.lastMessageText()).toContain("xhigh");
+	});
+
+	test("/model lite (single match without xhigh) falls back to high without clobbering xhigh", async () => {
+		const h = createHarness();
+		const key = chatKey(1001);
+		await h.sendCommand("/model");
+		await h.clickCallback("model:effort:xhigh");
+		expect(h.store.getChatSession(key)?.thoughtLevel).toBe("xhigh");
+
+		h.acp.calls.length = 0;
+		await h.sendCommand("/model lite");
+		const sid = h.store.getChatSession(key)!.sessionId!;
+		expect(h.store.getChatSession(key)?.modelId).toBe(NO_XHIGH_MODEL_ID);
+		expect(h.store.getChatSession(key)?.thoughtLevel).toBe("xhigh");
+		expect(h.acp.calls).toContainEqual({
+			method: "setConfigOption",
+			args: [sid, "thought_level", "high"],
+		});
+		const text = h.lastMessageText();
+		expect(text).toContain("Gemini Flash Lite");
+		expect(text).toMatch(/XHigh.*unavailable.*High/i);
+	});
+
+	test("/model gemini (2 matches) offers <=64B buttons that resolve both model:seti:1 and model:set:<id>", async () => {
+		const h = createHarness();
+		const key = chatKey(1001);
+		await h.sendCommand("/model gemini");
+
+		const callbacks = h.lastKeyboardCallbacks();
+		expect(callbacks).toContain("model:seti:1");
+		expect(callbacks).toContain(`model:set:${NO_XHIGH_MODEL_ID}`);
+		expect(callbacks).not.toContain(`model:set:${SHORT_MODEL_ID}`);
+		for (const cb of callbacks) {
+			expect(Buffer.byteLength(cb, "utf8")).toBeLessThanOrEqual(64);
+		}
+		expect(h.lastMessageText()).toContain("Multiple Models Matched");
+
+		await h.clickCallback("model:seti:1");
+		expect(h.store.getChatSession(key)?.modelId).toBe(LONG_MODEL_ID);
+
+		await h.clickCallback(`model:set:${NO_XHIGH_MODEL_ID}`);
+		expect(h.store.getChatSession(key)?.modelId).toBe(NO_XHIGH_MODEL_ID);
+	});
+
+	test("/model neon (0 matches) reports not found and offers Browse Models button", async () => {
+		const h = createHarness();
+		await h.sendCommand("/model neon");
+
+		const text = h.lastMessageText();
+		const callbacks = h.lastKeyboardCallbacks();
+		expect(text).toContain("Model Not Found");
+		expect(text).toContain("neon");
+		expect(callbacks).toContain("menu:model");
+	});
+
+	test("/effort xhigh on model without xhigh reports unavailable and lists only available effort buttons", async () => {
+		const h = createHarness();
+		const key = chatKey(1001);
+		await h.sendCommand("/model lite");
+		expect(h.store.getChatSession(key)?.modelId).toBe(NO_XHIGH_MODEL_ID);
+
+		h.acp.calls.length = 0;
+		await h.sendCommand("/effort xhigh");
+		const text = h.lastMessageText();
+		const callbacks = h.lastKeyboardCallbacks();
+
+		expect(text).toContain("Gemini Flash Lite");
+		expect(text).toContain("does not have the");
+		expect(text).toContain("XHigh");
+		expect(callbacks).toContain("effort:set:none");
+		expect(callbacks).toContain("effort:set:low");
+		expect(callbacks).toContain("effort:set:medium");
+		expect(callbacks).toContain("effort:set:high");
+		expect(callbacks).not.toContain("effort:set:xhigh");
+		expect(h.acp.calls.some((c) => c.method === "setConfigOption" && c.args[1] === "thought_level")).toBe(
+			false,
+		);
+	});
+
+	test("/effort medium updates ACP + store and shows Model — Medium output", async () => {
+		const h = createHarness();
+		const key = chatKey(1001);
+		await h.sendCommand("/model lite");
+
+		h.acp.calls.length = 0;
+		await h.sendCommand("/effort medium");
+		const sid = h.store.getChatSession(key)!.sessionId!;
+		expect(h.store.getChatSession(key)?.thoughtLevel).toBe("medium");
+		expect(h.acp.calls).toContainEqual({
+			method: "setConfigOption",
+			args: [sid, "thought_level", "medium"],
+		});
+		expect(h.lastMessageText()).toContain("Gemini Flash Lite — Medium");
+	});
+
+	test("bare /effort displays both active Model and Effort", async () => {
+		const h = createHarness();
+		await h.sendCommand("/model lite");
+		await h.sendCommand("/effort medium");
+		await h.sendCommand("/effort");
+
+		const text = h.lastMessageText();
+		expect(text).toContain("Gemini Flash Lite");
+		expect(text).toContain("Medium");
+		expect(text).toContain("medium");
+	});
+});
