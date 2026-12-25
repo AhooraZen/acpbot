@@ -418,30 +418,53 @@ export function renderStepsMarkdown(
 
 	let doneCount = 0;
 	let hasUnfinished = false;
+	let firstActiveIdx = -1;
 	for (let i = 0; i < total; i++) {
 		const st = steps[i]!.status;
 		if (st === "done") {
 			doneCount += 1;
-		} else if (st !== "skipped") {
-			hasUnfinished = true;
+		} else {
+			if (st !== "skipped") hasUnfinished = true;
+			if (firstActiveIdx === -1 && (st === "in_progress" || st === "failed")) {
+				firstActiveIdx = i;
+			}
+		}
+	}
+	if (firstActiveIdx === -1) {
+		for (let i = 0; i < total; i++) {
+			if (steps[i]!.status === "undone") {
+				firstActiveIdx = i;
+				break;
+			}
 		}
 	}
 
 	const collapsible = options?.collapsible ?? false;
+	const bar = collapsible ? "" : renderMiniBar(doneCount, total, 6);
 	const header = collapsible
 		? `<details${hasUnfinished ? " open" : ""}><summary>Steps (${doneCount}/${total})</summary>`
-		: `**Steps** (\`${doneCount}/${total}\`)`;
+		: `**Steps** (\`${doneCount}/${total}\`) \`${bar}\``;
 	const footer = collapsible ? "</details>" : "";
 
-	const maxItems = options?.maxItems ?? total;
+	const maxItems = options?.maxItems ?? (collapsible ? total : Math.min(total, 6));
 	const maxChars = options?.maxChars ?? 3000;
 	const reserveFooter = footer ? footer.length + 2 : 0;
 
+	let winStart = 0;
+	if (!collapsible && total > maxItems && firstActiveIdx >= maxItems) {
+		winStart = Math.min(total - maxItems, Math.max(0, firstActiveIdx - 1));
+	}
+
 	const lines: string[] = [header, ""];
 	let usedChars = header.length + 2;
+	if (winStart > 0) {
+		const earlierNote = `*… ${winStart} earlier*`;
+		lines.push(earlierNote, "");
+		usedChars += earlierNote.length + 2;
+	}
 	let shown = 0;
 
-	for (let i = 0; i < total && shown < maxItems; i++) {
+	for (let i = winStart; i < total && shown < maxItems; i++) {
 		const line = formatStepMarkdownLine(steps[i]!);
 		const nextLen = usedChars + 1 + line.length;
 		if (nextLen > maxChars - reserveFooter - 24 && shown > 0) break;
@@ -450,7 +473,7 @@ export function renderStepsMarkdown(
 		shown += 1;
 	}
 
-	const remaining = total - shown;
+	const remaining = total - (winStart + shown);
 	if (remaining > 0) {
 		lines.push("", `*… +${remaining} more*`);
 	}
@@ -604,16 +627,301 @@ function escapeMdTableCell(text: string): string {
 
 const GROUP_STOP_BUTTON =
 	'<tg-button-row><tg-button type="callback_data" style="danger" data="turn:stop">Stop</tg-button></tg-button-row>';
+const BUTTON_ROW_RE = /<tg-button-row\b[^>]*>[\s\S]*?<\/tg-button-row>/gi;
+const INCOMPLETE_ENTITY_TAIL_RE = /&[A-Za-z0-9#]{0,6}$/;
+const DEFAULT_GROUP_FINAL_MAX_CHARS = 30_000;
+
+function stripTgThinkingTags(text: string): string {
+	return text && text.includes("<") ? text.replace(TG_THINKING_TAG_RE, "") : text;
+}
+
+function sanitizeDetailsContent(raw: string): string {
+	if (!raw) return "";
+	const redacted = raw.length >= 8 ? redactSensitiveSecrets(raw) : raw;
+	return escapeRichText(redacted).trim();
+}
+
+/** Clip text cleanly within maxLen without splitting surrogate pairs or HTML entities. */
+function clipTextCleanly(text: string, maxLen: number): string {
+	if (text.length <= maxLen) return text;
+	if (maxLen <= 1) return "";
+	let cut = maxLen - 1;
+	if (cut > 0) {
+		const prevCode = text.charCodeAt(cut - 1);
+		if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+			cut -= 1;
+		}
+	}
+	const nl = text.lastIndexOf("\n", cut - 1);
+	if (nl >= Math.floor(cut * 0.5)) {
+		cut = nl;
+	}
+	const head = text.slice(0, Math.max(0, cut));
+	const entityMatch = head.match(INCOMPLETE_ENTITY_TAIL_RE);
+	const safeHead = entityMatch ? head.slice(0, head.length - entityMatch[0].length) : head;
+	const trimmed = safeHead.trimEnd();
+	return trimmed ? `${trimmed}…` : "";
+}
+
+/** Build ONE collapsed Bot API 10.4 `<details>` block that always closes cleanly within budget. */
+function buildCollapsedDetailsBlock(
+	summary: string,
+	sections: readonly string[],
+	budget: number,
+): string {
+	const nonEmpty: string[] = [];
+	for (let i = 0; i < sections.length; i++) {
+		const s = sections[i]!.trim();
+		if (s) nonEmpty.push(s);
+	}
+	if (nonEmpty.length === 0) return "";
+
+	const cleanSummary = escapeRichText(sanitizeInlineLabel(summary, 96)) || "Details";
+	const openTag = `<details><summary>${cleanSummary}</summary>\n\n`;
+	const closeTag = "\n\n</details>";
+	const wrapperLen = openTag.length + closeTag.length;
+	if (budget <= wrapperLen) return "";
+
+	const innerBudget = budget - wrapperLen;
+	const kept: string[] = [];
+	let used = 0;
+
+	for (let i = 0; i < nonEmpty.length; i++) {
+		const sec = nonEmpty[i]!;
+		const sep = kept.length > 0 ? 2 : 0;
+		if (used + sep + sec.length <= innerBudget) {
+			kept.push(sec);
+			used += sep + sec.length;
+			continue;
+		}
+		const remaining = innerBudget - used - sep;
+		if (remaining >= 24) {
+			const clipped = clipTextCleanly(sec, remaining);
+			if (clipped) {
+				kept.push(clipped);
+			}
+		}
+		break;
+	}
+
+	if (kept.length === 0) return "";
+	return `${openTag}${kept.join("\n\n")}${closeTag}`;
+}
+
+/**
+ * Extract `<tg-button-row>...</tg-button-row>` outside fenced/inline code spans
+ * so action buttons stay outside `</details>` without touching code examples.
+ */
+function extractButtonRowsOutsideCode(markdown: string): {
+	body: string;
+	buttons: string[];
+} {
+	if (!markdown.includes("<tg-button-row")) {
+		return { body: markdown, buttons: [] };
+	}
+
+	const buttons: string[] = [];
+	let out = "";
+	let i = 0;
+	let inFence = false;
+	let fenceChar = "";
+	let fenceLen = 0;
+	let atLineStart = true;
+
+	while (i < markdown.length) {
+		if (atLineStart) {
+			let p = i;
+			while (p < markdown.length && markdown[p] === " " && p - i < 3) p += 1;
+			const ch = markdown[p];
+			if (ch === "`" || ch === "~") {
+				let end = p;
+				while (end < markdown.length && markdown[end] === ch) end += 1;
+				const runLen = end - p;
+				if (runLen >= 3) {
+					const lineEnd = markdown.indexOf("\n", end);
+					const sliceEnd = lineEnd === -1 ? markdown.length : lineEnd + 1;
+					if (!inFence) {
+						inFence = true;
+						fenceChar = ch;
+						fenceLen = runLen;
+					} else if (ch === fenceChar && runLen >= fenceLen) {
+						const rest = markdown.slice(end, lineEnd === -1 ? markdown.length : lineEnd);
+						if (!rest.trim()) {
+							inFence = false;
+							fenceChar = "";
+							fenceLen = 0;
+						}
+					}
+					out += markdown.slice(i, sliceEnd);
+					i = sliceEnd;
+					atLineStart = true;
+					continue;
+				}
+			}
+		}
+
+		if (inFence) {
+			const nl = markdown.indexOf("\n", i);
+			const end = nl === -1 ? markdown.length : nl + 1;
+			out += markdown.slice(i, end);
+			i = end;
+			atLineStart = true;
+			continue;
+		}
+
+		// Skip inline backtick code spans
+		if (markdown[i] === "`") {
+			let tickEnd = i;
+			while (tickEnd < markdown.length && markdown[tickEnd] === "`") tickEnd += 1;
+			const ticks = markdown.slice(i, tickEnd);
+			const closeIdx = markdown.indexOf(ticks, tickEnd);
+			if (closeIdx !== -1) {
+				const nlBetween = markdown.indexOf("\n", tickEnd);
+				if (nlBetween === -1 || nlBetween > closeIdx) {
+					const spanEnd = closeIdx + ticks.length;
+					out += markdown.slice(i, spanEnd);
+					i = spanEnd;
+					atLineStart = false;
+					continue;
+				}
+			}
+			out += ticks;
+			i = tickEnd;
+			atLineStart = false;
+			continue;
+		}
+
+		if (markdown.startsWith("<tg-button-row", i)) {
+			BUTTON_ROW_RE.lastIndex = i;
+			const match = BUTTON_ROW_RE.exec(markdown);
+			if (match && match.index === i) {
+				buttons.push(stripTgThinkingTags(match[0]));
+				i += match[0].length;
+				atLineStart = false;
+				continue;
+			}
+		}
+
+		const ch = markdown[i]!;
+		out += ch;
+		atLineStart = ch === "\n";
+		i += 1;
+	}
+
+	return {
+		body: buttons.length > 0 ? out.replace(/\n{3,}/g, "\n\n").trim() : markdown,
+		buttons,
+	};
+}
+
+/**
+ * Wrap group-chat thinking, intermediate undone output, progress, and tool traces inside
+ * ONE giant collapsed `<details>` block while keeping the visible reply, action buttons,
+ * and plain+`==highlight==` `<footer>` outside. Never emits `<tg-thinking>`.
+ */
+export function wrapGroupCollapsedOutput(params: {
+	body: string;
+	thoughtText?: string;
+	intermediateOutput?: string;
+	progressMarkdown?: string;
+	toolsMarkdown?: string;
+	summary?: string;
+	notice?: string;
+	footer?: string;
+	buttons?: string;
+	maxChars?: number;
+}): string {
+	const maxChars = params.maxChars ?? DEFAULT_GROUP_FINAL_MAX_CHARS;
+	const cleanBodyRaw = stripTgThinkingTags(params.body).trim();
+	const extracted = extractButtonRowsOutsideCode(cleanBodyRaw);
+	const bodyText = extracted.body;
+
+	const detailSections: string[] = [];
+	const summaryParts: string[] = [];
+
+	const cleanThought = params.thoughtText ? sanitizeDetailsContent(params.thoughtText) : "";
+	if (cleanThought) {
+		detailSections.push(`**Thinking**\n\n${cleanThought}`);
+		summaryParts.push("Thinking");
+	}
+
+	const cleanIntermediate = params.intermediateOutput
+		? sanitizeDetailsContent(params.intermediateOutput)
+		: "";
+	if (cleanIntermediate) {
+		detailSections.push(`**Previous output**\n\n${cleanIntermediate}`);
+		summaryParts.push("Previous output");
+	}
+
+	const cleanProgress = params.progressMarkdown ? stripTgThinkingTags(params.progressMarkdown).trim() : "";
+	if (cleanProgress) {
+		detailSections.push(cleanProgress);
+		summaryParts.push("Progress");
+	}
+
+	const cleanTools = params.toolsMarkdown ? stripTgThinkingTags(params.toolsMarkdown).trim() : "";
+	if (cleanTools) {
+		detailSections.push(cleanTools);
+		summaryParts.push("Tools");
+	}
+
+	const tailBlocks: string[] = [];
+	const cleanNotice = params.notice ? stripTgThinkingTags(params.notice).trim() : "";
+	if (cleanNotice) tailBlocks.push(cleanNotice);
+
+	const buttonBlocks = [...extracted.buttons];
+	const extraButtons = params.buttons ? stripTgThinkingTags(params.buttons).trim() : "";
+	if (extraButtons) buttonBlocks.push(extraButtons);
+	if (buttonBlocks.length > 0) tailBlocks.push(buttonBlocks.join("\n\n"));
+
+	const cleanFooter = params.footer ? stripTgThinkingTags(params.footer).trim() : "";
+	if (cleanFooter) tailBlocks.push(cleanFooter);
+
+	let tailLen = 0;
+	for (let i = 0; i < tailBlocks.length; i++) {
+		tailLen += 2 + tailBlocks[i]!.length;
+	}
+
+	const parts: string[] = [];
+	let used = tailLen;
+	if (bodyText) {
+		parts.push(bodyText);
+		used += bodyText.length;
+	}
+
+	if (detailSections.length > 0) {
+		const summaryLabel =
+			params.summary?.trim() || `Details · ${summaryParts.join(" · ")}`;
+		const sep = parts.length > 0 ? 2 : 0;
+		const detailsBudget = maxChars - used - sep;
+		const detailsBlock = buildCollapsedDetailsBlock(
+			summaryLabel,
+			detailSections,
+			detailsBudget,
+		);
+		if (detailsBlock) {
+			parts.push(detailsBlock);
+		}
+	}
+
+	for (let i = 0; i < tailBlocks.length; i++) {
+		parts.push(tailBlocks[i]!);
+	}
+	return parts.join("\n\n");
+}
 
 /**
  * Render a native Bot API 10.4 Rich Message status card for group chats.
- * Never uses draft-only `<tg-thinking>`; uses `<aside>`, native task lists,
- * compact 3-column GFM pipe tables, strict plain+`==highlight==` `<footer>`, and a Stop button.
+ * Never uses draft-only `<tg-thinking>`; keeps `<aside>`, `<footer>`, and `<tg-button-row>`
+ * outside and wraps thinking + previous output + steps + tools + tasks inside ONE collapsed `<details>`.
  */
 export function renderGroupProgressRichMarkdown(params: {
 	tools: readonly GroupToolDisplayItem[];
 	steps: readonly StepProgressItem[];
 	tasks: readonly TrackedTaskItem[];
+	thoughtText?: string;
+	previousOutput?: string;
+	detailsSummary?: string;
 	elapsedMs?: number;
 	swarmTitle?: string;
 	maxChars?: number;
@@ -693,7 +1001,30 @@ export function renderGroupProgressRichMarkdown(params: {
 		header = `<aside>Thinking…${cite}</aside>`;
 	}
 
-	const bodySections: string[] = [];
+	const hasStructuredBody =
+		params.steps.length > 0 || params.tools.length > 0 || params.tasks.length > 0;
+	const detailSections: string[] = [];
+	const summaryParts: string[] = [];
+
+	const rawThought = params.thoughtText ? sanitizeDetailsContent(params.thoughtText) : "";
+	if (rawThought) {
+		const thoughtCap = hasStructuredBody ? Math.min(1200, Math.floor(maxChars * 0.4)) : maxChars;
+		const clippedThought = clipTextCleanly(rawThought, Math.max(120, thoughtCap));
+		if (clippedThought) {
+			detailSections.push(`**Thinking**\n\n${clippedThought}`);
+			summaryParts.push("Thinking");
+		}
+	}
+
+	const rawPrev = params.previousOutput ? sanitizeDetailsContent(params.previousOutput) : "";
+	if (rawPrev) {
+		const prevCap = hasStructuredBody ? Math.min(1000, Math.floor(maxChars * 0.35)) : maxChars;
+		const clippedPrev = clipTextCleanly(rawPrev, Math.max(120, prevCap));
+		if (clippedPrev) {
+			detailSections.push(`**Previous output**\n\n${clippedPrev}`);
+			summaryParts.push("Previous output");
+		}
+	}
 
 	if (params.steps.length > 0) {
 		const totalSteps = params.steps.length;
@@ -712,7 +1043,8 @@ export function renderGroupProgressRichMarkdown(params: {
 		if (winStart > 0) stepParts.push(`*… ${winStart} earlier*`);
 		stepParts.push(stepLines.join("\n"));
 		if (winEnd < totalSteps) stepParts.push(`*… +${totalSteps - winEnd} more*`);
-		bodySections.push(stepParts.join("\n\n"));
+		detailSections.push(stepParts.join("\n\n"));
+		summaryParts.push(`Steps ${doneSteps}/${totalSteps}`);
 	}
 
 	if (params.tools.length > 0) {
@@ -733,7 +1065,8 @@ export function renderGroupProgressRichMarkdown(params: {
 			rows.push(`| ${icon} \`${name}\` | ${detail} | ${dur} |`);
 		}
 		const table = rows.join("\n");
-		bodySections.push(startIdx > 0 ? `${table}\n\n*… ${startIdx} earlier*` : table);
+		detailSections.push(startIdx > 0 ? `${table}\n\n*… ${startIdx} earlier*` : table);
+		summaryParts.push(`${doneTools}/${totalTools} tools`);
 	}
 
 	if (params.tasks.length > 0) {
@@ -753,9 +1086,10 @@ export function renderGroupProgressRichMarkdown(params: {
 			taskRows.push(`| **${label}** | ${state} | ${model} |`);
 		}
 		const table = taskRows.join("\n");
-		bodySections.push(
+		detailSections.push(
 			totalTasks > limit ? `${table}\n\n*… +${totalTasks - limit} more*` : table,
 		);
+		summaryParts.push(`${totalTasks} task${totalTasks === 1 ? "" : "s"}`);
 	}
 
 	// Strictly plain text + ==highlight== ONLY inside <footer>
@@ -779,7 +1113,7 @@ export function renderGroupProgressRichMarkdown(params: {
 	const footerBlock = footerParts.length > 0 ? `<footer>${footerParts.join(" · ")}</footer>` : "";
 	const stopBlock = params.includeStopButton !== false ? GROUP_STOP_BUTTON : "";
 
-	// Fit body sections cleanly within maxChars without ever slicing through tags
+	// Fit ONE collapsed <details> block cleanly within maxChars without ever slicing through tags
 	const tailBlocks: string[] = [];
 	if (footerBlock) tailBlocks.push(footerBlock);
 	if (stopBlock) tailBlocks.push(stopBlock);
@@ -790,12 +1124,17 @@ export function renderGroupProgressRichMarkdown(params: {
 	}
 
 	const kept: string[] = [header];
-	let used = header.length + tailLen;
-	for (let i = 0; i < bodySections.length; i++) {
-		const sec = bodySections[i]!;
-		if (used + 2 + sec.length <= maxChars) {
-			kept.push(sec);
-			used += 2 + sec.length;
+	if (detailSections.length > 0) {
+		const summaryLabel =
+			params.detailsSummary?.trim() || `Details · ${summaryParts.join(" · ")}`;
+		const detailsBudget = maxChars - header.length - tailLen - 2;
+		const detailsBlock = buildCollapsedDetailsBlock(
+			summaryLabel,
+			detailSections,
+			detailsBudget,
+		);
+		if (detailsBlock) {
+			kept.push(detailsBlock);
 		}
 	}
 	for (let i = 0; i < tailBlocks.length; i++) {

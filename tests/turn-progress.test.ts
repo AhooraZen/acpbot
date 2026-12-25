@@ -14,6 +14,7 @@ import {
 	renderTasksMarkdown,
 	stepStatusIcon,
 	TurnProgressTracker,
+	wrapGroupCollapsedOutput,
 } from "../src/acp/turn-progress";
 import type {
 	AcpConfigOption,
@@ -108,12 +109,26 @@ describe("R4 normalizeStepStatus, stepStatusIcon, and renderStepsMarkdown", () =
 			{ label: "Legacy check", status: "skipped" },
 			{ label: "Final deploy", status: "undone" },
 		]);
-		expect(md).toContain("**Steps** (`1/5`)\n\n");
+		expect(md).toContain("**Steps** (`1/5`) `█░░░░░`\n\n");
 		expect(md).toContain("- [x] Inspect codebase");
 		expect(md).toContain("- [ ] **Edit handler** — *in progress*");
 		expect(md).toContain("- [ ] ~~Run migration~~ — **failed**");
 		expect(md).toContain("- [ ] ~~Legacy check~~ — *skipped*");
 		expect(md).toContain("- [ ] Final deploy");
+
+		const windowed = renderStepsMarkdown([
+			...Array.from({ length: 7 }, (_, i) => ({
+				label: `Done ${i + 1}`,
+				status: "done" as const,
+			})),
+			{ label: "Active 8", status: "in_progress" },
+			{ label: "Pending 9", status: "undone" },
+			{ label: "Pending 10", status: "undone" },
+		]);
+		expect(windowed).toContain("**Steps** (`7/10`)");
+		expect(windowed).toContain("… 4 earlier");
+		expect(windowed).toContain("- [ ] **Active 8** — *in progress*");
+		expect(windowed).toContain("- [ ] Pending 10");
 
 		const collapsibleOpen = renderStepsMarkdown(
 			[
@@ -1420,5 +1435,254 @@ describe("Bot API 10.4 mobile polish, escaping, leak guards, and hot-renderer pe
 		const tasksSnap3 = tracker.renderTasks();
 		expect(tasksSnap3).toContain("○ Not running");
 		expect(tasksSnap3).not.toBe(tasksSnap1);
+	});
+});
+
+describe("Group chat single collapsed <details> wrapper (PV untouched)", () => {
+	test("renderGroupProgressRichMarkdown wraps thinking, previous output, steps, tools, and tasks in one collapsed <details> with tag-safe maxChars", () => {
+		const md = renderGroupProgressRichMarkdown({
+			thoughtText: "<tg-thinking>leak</tg-thinking>Inspecting config </details> safely.",
+			previousOutput: "Checking logs before editing…",
+			tools: [
+				{
+					name: "read_file",
+					preview: "src/config.ts",
+					status: "done",
+					startTime: Date.now() - 500,
+					durationMs: 500,
+				},
+			],
+			steps: [
+				{ label: "Read config", status: "done" },
+				{ label: "Apply fix", status: "in_progress" },
+			],
+			tasks: [
+				{
+					id: "w1",
+					kind: "subagent",
+					name: "helper",
+					running: true,
+					model: "Gemini 4",
+					effort: "High",
+				},
+			],
+			elapsedMs: 9_000,
+		});
+
+		expect(md.match(/<details\b/g)?.length).toBe(1);
+		expect(md.match(/<\/details>/g)?.length).toBe(1);
+		expect(md).not.toContain("<details open");
+		expect(md).not.toContain("<tg-thinking>");
+		expect(md).not.toContain("leak");
+		expect(md).toContain("<aside>");
+		expect(md).toContain("Inspecting config &lt;/details&gt; safely.");
+		expect(md).toContain("Checking logs before editing…");
+		expect(md).toContain("<footer>1/1 tools · Steps 1/2 · 1 running · ==9.0s==</footer>");
+		const detailsClose = md.indexOf("</details>");
+		expect(md.indexOf("<aside>")).toBeLessThan(md.indexOf("<details>"));
+		expect(md.indexOf("<footer>")).toBeGreaterThan(detailsClose);
+		expect(md.indexOf("<tg-button-row>")).toBeGreaterThan(detailsClose);
+
+		// Tight budget clips cleanly inside <details> and keeps </details>, <footer>, and button row intact
+		const clipped = renderGroupProgressRichMarkdown({
+			thoughtText: "Reasoning line\n".repeat(40),
+			previousOutput: "Old progress output\n".repeat(30),
+			tools: [],
+			steps: [],
+			tasks: [],
+			elapsedMs: 4_000,
+			maxChars: 380,
+		});
+		expect(clipped.length).toBeLessThanOrEqual(380);
+		expect(clipped.match(/<details\b/g)?.length).toBe(1);
+		expect(clipped.match(/<\/details>/g)?.length).toBe(1);
+		expect(clipped).toContain("<footer>==4.0s==</footer>");
+		expect(clipped).toContain("</tg-button-row>");
+	});
+
+	test("wrapGroupCollapsedOutput keeps body, real buttons, and footer outside one collapsed <details> while sparing inline code", () => {
+		const wrapped = wrapGroupCollapsedOutput({
+			body: 'Done! Example: `<tg-button-row></tg-button-row>`\n\n<tg-button-row><tg-button type="url" url="https://example.com">Docs</tg-button></tg-button-row>',
+			thoughtText: "<tg-thinking>hidden</tg-thinking>Checked edge cases </details>.",
+			intermediateOutput: "Preliminary scan finished.",
+			progressMarkdown: "**Steps** (`1/1`)\n\n- [x] Verify",
+			toolsMarkdown: "**Tools (1)**\n\n| Tool | Target | Time |\n|:-----|:-------|-----:|\n| ✓ `read_file` | a.ts | 0.2s |",
+			footer: "<footer>==Done== · Gemini 4</footer>",
+		});
+
+		expect(wrapped.match(/<details\b/g)?.length).toBe(1);
+		expect(wrapped.match(/<\/details>/g)?.length).toBe(1);
+		expect(wrapped).not.toContain("<details open");
+		expect(wrapped).not.toContain("<tg-thinking>");
+		expect(wrapped).not.toContain("hidden");
+		expect(wrapped).toContain("`<tg-button-row></tg-button-row>`");
+		const detailsStart = wrapped.indexOf("<details>");
+		const detailsEnd = wrapped.indexOf("</details>");
+		expect(wrapped.indexOf("Done!")).toBeLessThan(detailsStart);
+		expect(wrapped.indexOf("Checked edge cases &lt;/details&gt;.")).toBeGreaterThan(detailsStart);
+		expect(wrapped.indexOf("Preliminary scan finished.")).toBeGreaterThan(detailsStart);
+		expect(wrapped.indexOf('<tg-button type="url"')).toBeGreaterThan(detailsEnd);
+		expect(wrapped.endsWith("<footer>==Done== · Gemini 4</footer>")).toBe(true);
+	});
+
+	test("group runTurn wraps thinking + pre-tool intermediate output + steps + tools in one collapsed <details>; PV stays untouched", async () => {
+		const updates: AcpSessionUpdate[] = [
+			{
+				sessionUpdate: "agent_thought_chunk",
+				content: { type: "text", text: "<tg-thinking>drop</tg-thinking>Checking app state first." },
+			},
+			{
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text: "Let me inspect the config..." },
+			},
+			{
+				sessionUpdate: "plan",
+				entries: [
+					{ content: "Read config", status: "done" },
+					{ content: "Report result", status: "in_progress" },
+				],
+			},
+			{
+				sessionUpdate: "tool_call",
+				toolCallId: "tc-grp-1",
+				name: "read_file",
+				kind: "read",
+				status: "completed",
+				args: { Path: "src/config.ts" },
+			},
+			{
+				sessionUpdate: "agent_message_chunk",
+				content: {
+					type: "text",
+					text: 'Final answer: healthy.\n\n<tg-button-row><tg-button type="url" url="https://example.com">Open</tg-button></tg-button-row>',
+				},
+			},
+		];
+
+		// Group chat (chatId < 0)
+		const root = makeTempDir("acpbot-grp-details-");
+		const dataDir = join(root, "data");
+		const cwd = join(root, "proj");
+		mkdirSync(dataDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		const store = new SessionStore(dataDir);
+		stores.push(store);
+		store.upsertChatSession(chatKey(-5555), { sessionId: "sess-grp-1", cwd });
+		store.upsertChatSession(chatKey(5555), { sessionId: "sess-grp-1", cwd });
+
+		const listeners = new Map<string, Set<(u: AcpSessionUpdate) => void>>();
+		const acp = {
+			isSessionAttached: () => true,
+			getSessionCache: () => ({
+				sessionId: "sess-grp-1",
+				configOptions: [
+					{ id: "model", name: "Model", type: "select", currentValue: "gemini-4", options: [] },
+				],
+				availableCommands: [],
+			}),
+			onSessionUpdate: (sid: string, fn: (u: AcpSessionUpdate) => void) => {
+				let set = listeners.get(sid);
+				if (!set) {
+					set = new Set();
+					listeners.set(sid, set);
+				}
+				set.add(fn);
+				return () => set?.delete(fn);
+			},
+			prompt: async (sid: string) => {
+				for (const u of updates) {
+					await new Promise((r) => setTimeout(r, 5));
+					for (const fn of listeners.get(sid) ?? []) fn(u);
+				}
+				await new Promise((r) => setTimeout(r, 5));
+				return { stopReason: "end_turn", usage: { totalTokens: 900 } };
+			},
+			cancel: () => {},
+		} as unknown as AcpClient;
+
+		const runForChat = async (chatId: number) => {
+			const apiCalls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+			const bot = new Bot("123:TEST");
+			bot.api.config.use(async (_prev, method, payload) => {
+				apiCalls.push({ method, payload: payload as Record<string, unknown> });
+				return {
+					ok: true,
+					result: {
+						message_id: 900 + apiCalls.length,
+						date: Math.floor(Date.now() / 1000),
+						chat: { id: chatId, type: chatId > 0 ? "private" : "supergroup" },
+						text: "ok",
+					},
+				} as never;
+			});
+			const ctx = {
+				chat: { id: chatId, type: chatId > 0 ? "private" : "supergroup" },
+				from: { id: 42, is_bot: false, first_name: "Test" },
+				message: {
+					message_id: 88,
+					date: Math.floor(Date.now() / 1000),
+					chat: { id: chatId, type: chatId > 0 ? "private" : "supergroup" },
+					text: "check",
+				},
+				api: bot.api,
+			} as unknown as Parameters<typeof runTurn>[0];
+			const deps: BotDeps = {
+				config: {
+					telegramBotToken: "123:TEST",
+					allowedUserIds: new Set([42]),
+					telegramApiRoot: "https://api.telegram.org",
+					defaultCwd: cwd,
+					agyBin: "agy",
+					acpSkipPermissions: true,
+					acpSandbox: false,
+					dataDir,
+				},
+				store,
+				acp,
+				permissions: {
+					bindSession() {},
+					unbindSession() {},
+					cancelForSession() {},
+				} as unknown as PermissionBroker,
+				mcpBridge: {
+					registerTarget() {},
+					getServerSpec: () => ({ type: "http", name: "telegram", url: "http://127.0.0.1:0", headers: [] }),
+				} as unknown as TelegramMcpBridge,
+			};
+			await runTurn(ctx, deps, { overrideText: "check" });
+			const finalSend = [...apiCalls]
+				.reverse()
+				.find((c) => c.method === "sendRichMessage" || c.method === "sendMessage");
+			return String(
+				finalSend?.payload.text ??
+					(finalSend?.payload.rich_message as { markdown?: string } | undefined)?.markdown ??
+					"",
+			);
+		};
+
+		const groupFinal = await runForChat(-5555);
+		expect(groupFinal.match(/<details\b/g)?.length).toBe(1);
+		expect(groupFinal.match(/<\/details>/g)?.length).toBe(1);
+		expect(groupFinal).not.toContain("<details open");
+		expect(groupFinal).not.toContain("<tg-thinking>");
+		expect(groupFinal).not.toContain("drop");
+		const gStart = groupFinal.indexOf("<details>");
+		const gEnd = groupFinal.indexOf("</details>");
+		expect(groupFinal.indexOf("Final answer: healthy.")).toBeLessThan(gStart);
+		expect(groupFinal.indexOf("Checking app state first.")).toBeGreaterThan(gStart);
+		expect(groupFinal.indexOf("Let me inspect the config...")).toBeGreaterThan(gStart);
+		expect(groupFinal.indexOf("Read config")).toBeGreaterThan(gStart);
+		expect(groupFinal.indexOf("read_file")).toBeGreaterThan(gStart);
+		expect(groupFinal.indexOf('<tg-button type="url"')).toBeGreaterThan(gEnd);
+		expect(groupFinal.indexOf("<footer>")).toBeGreaterThan(gEnd);
+
+		// PV (chatId > 0) stays completely untouched (separate <details open> Steps + <details> Tools, no thinking dump)
+		const pvFinal = await runForChat(5555);
+		expect(pvFinal).toContain("<details open>");
+		expect(pvFinal).toContain("<summary>Steps (1/2)</summary>");
+		expect(pvFinal).toContain("Tools (1)");
+		expect(pvFinal.match(/<details\b/g)?.length).toBe(2);
+		expect(pvFinal).not.toContain("Checking app state first.");
+		expect(pvFinal).toContain("Let me inspect the config...");
 	});
 });

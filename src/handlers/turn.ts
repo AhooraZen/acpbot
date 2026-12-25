@@ -6,7 +6,9 @@ import { TELEGRAM_SYSTEM_PROMPT_APPEND } from "../acp/telegram-prompt";
 import type { AcpPromptResult, AcpSessionUpdate } from "../acp/types";
 import {
 	renderGroupProgressRichMarkdown,
+	renderTurnProgressMarkdown,
 	TurnProgressTracker,
+	wrapGroupCollapsedOutput,
 } from "../acp/turn-progress";
 import { formatTokenCount, resolveContextUsage } from "../acp/usage";
 import type { AppConfig } from "../config";
@@ -49,6 +51,17 @@ const PIPE_TABLE_ROW_RE = /^\s*\|.+\|\s*$/m;
 const BACKGROUND_TOOL_NAMES = new Set(["invoke_subagent", "swarm", "schedule", "run_command"]);
 const THOUGHT_UPDATE_THROTTLE_MS = 900;
 const GROUP_STATUS_THROTTLE_MS = 1_500;
+const GROUP_THOUGHT_MAX_CHARS = 16_000;
+
+function appendBoundedTail(existing: string, chunk: string, maxChars: number): string {
+	const combined = existing + chunk;
+	if (combined.length <= maxChars) return combined;
+	const keepFrom = combined.length - (maxChars - 2);
+	let cut = keepFrom;
+	const code = combined.charCodeAt(cut);
+	if (code >= 0xdc00 && code <= 0xdfff) cut += 1;
+	return `…\n${combined.slice(cut)}`;
+}
 
 export interface BotDeps {
 	readonly config: AppConfig;
@@ -449,6 +462,7 @@ async function executeTurn(
 	});
 
 	const isPrivate = chatId > 0;
+	const canUseDraft = () => isPrivate && draftStreamer.isSupported();
 	let sessionId: string | null = null;
 	let unsubscribe: (() => void) | null = null;
 	let groupStatusMsgId: number | undefined;
@@ -520,7 +534,7 @@ async function executeTurn(
 		const rawLeadText = overrideText ?? msg.text ?? msg.caption ?? "";
 		let isFa = rawLeadText.length > 0 && PERSIAN_ARABIC_RE.test(rawLeadText);
 		let thinkingStarted = false;
-		if (isPrivate && rawLeadText.trim().length > 0) {
+		if (canUseDraft() && rawLeadText.trim().length > 0) {
 			draftStreamer.startThinking(isFa);
 			thinkingStarted = true;
 		}
@@ -573,7 +587,7 @@ async function executeTurn(
 			}
 		}
 
-		if (isPrivate) {
+		if (canUseDraft()) {
 			if (!thinkingStarted) {
 				draftStreamer.startThinking(isFa);
 				thinkingStarted = true;
@@ -612,6 +626,11 @@ async function executeTurn(
 
 		let accumulatedText = "";
 		let hasNonWhitespaceText = false;
+		let groupThoughtText = "";
+		const groupIntermediateChunks: string[] = [];
+		let groupToolAfterText = false;
+		let groupVisibleStartOffset = 0;
+		let groupPendingBoundary = 0;
 		let lastThoughtPreview = "";
 		let lastThoughtUpdateAt = 0;
 		let pendingQuestions: AcpQuestionItem[] = [];
@@ -660,12 +679,12 @@ async function executeTurn(
 			);
 		};
 
-		const renderToolsDetailsSection = (
+		const renderToolsParts = (
 			orderedTools: ToolPipelineItem[],
 			turnTokens: number,
 			finalized: boolean,
-		): string => {
-			if (orderedTools.length === 0) return "";
+		): { summary: string; body: string } | null => {
+			if (orderedTools.length === 0) return null;
 			let totalDurMs = 0;
 			let errorCount = 0;
 			let hasRunning = false;
@@ -690,8 +709,24 @@ async function executeTurn(
 			const durPart = totalDurMs > 0 ? ` · ${formatDurationShort(totalDurMs, isFa)}` : "";
 			const tokenPart = turnTokens > 0 ? ` · ${formatTokenCount(turnTokens)} tok` : "";
 			const body = table || orderedTools.map((t) => `- \`${t.name}\` (${t.status})`).join("\n");
-			return `<details><summary>Tools (${orderedTools.length})${errPart}${durPart}${tokenPart}</summary>\n\n${body}\n\n</details>`;
+			return {
+				summary: `Tools (${orderedTools.length})${errPart}${durPart}${tokenPart}`,
+				body,
+			};
 		};
+
+		const renderToolsDetailsSection = (
+			orderedTools: ToolPipelineItem[],
+			turnTokens: number,
+			finalized: boolean,
+		): string => {
+			const parts = renderToolsParts(orderedTools, turnTokens, finalized);
+			if (!parts) return "";
+			return `<details><summary>${parts.summary}</summary>\n\n${parts.body}\n\n</details>`;
+		};
+
+		const getGroupIntermediateOutput = (): string =>
+			groupIntermediateChunks.length > 0 ? groupIntermediateChunks.join("\n\n") : "";
 
 		const buildFooterTag = (usage?: AcpPromptResult["usage"], highlightPrefix?: string): string => {
 			const cache = sessionId ? deps.acp.getSessionCache(sessionId) : undefined;
@@ -744,8 +779,11 @@ async function executeTurn(
 		} => {
 			const finalizeTools = Boolean(opts?.finalizeTools);
 			const orderedTools = getToolListSnapshot(finalizeTools);
-			const rawReply = accumulatedText.trim();
-			let markdown = rawReply
+			const visibleSource = !isPrivate
+				? accumulatedText.slice(groupVisibleStartOffset)
+				: accumulatedText;
+			const rawReply = visibleSource.trim();
+			const baseReplyMarkdown = rawReply
 				? enhanceReplyToRichMarkdown(rawReply, { isFa })
 				: opts?.steered
 					? "_Steered to new instruction._"
@@ -757,6 +795,50 @@ async function executeTurn(
 								? "_Turn cancelled._"
 								: "_Completed with no text output._";
 
+			const turnTokens = computeTurnTokens(opts?.usage);
+			const highlightLabel = opts?.steered
+				? "Steered"
+				: opts?.stoppedByUser
+					? "Stopped"
+					: undefined;
+			const footerTag = buildFooterTag(opts?.usage, highlightLabel);
+
+			if (!isPrivate) {
+				const progressSection = renderTurnProgressMarkdown({
+					steps: progress.getSteps(),
+					tasks: progress.getTasks(),
+					maxChars: 1400,
+					collapsibleSteps: false,
+					swarmTitle: progress.getSwarmTitle(),
+				});
+				const toolParts = renderToolsParts(orderedTools, turnTokens, finalizeTools);
+				const toolsMarkdown = toolParts ? `**${toolParts.summary}**\n\n${toolParts.body}` : "";
+				const intermediateOutput = getGroupIntermediateOutput();
+				const markdown = wrapGroupCollapsedOutput({
+					body: baseReplyMarkdown,
+					thoughtText: groupThoughtText,
+					intermediateOutput,
+					progressMarkdown: progressSection,
+					toolsMarkdown,
+					notice: opts?.stillRunning ? buildStillRunningNotice() : undefined,
+					footer: footerTag,
+				});
+				const hasDetails =
+					Boolean(groupThoughtText.trim()) ||
+					Boolean(intermediateOutput) ||
+					Boolean(progressSection) ||
+					Boolean(toolsMarkdown);
+				const hasAuthorStructure = opts?.computeStructure === false
+					? true
+					: hasDetails ||
+						Boolean(opts?.stillRunning) ||
+						(markdown.includes("<") && AUTHOR_RICH_TAG_RE.test(markdown)) ||
+						(markdown.includes("#") && ATX_HEADING_RE.test(markdown)) ||
+						(markdown.includes("|") && PIPE_TABLE_ROW_RE.test(markdown));
+				return { markdown, hasAuthorStructure, orderedTools, progressSection };
+			}
+
+			let markdown = baseReplyMarkdown;
 			const progressSection = progress.renderFinal(1400);
 			if (progressSection) {
 				markdown = `${markdown}\n\n${progressSection}`;
@@ -771,7 +853,6 @@ async function executeTurn(
 					(markdown.includes("#") && ATX_HEADING_RE.test(markdown)) ||
 					(markdown.includes("|") && PIPE_TABLE_ROW_RE.test(markdown));
 
-			const turnTokens = computeTurnTokens(opts?.usage);
 			if (orderedTools.length > 0) {
 				const toolSection = renderToolsDetailsSection(orderedTools, turnTokens, finalizeTools);
 				markdown = `${markdown}\n\n${toolSection}`;
@@ -781,12 +862,6 @@ async function executeTurn(
 				markdown = `${markdown.trimEnd()}\n\n${buildStillRunningNotice()}`;
 			}
 
-			const highlightLabel = opts?.steered
-				? "Steered"
-				: opts?.stoppedByUser
-					? "Stopped"
-					: undefined;
-			const footerTag = buildFooterTag(opts?.usage, highlightLabel);
 			if (footerTag) {
 				markdown = `${markdown.trimEnd()}\n\n${footerTag}`;
 			}
@@ -980,7 +1055,7 @@ async function executeTurn(
 		};
 
 		const maybeUpdateGroupStatus = () => {
-			if (isPrivate || turnFinished || ac.signal.aborted || flushedMsgId !== undefined) return;
+			if (canUseDraft() || turnFinished || ac.signal.aborted || flushedMsgId !== undefined) return;
 			if (groupStatusMsgId === undefined) return;
 			if (groupStatusEditInFlight) {
 				if (!groupStatusTimer) {
@@ -1012,6 +1087,8 @@ async function executeTurn(
 				tools,
 				steps: progress.getSteps(),
 				tasks: progress.getTasks(),
+				thoughtText: !isPrivate ? groupThoughtText : undefined,
+				previousOutput: !isPrivate ? getGroupIntermediateOutput() : undefined,
 				elapsedMs: now - turnStartedAt,
 				swarmTitle: progress.getSwarmTitle(),
 			});
@@ -1049,9 +1126,20 @@ async function executeTurn(
 
 			switch (update.sessionUpdate) {
 				case "agent_thought_chunk": {
-					if (!isPrivate || accumulatedText.length > 0) return;
 					const chunk = update.content.text ?? "";
 					if (!chunk) return;
+					if (!isPrivate) {
+						groupThoughtText = appendBoundedTail(
+							groupThoughtText,
+							chunk,
+							GROUP_THOUGHT_MAX_CHARS,
+						);
+						if (accumulatedText.length === 0) {
+							maybeUpdateGroupStatus();
+						}
+						break;
+					}
+					if (!canUseDraft() || accumulatedText.length > 0) return;
 					const latest = extractLastNonEmptyLine(chunk);
 					if (!latest) return;
 					const preview = latest.length > 72 ? `${latest.slice(0, 69)}...` : latest;
@@ -1067,7 +1155,7 @@ async function executeTurn(
 				}
 				case "plan": {
 					if (progress.ingestPlan(update)) {
-						if (isPrivate) {
+						if (canUseDraft()) {
 							draftStreamer.updateSteps?.(progress.renderSteps());
 						} else {
 							maybeUpdateGroupStatus();
@@ -1097,7 +1185,7 @@ async function executeTurn(
 					const disposition = progress.ingestToolUpdate(update);
 					if (disposition.isStepTool) {
 						if (disposition.stepsUpdated) {
-							if (isPrivate) {
+							if (canUseDraft()) {
 								draftStreamer.updateSteps?.(progress.renderSteps());
 							} else {
 								maybeUpdateGroupStatus();
@@ -1110,7 +1198,7 @@ async function executeTurn(
 						hasRunningBgCommands = hasActiveTasks && progress.hasRunningBackgroundCommands();
 						const activeNames = progress.getRunningTaskNames();
 						const swarmTitle = progress.getSwarmTitle();
-						if (isPrivate) {
+						if (canUseDraft()) {
 							draftStreamer.updateTasks?.(
 								progress.renderTasks(),
 								hasActiveTasks,
@@ -1130,7 +1218,7 @@ async function executeTurn(
 						scheduleBackgroundFlushChecks(true);
 					}
 					if (disposition.hideFromToolList) {
-						if (!isPrivate) maybeUpdateGroupStatus();
+						if (!canUseDraft()) maybeUpdateGroupStatus();
 						break;
 					}
 
@@ -1148,6 +1236,14 @@ async function executeTurn(
 						: summarizeArgs(update.args ?? update.rawInput) || existing?.preview || title;
 
 					if (!existing) {
+						if (
+							!isPrivate &&
+							accumulatedText.length > groupVisibleStartOffset &&
+							NON_WHITESPACE_RE.test(accumulatedText.slice(groupVisibleStartOffset))
+						) {
+							groupToolAfterText = true;
+							groupPendingBoundary = accumulatedText.length;
+						}
 						roundCounter += 1;
 						toolIndex.set(id, tools.length);
 						tools.push({
@@ -1184,7 +1280,8 @@ async function executeTurn(
 						toolVersion += 1;
 					}
 
-					if (isPrivate) {
+					lastThoughtPreview = "";
+					if (canUseDraft()) {
 						draftStreamer.updateTools(tools.slice(), isFa);
 					} else {
 						maybeUpdateGroupStatus();
@@ -1197,6 +1294,16 @@ async function executeTurn(
 				case "agent_message_chunk": {
 					const chunk = update.content.text ?? "";
 					if (!chunk) return;
+					if (!isPrivate && groupToolAfterText && NON_WHITESPACE_RE.test(chunk)) {
+						const prevSegment = accumulatedText
+							.slice(groupVisibleStartOffset, groupPendingBoundary)
+							.trim();
+						if (prevSegment) {
+							groupIntermediateChunks.push(prevSegment);
+						}
+						groupVisibleStartOffset = groupPendingBoundary;
+						groupToolAfterText = false;
+					}
 					accumulatedText += chunk;
 					if (!hasNonWhitespaceText && NON_WHITESPACE_RE.test(chunk)) {
 						hasNonWhitespaceText = true;
@@ -1204,7 +1311,7 @@ async function executeTurn(
 					if (!isFa && PERSIAN_ARABIC_RE.test(chunk)) {
 						isFa = true;
 					}
-					if (isPrivate && flushedMsgId === undefined) {
+					if (canUseDraft() && flushedMsgId === undefined) {
 						draftStreamer.pushDelta(accumulatedText);
 					}
 					if (hasActiveTasks || flushedMsgId !== undefined) {
@@ -1329,17 +1436,44 @@ async function executeTurn(
 			})
 		) {
 			const orderedTools = getToolListSnapshot(true);
-			const progressSection = progress.renderFinal(1400);
-			const introText = stripFallbackQuestionText(accumulatedText, pendingQuestions);
-			const hasExtraBlocks = orderedTools.length > 0 || Boolean(progressSection);
+			const progressSection = !isPrivate
+				? renderTurnProgressMarkdown({
+						steps: progress.getSteps(),
+						tasks: progress.getTasks(),
+						maxChars: 1400,
+						collapsibleSteps: false,
+						swarmTitle: progress.getSwarmTitle(),
+					})
+				: progress.renderFinal(1400);
+			const introSource = !isPrivate
+				? accumulatedText.slice(groupVisibleStartOffset)
+				: accumulatedText;
+			const introText = stripFallbackQuestionText(introSource, pendingQuestions);
+			const intermediateOutput = !isPrivate ? getGroupIntermediateOutput() : "";
+			const hasExtraBlocks =
+				orderedTools.length > 0 ||
+				Boolean(progressSection) ||
+				(!isPrivate && (Boolean(groupThoughtText.trim()) || Boolean(intermediateOutput)));
 			if (introText || hasExtraBlocks) {
-				let introMd = introText ? enhanceReplyToRichMarkdown(introText, { isFa }) : "";
-				if (progressSection) {
-					introMd = introMd ? `${introMd}\n\n${progressSection}` : progressSection;
-				}
-				if (orderedTools.length > 0) {
-					const toolSection = renderToolsDetailsSection(orderedTools, 0, true);
-					introMd = introMd ? `${introMd}\n\n${toolSection}` : toolSection;
+				let introMd: string;
+				if (!isPrivate) {
+					const toolParts = renderToolsParts(orderedTools, 0, true);
+					introMd = wrapGroupCollapsedOutput({
+						body: introText ? enhanceReplyToRichMarkdown(introText, { isFa }) : "",
+						thoughtText: groupThoughtText,
+						intermediateOutput,
+						progressMarkdown: progressSection,
+						toolsMarkdown: toolParts ? `**${toolParts.summary}**\n\n${toolParts.body}` : "",
+					});
+				} else {
+					introMd = introText ? enhanceReplyToRichMarkdown(introText, { isFa }) : "";
+					if (progressSection) {
+						introMd = introMd ? `${introMd}\n\n${progressSection}` : progressSection;
+					}
+					if (orderedTools.length > 0) {
+						const toolSection = renderToolsDetailsSection(orderedTools, 0, true);
+						introMd = introMd ? `${introMd}\n\n${toolSection}` : toolSection;
+					}
 				}
 				await sendRichMessage(ctx.api, chatId, introMd, {
 					draftId: claimDraftId(),

@@ -2,7 +2,7 @@ import {
 	detectCodeLanguageNative,
 	extractCodeAndCommandCopyItemsNative,
 	extractRichButtonsNative,
-	injectRichCodeCopyButtonsNative,
+	isNativeFormatterAvailable,
 	isStandaloneShellCommandNative,
 	stripShellPromptsNative,
 } from "../../../utils/native-core";
@@ -34,115 +34,565 @@ const VALID_INLINE_BUTTON_ACTION_KEYS = [
 	"pay",
 ] as const;
 
-const FENCED_CODE_RE =
-	/(^|\r?\n)[ \t]*(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:\r?\n[ \t]*\2[ \t]*(?=\r?\n|$)|$)/g;
-const HTML_PRE_RE = /<pre\b[^>]*>[\s\S]*?<\/pre>/gi;
-const HTML_CODE_RE = /<code\b[^>]*>[\s\S]*?<\/code>/gi;
-const INLINE_BACKTICK_RE = /(?<!`)(`+)([^\r\n]*?)(?<!`)\1(?!`)/g;
-const INLINE_BACKTICK_NONEMPTY_RE = /(?<!`)(`+)(?!`)[^\r\n]*?(?<!`)\1(?!`)/g;
 const TG_BUTTON_TAG_RE = /<tg-button[\s>]/i;
-const TG_BUTTON_SUBSTR_RE = /<tg-button/i;
+const HTML_TAG_STRIP_RE = /<[^>]*>/g;
+const DISABLED_WORD_RE = /(?:^|[\s"'`])disabled(?:\s|=|$)/i;
+const ALLOWED_BUTTON_STYLES = new Set(["primary", "success", "danger"]);
+const SAFE_EMOJI_ID_RE = /^\d{5,25}$/;
+const MAX_CALLBACK_DATA_BYTES = 64;
+
+/** Zero-allocation case-insensitive ASCII substring search. */
+export function containsAsciiCi(haystack: string, needle: string): boolean {
+	const nLen = needle.length;
+	if (nLen === 0) return true;
+	const hLen = haystack.length;
+	if (hLen < nLen) return false;
+	const c0 = needle.charCodeAt(0);
+	const n0 = c0 >= 65 && c0 <= 90 ? c0 + 32 : c0;
+	for (let i = 0; i <= hLen - nLen; i++) {
+		const ch = haystack.charCodeAt(i);
+		const lc = ch >= 65 && ch <= 90 ? ch + 32 : ch;
+		if (lc !== n0) continue;
+		let matched = true;
+		for (let j = 1; j < nLen; j++) {
+			const hc = haystack.charCodeAt(i + j);
+			const nc = needle.charCodeAt(j);
+			const hlc = hc >= 65 && hc <= 90 ? hc + 32 : hc;
+			const nlc = nc >= 65 && nc <= 90 ? nc + 32 : nc;
+			if (hlc !== nlc) {
+				matched = false;
+				break;
+			}
+		}
+		if (matched) return true;
+	}
+	return false;
+}
+
+interface TagElement {
+	readonly start: number;
+	readonly end: number;
+	readonly attrs: string;
+	readonly inner: string;
+	readonly selfClosing: boolean;
+}
+
+function isTagNameChar(code: number): boolean {
+	return (
+		(code >= 48 && code <= 57) ||
+		(code >= 65 && code <= 90) ||
+		(code >= 97 && code <= 122) ||
+		code === 95 ||
+		code === 45
+	);
+}
+
+/** Finds closing `>` of a tag starting at `open`, skipping quoted attribute values. */
+function findTagClose(text: string, open: number): number {
+	let quote = 0;
+	for (let i = open + 1; i < text.length; i++) {
+		const ch = text.charCodeAt(i);
+		if (quote !== 0) {
+			if (ch === quote) quote = 0;
+		} else if (ch === 34 || ch === 39) {
+			quote = ch;
+		} else if (ch === 62) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+function matchTagNameAt(text: string, start: number, lowerTag: string): boolean {
+	const tLen = lowerTag.length;
+	if (start + tLen > text.length) return false;
+	for (let i = 0; i < tLen; i++) {
+		const ch = text.charCodeAt(start + i);
+		const lc = ch >= 65 && ch <= 90 ? ch + 32 : ch;
+		if (lc !== lowerTag.charCodeAt(i)) return false;
+	}
+	if (start + tLen < text.length && isTagNameChar(text.charCodeAt(start + tLen))) {
+		return false;
+	}
+	return true;
+}
+
+function findNextTagElement(text: string, tagName: string, fromPos: number): TagElement | null {
+	const lowerTag = tagName.toLowerCase();
+	let cursor = fromPos;
+	while (cursor < text.length) {
+		const open = text.indexOf("<", cursor);
+		if (open === -1) return null;
+		const nameStart = open + 1;
+		if (!matchTagNameAt(text, nameStart, lowerTag)) {
+			cursor = open + 1;
+			continue;
+		}
+		const afterName = nameStart + lowerTag.length;
+		if (afterName < text.length) {
+			const nextCh = text.charCodeAt(afterName);
+			if (nextCh !== 62 && nextCh !== 47 && nextCh !== 32 && nextCh !== 9 && nextCh !== 10 && nextCh !== 13) {
+				cursor = open + 1;
+				continue;
+			}
+		}
+		const openClose = findTagClose(text, open);
+		if (openClose === -1) return null;
+		let attrsEnd = openClose;
+		while (attrsEnd > afterName && text.charCodeAt(attrsEnd - 1) <= 32) {
+			attrsEnd -= 1;
+		}
+		const selfClosing = attrsEnd > afterName && text.charCodeAt(attrsEnd - 1) === 47;
+		if (selfClosing) {
+			return {
+				start: open,
+				end: openClose + 1,
+				attrs: text.slice(afterName, attrsEnd - 1),
+				inner: "",
+				selfClosing: true,
+			};
+		}
+		const innerStart = openClose + 1;
+		let depth = 1;
+		let scan = innerStart;
+		while (scan < text.length && depth > 0) {
+			const lt = text.indexOf("<", scan);
+			if (lt === -1) break;
+			if (text.charCodeAt(lt + 1) === 47 && matchTagNameAt(text, lt + 2, lowerTag)) {
+				const closeEnd = findTagClose(text, lt);
+				if (closeEnd === -1) break;
+				depth -= 1;
+				if (depth === 0) {
+					return {
+						start: open,
+						end: closeEnd + 1,
+						attrs: text.slice(afterName, openClose),
+						inner: text.slice(innerStart, lt),
+						selfClosing: false,
+					};
+				}
+				scan = closeEnd + 1;
+				continue;
+			}
+			if (matchTagNameAt(text, lt + 1, lowerTag)) {
+				const nestedClose = findTagClose(text, lt);
+				if (nestedClose !== -1) {
+					let nEnd = nestedClose;
+					while (nEnd > lt + 1 + lowerTag.length && text.charCodeAt(nEnd - 1) <= 32) {
+						nEnd -= 1;
+					}
+					if (text.charCodeAt(nEnd - 1) !== 47) {
+						depth += 1;
+					}
+					scan = nestedClose + 1;
+					continue;
+				}
+			}
+			scan = lt + 1;
+		}
+		cursor = openClose + 1;
+	}
+	return null;
+}
+
+function buildCodeSentinels(text: string): { prefix: string; suffix: string } {
+	let open = "\uE000";
+	while (text.includes(open)) open += "\uE000";
+	let suffix = "\uE001";
+	while (text.includes(suffix)) suffix += "\uE001";
+	return { prefix: `${open}CPCODE`, suffix };
+}
+
+function maskHtmlTagBlocks(
+	text: string,
+	tagName: string,
+	blocks: string[],
+	prefix: string,
+	suffix: string,
+): string | null {
+	let out = "";
+	let pos = 0;
+	let lastCopy = 0;
+	while (pos < text.length) {
+		const el = findNextTagElement(text, tagName, pos);
+		if (!el) break;
+		out += text.slice(lastCopy, el.start);
+		out += `${prefix}${blocks.length}${suffix}`;
+		blocks.push(text.slice(el.start, el.end));
+		pos = el.end;
+		lastCopy = el.end;
+	}
+	if (lastCopy === 0) return null;
+	return out + text.slice(lastCopy);
+}
 
 /**
- * Stash fenced, HTML pre/code, and inline code spans, run transform on the rest,
- * and restore original code spans verbatim.
+ * Masks CommonMark fenced code blocks (`` ``` ``+ and `~~~`+, unclosed to EOF),
+ * multi-backtick inline code spans, and optionally balanced HTML `<pre>`/`<code>` blocks
+ * in linear O(n) time so downstream parsers never touch code examples.
+ */
+function maskFencedAndInlineCode(
+	text: string,
+	includeHtmlBlocks: boolean,
+): { masked: string; blocks: string[]; prefix: string; suffix: string } {
+	const hasTick = text.includes("`");
+	const hasTilde = text.includes("~~~");
+	const hasPre = includeHtmlBlocks && containsAsciiCi(text, "<pre");
+	const hasCode = includeHtmlBlocks && containsAsciiCi(text, "<code");
+	if (!hasTick && !hasTilde && !hasPre && !hasCode) {
+		return { masked: text, blocks: [], prefix: "", suffix: "" };
+	}
+
+	const { prefix, suffix } = buildCodeSentinels(text);
+	const blocks: string[] = [];
+	const len = text.length;
+
+	// 1. Stash CommonMark fenced code blocks (```+ / ~~~+), consuming unclosed fences to EOF.
+	let stashed = text;
+	if (hasTick || hasTilde) {
+		let out = "";
+		let lastCopy = 0;
+		let i = 0;
+		while (i < len) {
+			const atLineStart = i === 0 || text.charCodeAt(i - 1) === 10;
+			if (atLineStart) {
+				let ws = i;
+				while (ws < len && ws - i < 3 && text.charCodeAt(ws) === 32) ws += 1;
+				const fenceCh = ws < len ? text.charCodeAt(ws) : 0;
+				if (ws + 2 < len && (fenceCh === 96 || fenceCh === 126)) {
+					let fenceLen = 0;
+					while (ws + fenceLen < len && text.charCodeAt(ws + fenceLen) === fenceCh) {
+						fenceLen += 1;
+					}
+					if (fenceLen >= 3) {
+						let infoEnd = text.indexOf("\n", ws + fenceLen);
+						if (infoEnd === -1) infoEnd = len;
+						const nextTickInInfo = fenceCh === 96 ? text.indexOf("`", ws + fenceLen) : -1;
+						const validOpen = fenceCh === 126 || nextTickInInfo === -1 || nextTickInInfo >= infoEnd;
+						if (validOpen) {
+							let scan = infoEnd < len ? infoEnd + 1 : len;
+							let closeEnd = len;
+							while (scan < len) {
+								let lineNl = text.indexOf("\n", scan);
+								if (lineNl === -1) lineNl = len;
+								let cws = scan;
+								while (cws < lineNl && cws - scan < 3 && text.charCodeAt(cws) === 32) {
+									cws += 1;
+								}
+								let clen = 0;
+								while (cws + clen < lineNl && text.charCodeAt(cws + clen) === fenceCh) {
+									clen += 1;
+								}
+								if (clen >= fenceLen) {
+									let trailingOnlyWs = true;
+									for (let t = cws + clen; t < lineNl; t++) {
+										const tc = text.charCodeAt(t);
+										if (tc !== 32 && tc !== 9 && tc !== 13) {
+											trailingOnlyWs = false;
+											break;
+										}
+									}
+									if (trailingOnlyWs) {
+										closeEnd = lineNl < len ? lineNl + 1 : len;
+										break;
+									}
+								}
+								scan = lineNl < len ? lineNl + 1 : len;
+							}
+							out += text.slice(lastCopy, i);
+							out += `${prefix}${blocks.length}${suffix}`;
+							blocks.push(text.slice(i, closeEnd));
+							i = closeEnd;
+							lastCopy = closeEnd;
+							continue;
+						}
+					}
+				}
+			}
+			const nextNl = text.indexOf("\n", i);
+			i = nextNl === -1 ? len : nextNl + 1;
+		}
+		if (lastCopy > 0) {
+			stashed = out + text.slice(lastCopy);
+		}
+	}
+
+	// 2. Stash CommonMark multi-backtick inline code spans BEFORE HTML <pre>/<code>
+	// so inline `` `<pre>` `` / `` `<code>` `` examples never pair across prose.
+	if (hasTick && stashed.includes("`")) {
+		const sLen = stashed.length;
+		let out = "";
+		let lastCopy = 0;
+		let i = 0;
+		while (i < sLen) {
+			if (stashed.charCodeAt(i) === 96) {
+				let k = 0;
+				while (i + k < sLen && stashed.charCodeAt(i + k) === 96) k += 1;
+				let lineEnd = sLen;
+				for (let p = i + k; p < sLen; p++) {
+					const ch = stashed.charCodeAt(p);
+					if (ch === 10 || ch === 13) {
+						lineEnd = p;
+						break;
+					}
+				}
+				let pos = i + k;
+				let closeEnd = -1;
+				while (pos < lineEnd) {
+					if (stashed.charCodeAt(pos) === 96) {
+						let m = 0;
+						while (pos + m < lineEnd && stashed.charCodeAt(pos + m) === 96) m += 1;
+						if (m === k) {
+							closeEnd = pos + m;
+							break;
+						}
+						pos += m;
+					} else {
+						pos += 1;
+					}
+				}
+				if (closeEnd > i + 2 * k) {
+					out += stashed.slice(lastCopy, i);
+					out += `${prefix}${blocks.length}${suffix}`;
+					blocks.push(stashed.slice(i, closeEnd));
+					i = closeEnd;
+					lastCopy = closeEnd;
+					continue;
+				}
+				i += k;
+				continue;
+			}
+			i += 1;
+		}
+		if (lastCopy > 0) {
+			stashed = out + stashed.slice(lastCopy);
+		}
+	}
+
+	// 3. Stash balanced HTML <pre>...</pre> and <code>...</code> blocks outside code.
+	if (hasPre && containsAsciiCi(stashed, "<pre")) {
+		const maskedPre = maskHtmlTagBlocks(stashed, "pre", blocks, prefix, suffix);
+		if (maskedPre !== null) stashed = maskedPre;
+	}
+	if (hasCode && containsAsciiCi(stashed, "<code")) {
+		const maskedCode = maskHtmlTagBlocks(stashed, "code", blocks, prefix, suffix);
+		if (maskedCode !== null) stashed = maskedCode;
+	}
+
+	return { masked: stashed, blocks, prefix, suffix };
+}
+
+function restoreMaskedCodePass(
+	text: string,
+	blocks: readonly string[],
+	prefix: string,
+	suffix: string,
+): { restored: string; nested: boolean } {
+	let out = "";
+	let cursor = 0;
+	let nested = false;
+	while (cursor < text.length) {
+		const start = text.indexOf(prefix, cursor);
+		if (start === -1) break;
+		const digitsStart = start + prefix.length;
+		const digitsEnd = text.indexOf(suffix, digitsStart);
+		if (digitsEnd !== -1) {
+			const digits = text.slice(digitsStart, digitsEnd);
+			if (digits.length > 0 && /^\d+$/.test(digits)) {
+				const block = blocks[Number(digits)];
+				if (block !== undefined) {
+					out += text.slice(cursor, start);
+					if (block.includes(prefix)) nested = true;
+					out += block;
+					cursor = digitsEnd + suffix.length;
+					continue;
+				}
+			}
+		}
+		const next = start + prefix.length;
+		out += text.slice(cursor, next);
+		cursor = next;
+	}
+	return { restored: out + text.slice(cursor), nested };
+}
+
+function restoreMaskedCode(
+	text: string,
+	blocks: readonly string[],
+	prefix: string,
+	suffix: string,
+): string {
+	if (blocks.length === 0 || !prefix || !text.includes(prefix)) return text;
+	let current = text;
+	for (let pass = 0; pass < 3; pass++) {
+		const { restored, nested } = restoreMaskedCodePass(current, blocks, prefix, suffix);
+		current = restored;
+		if (!nested) break;
+	}
+	return current;
+}
+
+/**
+ * Stash fenced (` ``` ` / `~~~`), inline multi-backtick, and balanced HTML pre/code spans,
+ * run transform on the rest, and restore original code spans verbatim.
  */
 export function transformOutsideCodeBlocks(
 	text: string,
 	transform: (input: string) => string,
 ): string {
 	if (!text) return text;
-	const hasBacktick = text.includes("`");
-	const hasTilde = text.includes("~~~");
-	const hasLt = text.includes("<");
-	if (!hasBacktick && !hasTilde && !hasLt) {
-		return transform(text);
-	}
-	const nonce = Math.random().toString(36).slice(2, 10);
-	const stashed: string[] = [];
-	const stash = (match: string): string => {
-		const token = `___CODE_STASH_${nonce}_${stashed.length}___`;
-		stashed.push(match);
-		return token;
-	};
-	let masked = text;
-	if (hasBacktick || hasTilde) {
-		masked = masked.replace(FENCED_CODE_RE, (m, leading: string) =>
-			leading ? `${leading}${stash(m.slice(leading.length))}` : stash(m),
-		);
-	}
-	if (hasLt) {
-		masked = masked.replace(HTML_PRE_RE, stash).replace(HTML_CODE_RE, stash);
-	}
-	if (hasBacktick) {
-		masked = masked.replace(INLINE_BACKTICK_RE, stash);
-	}
-
-	let restored = transform(masked);
-	if (stashed.length === 0) return restored;
-	const tokenRe = new RegExp(`___CODE_STASH_${nonce}_(\\d+)___`, "g");
-	for (let pass = 0; pass < 10 && tokenRe.test(restored); pass++) {
-		tokenRe.lastIndex = 0;
-		restored = restored.replace(tokenRe, (_, idxStr: string) => {
-			const idx = Number(idxStr);
-			return stashed[idx] ?? "";
-		});
-		tokenRe.lastIndex = 0;
-	}
-	return restored;
+	const { masked, blocks, prefix, suffix } = maskFencedAndInlineCode(text, true);
+	const transformed = transform(masked);
+	return restoreMaskedCode(transformed, blocks, prefix, suffix);
 }
 
 export function hasRichButtonsOutsideCode(text: string): boolean {
-	if (!text || !TG_BUTTON_TAG_RE.test(text)) return false;
-	let found = false;
-	transformOutsideCodeBlocks(text, (outside) => {
-		if (TG_BUTTON_TAG_RE.test(outside)) found = true;
-		return outside;
-	});
-	return found;
+	if (!text || !containsAsciiCi(text, "<tg-button")) return false;
+	const { masked } = maskFencedAndInlineCode(text, true);
+	return TG_BUTTON_TAG_RE.test(masked);
 }
 
 /**
- * Stash fenced (``` / ~~~) and inline (`...`) code spans so markup parsers
- * never hijack <tg-button-row> or <tg-button> examples shown inside code blocks.
+ * Stash fenced (` ``` ` / `~~~`), inline multi-backtick, and balanced HTML pre/code spans
+ * so markup parsers never hijack `<tg-button-row>` or `<tg-button>` examples inside code.
  */
 function stashCodeSpansForButtonParsing(text: string): string {
-	const hasBacktick = text.includes("`");
-	const hasTilde = text.includes("~~~");
-	const hasLt = text.includes("<");
-	if (!hasBacktick && !hasTilde && !hasLt) return text;
-	let idx = 0;
-	let out = text;
-	if (hasBacktick || hasTilde) {
-		out = out.replace(FENCED_CODE_RE, (_m, leading: string) => {
-			idx += 1;
-			return `${leading}___CODE_BLOCK_${idx}___`;
-		});
+	return maskFencedAndInlineCode(text, true).masked;
+}
+
+function unescapeHtmlEntities(raw: string): string {
+	if (!raw.includes("&")) return raw;
+	return raw
+		.replace(/&quot;/gi, '"')
+		.replace(/&#(?:39|x27);/gi, "'")
+		.replace(/&lt;/gi, "<")
+		.replace(/&gt;/gi, ">")
+		.replace(/&amp;/gi, "&");
+}
+
+function readTagAttr(attrs: string, name: string): string | null {
+	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const re = new RegExp(`(?:^|\\s)${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
+	const match = re.exec(attrs);
+	if (!match) return null;
+	return match[1] ?? match[2] ?? match[3] ?? null;
+}
+
+function sanitizeFallbackButtonUrl(rawUrl: string): string | null {
+	const trimmed = rawUrl.trim();
+	if (!trimmed || /[\s\u0000-\u001f]/.test(trimmed)) return null;
+	if (/^(?:https?|tg):\/\//i.test(trimmed)) return trimmed;
+	return null;
+}
+
+function parseSingleTgButtonFallback(
+	attrs: string,
+	labelRaw: string,
+	seenCopyTexts: Set<string>,
+): Record<string, unknown> | null {
+	const label = unescapeHtmlEntities(labelRaw.replace(HTML_TAG_STRIP_RE, "")).trim();
+	if (!label) return null;
+
+	const getAttr = (name: string): string | null => {
+		const val = readTagAttr(attrs, name);
+		return val === null ? null : unescapeHtmlEntities(val);
+	};
+
+	const btnType = (getAttr("type") ?? "").toLowerCase();
+	const rawStyle = (getAttr("style") ?? "").toLowerCase();
+	const style = ALLOWED_BUTTON_STYLES.has(rawStyle) ? rawStyle : undefined;
+	const rawUrl = getAttr("url") ?? getAttr("href");
+	const copyText = getAttr("text") ?? getAttr("copy_text");
+	const callbackData = getAttr("data") ?? getAttr("callback_data");
+	const isDisabled = btnType === "disabled" || DISABLED_WORD_RE.test(attrs);
+	if (isDisabled) return null;
+
+	const rawEmojiId = (
+		getAttr("icon-custom-emoji-id") ??
+		getAttr("icon_custom_emoji_id") ??
+		getAttr("emoji_id") ??
+		""
+	).trim();
+	const iconCustomEmojiId = SAFE_EMOJI_ID_RE.test(rawEmojiId) ? rawEmojiId : undefined;
+
+	const buildBase = (): Record<string, unknown> => {
+		const btn: Record<string, unknown> = { text: label };
+		if (style) btn.style = style;
+		if (iconCustomEmojiId) btn.icon_custom_emoji_id = iconCustomEmojiId;
+		return btn;
+	};
+
+	if (btnType === "url" || rawUrl !== null) {
+		const url = rawUrl !== null ? sanitizeFallbackButtonUrl(rawUrl) : null;
+		if (!url) return null;
+		return { ...buildBase(), url };
 	}
-	if (hasLt) {
-		out = out
-			.replace(HTML_PRE_RE, () => {
-				idx += 1;
-				return `___HTML_PRE_${idx}___`;
-			})
-			.replace(HTML_CODE_RE, () => {
-				idx += 1;
-				return `___HTML_CODE_${idx}___`;
-			});
+
+	if (btnType === "copy_text" || copyText !== null) {
+		if (!copyText || [...copyText].length > MAX_TELEGRAM_COPY_TEXT_LENGTH) return null;
+		if (seenCopyTexts.has(copyText)) return null;
+		seenCopyTexts.add(copyText);
+		return { ...buildBase(), copy_text: { text: copyText } };
 	}
-	if (hasBacktick) {
-		out = out.replace(INLINE_BACKTICK_NONEMPTY_RE, () => {
-			idx += 1;
-			return `___INLINE_CODE_${idx}___`;
-		});
+
+	if (btnType === "callback_data" || callbackData !== null) {
+		if (!callbackData || Buffer.byteLength(callbackData, "utf8") > MAX_CALLBACK_DATA_BYTES) {
+			return null;
+		}
+		return { ...buildBase(), callback_data: callbackData };
 	}
-	return out;
+
+	return null;
+}
+
+function parseFallbackRichButtons(masked: string): Array<Array<Record<string, unknown>>> {
+	const rows: Array<Array<Record<string, unknown>>> = [];
+	const seenCopyTexts = new Set<string>();
+	let withoutRows = "";
+	let pos = 0;
+
+	while (pos < masked.length) {
+		const rowEl = findNextTagElement(masked, "tg-button-row", pos);
+		if (!rowEl) break;
+		withoutRows += masked.slice(pos, rowEl.start);
+		const currentRow: Array<Record<string, unknown>> = [];
+		let btnPos = 0;
+		while (btnPos < rowEl.inner.length) {
+			const btnEl = findNextTagElement(rowEl.inner, "tg-button", btnPos);
+			if (!btnEl) break;
+			const parsed = parseSingleTgButtonFallback(btnEl.attrs, btnEl.inner, seenCopyTexts);
+			if (parsed) currentRow.push(parsed);
+			btnPos = btnEl.end;
+		}
+		if (currentRow.length > 0) {
+			rows.push(currentRow.slice(0, MAX_TELEGRAM_BUTTONS_PER_ROW));
+		}
+		pos = rowEl.end;
+	}
+	withoutRows += masked.slice(pos);
+
+	if (containsAsciiCi(withoutRows, "<tg-button")) {
+		const standaloneRow: Array<Record<string, unknown>> = [];
+		let btnPos = 0;
+		while (btnPos < withoutRows.length) {
+			const btnEl = findNextTagElement(withoutRows, "tg-button", btnPos);
+			if (!btnEl) break;
+			const parsed = parseSingleTgButtonFallback(btnEl.attrs, btnEl.inner, seenCopyTexts);
+			if (parsed) standaloneRow.push(parsed);
+			btnPos = btnEl.end;
+		}
+		if (standaloneRow.length > 0) {
+			rows.push(standaloneRow.slice(0, MAX_TELEGRAM_BUTTONS_PER_ROW));
+		}
+	}
+	return rows;
 }
 
 export function sanitizeFallbackInlineKeyboard(
 	rows: Array<Array<Record<string, unknown>>>,
 ): Array<Array<Record<string, unknown>>> {
 	const sanitized: Array<Array<Record<string, unknown>>> = [];
+	const seenCopyTexts = new Set<string>();
 	for (const row of rows) {
 		if (!Array.isArray(row) || row.length === 0) continue;
 		const cleanRow: Array<Record<string, unknown>> = [];
@@ -155,6 +605,22 @@ export function sanitizeFallbackInlineKeyboard(
 				(k) => rest[k] !== undefined && rest[k] !== null && rest[k] !== "",
 			);
 			if (!hasAction) continue;
+			if (rest.copy_text && typeof rest.copy_text === "object") {
+				const ct = (rest.copy_text as Record<string, unknown>).text;
+				if (typeof ct !== "string" || ct.length === 0 || [...ct].length > MAX_TELEGRAM_COPY_TEXT_LENGTH) {
+					continue;
+				}
+				if (seenCopyTexts.has(ct)) continue;
+				seenCopyTexts.add(ct);
+			}
+			if (typeof rest.callback_data === "string") {
+				if (
+					rest.callback_data.length === 0 ||
+					Buffer.byteLength(rest.callback_data, "utf8") > MAX_CALLBACK_DATA_BYTES
+				) {
+					continue;
+				}
+			}
 			cleanRow.push(rest);
 		}
 		for (let i = 0; i < cleanRow.length; i += MAX_TELEGRAM_BUTTONS_PER_ROW) {
@@ -224,10 +690,11 @@ export function extractRichAndCopyButtonsAsInlineKeyboard(
 	rawText: string,
 	isFa: boolean = true,
 ): Array<Array<Record<string, unknown>>> {
-	if (!rawText) return [];
-	const hasTgButtons = TG_BUTTON_SUBSTR_RE.test(rawText);
-	if (!hasTgButtons) return [];
-	const inputForNative = stashCodeSpansForButtonParsing(rawText);
-	const extractedRows = extractRichButtonsNative(inputForNative, isFa).inlineKeyboard;
+	if (!rawText || !containsAsciiCi(rawText, "<tg-button")) return [];
+	const inputForParser = stashCodeSpansForButtonParsing(rawText);
+	if (!containsAsciiCi(inputForParser, "<tg-button")) return [];
+	const extractedRows = isNativeFormatterAvailable()
+		? extractRichButtonsNative(inputForParser, isFa).inlineKeyboard
+		: parseFallbackRichButtons(inputForParser);
 	return sanitizeFallbackInlineKeyboard(extractedRows);
 }
