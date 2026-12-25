@@ -5,6 +5,8 @@ REPO_URL="${ACPBOT_REPO_URL:-https://github.com/AhooraZen/acpbot.git}"
 INSTALL_DIR="${ACPBOT_DIR:-$HOME/acpbot}"
 AUTO_START=0
 NO_PROMPT=0
+CORE_MODE="ask"
+CORE_RELEASE_URL="${ACPBOT_CORE_URL:-https://github.com/AhooraZen/acpbot/releases/download/bot-core-latest}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -13,6 +15,10 @@ while [ $# -gt 0 ]; do
       INSTALL_DIR="$2"; shift 2 ;;
     --start)
       AUTO_START=1; shift ;;
+    --with-core)
+      CORE_MODE="yes"; shift ;;
+    --no-core)
+      CORE_MODE="no"; shift ;;
     --yes|-y)
       NO_PROMPT=1; shift ;;
     -h|--help)
@@ -20,10 +26,12 @@ while [ $# -gt 0 ]; do
 acpbot installer (Linux / macOS)
 
 Usage:
-  install.sh [--dir <path>] [--start] [--yes]
+  install.sh [--dir <path>] [--with-core|--no-core] [--start] [--yes]
 
 Options:
   --dir <path>  Target directory when cloning (default: ~/acpbot)
+  --with-core   Download optional native Rust libbot_core.so without asking
+  --no-core     Skip downloading libbot_core.so
   --start       Start ./acpbot.sh daemon after setup
   --yes, -y     Skip interactive prompts (auto-install Bun if missing)
   -h, --help    Show this help
@@ -82,8 +90,8 @@ version_ge_1_5() {
 printf '\n%s◈ acpbot installer%s\n' "$BOLD" "$RESET"
 printf '%sGoogle Antigravity CLI -> Telegram Bot API 10.4 (MCP auto-attached per session)%s\n\n' "$DIM" "$RESET"
 
-# [1/5] Runtime check (Bun >= 1.5)
-printf '%s[1/5]%s Checking runtime...\n' "$BOLD" "$RESET"
+# [1/6] Runtime check (Bun >= 1.5)
+printf '%s[1/6]%s Checking runtime...\n' "$BOLD" "$RESET"
 if ! command -v bun >/dev/null 2>&1; then
   if [ "$NO_PROMPT" -eq 1 ]; then
     ans="y"
@@ -118,8 +126,8 @@ else
   echo "  $WARN agy CLI not on PATH — install & sign in before starting (or set AGY_BIN in .env)"
 fi
 
-# [2/5] Repo setup
-printf '%s[2/5]%s Preparing repository...\n' "$BOLD" "$RESET"
+# [2/6] Repo setup
+printf '%s[2/6]%s Preparing repository...\n' "$BOLD" "$RESET"
 if [ -f "package.json" ] && [ -f "src/index.ts" ]; then
   TARGET_DIR="$(pwd)"
   echo "  $OK Using existing checkout: $TARGET_DIR"
@@ -135,15 +143,69 @@ else
   echo "  $OK Cloned to $TARGET_DIR"
 fi
 
-# [3/5] Dependencies
-printf '%s[3/5]%s Installing dependencies...\n' "$BOLD" "$RESET"
+# [3/6] Dependencies
+printf '%s[3/6]%s Installing dependencies...\n' "$BOLD" "$RESET"
 cd "$TARGET_DIR"
 bun install --frozen-lockfile 2>/dev/null || bun install
 chmod +x acpbot.sh 2>/dev/null || true
 echo "  $OK Dependencies installed"
 
-# [4/5] Environment config
-printf '%s[4/5]%s Configuring .env...\n' "$BOLD" "$RESET"
+# [4/6] Optional native Rust libbot_core.so
+printf '%s[4/6]%s Optional native Rust core...\n' "$BOLD" "$RESET"
+OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
+ARCH_NAME="$(uname -m 2>/dev/null || echo unknown)"
+CORE_ASSET=""
+case "${OS_NAME}:${ARCH_NAME}" in
+  Linux:x86_64|Linux:amd64) CORE_ASSET="libbot_core-linux-x86_64.so" ;;
+  Linux:aarch64|Linux:arm64) CORE_ASSET="libbot_core-linux-aarch64.so" ;;
+esac
+
+DO_CORE=0
+if [ -n "$CORE_ASSET" ]; then
+  if [ "$CORE_MODE" = "yes" ]; then
+    DO_CORE=1
+  elif [ "$CORE_MODE" = "ask" ] && [ "$CAN_PROMPT" -eq 1 ]; then
+    prompt_read core_ans "  Download optional Rust libbot_core.so ($ARCH_NAME) from GitHub release? [y/N] " "n"
+    [[ "$core_ans" =~ ^[Yy]$ ]] && DO_CORE=1
+  fi
+else
+  echo "  $WARN No prebuilt bot_core release for ${OS_NAME}/${ARCH_NAME} (TypeScript fallback works fine)"
+fi
+
+if [ "$DO_CORE" -eq 1 ]; then
+  mkdir -p "$TARGET_DIR/bin"
+  TMP_CORE="$(mktemp)"
+  TMP_SUMS="$(mktemp)"
+  if curl -fsSL "$CORE_RELEASE_URL/$CORE_ASSET" -o "$TMP_CORE"; then
+    SUM_OK=1
+    if curl -fsSL "$CORE_RELEASE_URL/SHA256SUMS" -o "$TMP_SUMS" 2>/dev/null && command -v sha256sum >/dev/null 2>&1; then
+      EXPECTED="$(grep -E "  ${CORE_ASSET}\$" "$TMP_SUMS" | awk '{print $1}' | head -n 1 || true)"
+      ACTUAL="$(sha256sum "$TMP_CORE" | awk '{print $1}')"
+      if [ -n "$EXPECTED" ] && [ "$EXPECTED" != "$ACTUAL" ]; then
+        SUM_OK=0
+        echo "  $ERR SHA-256 mismatch for $CORE_ASSET — skipping"
+      fi
+    fi
+    if [ "$SUM_OK" -eq 1 ]; then
+      mv "$TMP_CORE" "$TARGET_DIR/bin/libbot_core.so"
+      chmod 755 "$TARGET_DIR/bin/libbot_core.so"
+      echo "  $OK Installed bin/libbot_core.so ($CORE_ASSET)"
+    else
+      rm -f "$TMP_CORE"
+    fi
+  else
+    rm -f "$TMP_CORE"
+    echo "  $WARN Could not download $CORE_ASSET (falling back to TypeScript formatter)"
+  fi
+  rm -f "$TMP_SUMS"
+else
+  if [ -n "$CORE_ASSET" ]; then
+    echo "  $DIM  Skipped (TypeScript fallback enabled)$RESET"
+  fi
+fi
+
+# [5/6] Environment config
+printf '%s[5/6]%s Configuring .env...\n' "$BOLD" "$RESET"
 if [ ! -f ".env" ]; then
   cp .env.example .env
   chmod 600 .env
@@ -184,8 +246,8 @@ if [ "$CAN_PROMPT" -eq 1 ]; then
   fi
 fi
 
-# [5/5] Launch or summary
-printf '%s[5/5]%s Finishing up...\n' "$BOLD" "$RESET"
+# [6/6] Launch or summary
+printf '%s[6/6]%s Finishing up...\n' "$BOLD" "$RESET"
 echo "  $OK Internal MCP bridge auto-starts on every ACP session (no extra config)"
 
 if [ "$AUTO_START" -eq 1 ]; then
