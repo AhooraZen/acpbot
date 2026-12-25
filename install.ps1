@@ -16,7 +16,7 @@ Usage:
 
 Options:
   -Dir <path>  Target directory when cloning (default: ~\acpbot)
-  -Start       Run bun run start after setup
+  -Start       Start .\acpbot.ps1 daemon after setup
   -Yes         Skip interactive prompts (auto-install Bun if missing)
   -Help        Show this help
 "@
@@ -149,13 +149,21 @@ if (-not $Yes) {
 Write-Step "5/5" "Finishing up..."
 Write-Ok "Internal MCP bridge auto-starts on every ACP session (no extra config)"
 
+if ($Start) {
+    & (Join-Path $TargetDir "acpbot.ps1") start
+    & (Join-Path $TargetDir "acpbot.ps1") status
+} elseif (-not $Yes) {
+    $startNow = Read-Host "  Start daemon now? [y/N]"
+    if ($startNow -match '^[Yy]$') {
+        & (Join-Path $TargetDir "acpbot.ps1") start
+        & (Join-Path $TargetDir "acpbot.ps1") status
+    }
+}
+
 Write-Host ""
 Write-Host "Ready." -ForegroundColor Green
 Write-Host "  dir:     $TargetDir"
 Write-Host "  config:  $TargetDir\.env"
-Write-Host "  start:   cd `"$TargetDir`" ; bun run start"
+Write-Host "  start:   cd `"$TargetDir`" ; .\acpbot.ps1 start"
+Write-Host "  logs:    cd `"$TargetDir`" ; .\acpbot.ps1 logs 100"
 Write-Host ""
-
-if ($Start) {
-    bun run start
-}
