@@ -814,10 +814,27 @@ function extractButtonRowsOutsideCode(markdown: string): {
 	};
 }
 
+const NESTED_DETAILS_TAG_RE = /<(\/?)(details|summary)(\s[^>]*)?>/gi;
+
+function neutralizeNestedDetailsTags(text: string): string {
+	if (!text) return "";
+	return stripTgThinkingTags(text)
+		.replace(NESTED_DETAILS_TAG_RE, (full, slash: string, tag: string) => {
+			const lower = tag.toLowerCase();
+			if (lower === "summary") {
+				return slash ? "**\n\n" : "\n\n**";
+			}
+			return "";
+		})
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+}
+
 /**
- * Wrap group-chat thinking, intermediate undone output, progress, and tool traces inside
- * ONE giant collapsed `<details>` block while keeping the visible reply, action buttons,
- * and plain+`==highlight==` `<footer>` outside. Never emits `<tg-thinking>`.
+ * Wrap group-chat final/flushed/stopped/steered/question output so the ENTIRE reply
+ * (body, thinking, previous/intermediate output, progress, tools, and footer) lives inside
+ * ONE giant collapsed `<details>` block. Only optional notices and `<tg-button-row>` stay outside.
+ * Never emits `<tg-thinking>`.
  */
 export function wrapGroupCollapsedOutput(params: {
 	body: string;
@@ -834,10 +851,15 @@ export function wrapGroupCollapsedOutput(params: {
 	const maxChars = params.maxChars ?? DEFAULT_GROUP_FINAL_MAX_CHARS;
 	const cleanBodyRaw = stripTgThinkingTags(params.body).trim();
 	const extracted = extractButtonRowsOutsideCode(cleanBodyRaw);
-	const bodyText = extracted.body;
+	const bodyText = extracted.body ? neutralizeNestedDetailsTags(extracted.body) : "";
 
 	const detailSections: string[] = [];
 	const summaryParts: string[] = [];
+
+	if (bodyText) {
+		detailSections.push(bodyText);
+		summaryParts.push("Response");
+	}
 
 	const cleanThought = params.thoughtText ? sanitizeDetailsContent(params.thoughtText) : "";
 	if (cleanThought) {
@@ -853,16 +875,23 @@ export function wrapGroupCollapsedOutput(params: {
 		summaryParts.push("Previous output");
 	}
 
-	const cleanProgress = params.progressMarkdown ? stripTgThinkingTags(params.progressMarkdown).trim() : "";
+	const cleanProgress = params.progressMarkdown
+		? neutralizeNestedDetailsTags(params.progressMarkdown)
+		: "";
 	if (cleanProgress) {
 		detailSections.push(cleanProgress);
 		summaryParts.push("Progress");
 	}
 
-	const cleanTools = params.toolsMarkdown ? stripTgThinkingTags(params.toolsMarkdown).trim() : "";
+	const cleanTools = params.toolsMarkdown ? neutralizeNestedDetailsTags(params.toolsMarkdown) : "";
 	if (cleanTools) {
 		detailSections.push(cleanTools);
 		summaryParts.push("Tools");
+	}
+
+	const cleanFooter = params.footer ? stripTgThinkingTags(params.footer).trim() : "";
+	if (cleanFooter) {
+		detailSections.push(cleanFooter);
 	}
 
 	const tailBlocks: string[] = [];
@@ -874,26 +903,17 @@ export function wrapGroupCollapsedOutput(params: {
 	if (extraButtons) buttonBlocks.push(extraButtons);
 	if (buttonBlocks.length > 0) tailBlocks.push(buttonBlocks.join("\n\n"));
 
-	const cleanFooter = params.footer ? stripTgThinkingTags(params.footer).trim() : "";
-	if (cleanFooter) tailBlocks.push(cleanFooter);
-
 	let tailLen = 0;
 	for (let i = 0; i < tailBlocks.length; i++) {
 		tailLen += 2 + tailBlocks[i]!.length;
 	}
 
 	const parts: string[] = [];
-	let used = tailLen;
-	if (bodyText) {
-		parts.push(bodyText);
-		used += bodyText.length;
-	}
-
 	if (detailSections.length > 0) {
 		const summaryLabel =
-			params.summary?.trim() || `Details · ${summaryParts.join(" · ")}`;
-		const sep = parts.length > 0 ? 2 : 0;
-		const detailsBudget = maxChars - used - sep;
+			params.summary?.trim() ||
+			(summaryParts.length > 0 ? summaryParts.join(" · ") : "Details");
+		const detailsBudget = maxChars - tailLen;
 		const detailsBlock = buildCollapsedDetailsBlock(
 			summaryLabel,
 			detailSections,

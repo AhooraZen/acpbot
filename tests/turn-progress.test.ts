@@ -1500,7 +1500,7 @@ describe("Group chat single collapsed <details> wrapper (PV untouched)", () => {
 		expect(clipped).toContain("</tg-button-row>");
 	});
 
-	test("wrapGroupCollapsedOutput keeps body, real buttons, and footer outside one collapsed <details> while sparing inline code", () => {
+	test("wrapGroupCollapsedOutput puts body, thinking, previous output, progress, tools, and footer inside one collapsed <details> while keeping real buttons outside", () => {
 		const wrapped = wrapGroupCollapsedOutput({
 			body: 'Done! Example: `<tg-button-row></tg-button-row>`\n\n<tg-button-row><tg-button type="url" url="https://example.com">Docs</tg-button></tg-button-row>',
 			thoughtText: "<tg-thinking>hidden</tg-thinking>Checked edge cases </details>.",
@@ -1518,11 +1518,13 @@ describe("Group chat single collapsed <details> wrapper (PV untouched)", () => {
 		expect(wrapped).toContain("`<tg-button-row></tg-button-row>`");
 		const detailsStart = wrapped.indexOf("<details>");
 		const detailsEnd = wrapped.indexOf("</details>");
-		expect(wrapped.indexOf("Done!")).toBeLessThan(detailsStart);
+		expect(wrapped.indexOf("Done!")).toBeGreaterThan(detailsStart);
+		expect(wrapped.indexOf("Done!")).toBeLessThan(detailsEnd);
 		expect(wrapped.indexOf("Checked edge cases &lt;/details&gt;.")).toBeGreaterThan(detailsStart);
 		expect(wrapped.indexOf("Preliminary scan finished.")).toBeGreaterThan(detailsStart);
+		expect(wrapped.indexOf("<footer>==Done== · Gemini 4</footer>")).toBeGreaterThan(detailsStart);
+		expect(wrapped.indexOf("<footer>==Done== · Gemini 4</footer>")).toBeLessThan(detailsEnd);
 		expect(wrapped.indexOf('<tg-button type="url"')).toBeGreaterThan(detailsEnd);
-		expect(wrapped.endsWith("<footer>==Done== · Gemini 4</footer>")).toBe(true);
 	});
 
 	test("group runTurn wraps thinking + pre-tool intermediate output + steps + tools in one collapsed <details>; PV stays untouched", async () => {
@@ -1668,13 +1670,15 @@ describe("Group chat single collapsed <details> wrapper (PV untouched)", () => {
 		expect(groupFinal).not.toContain("drop");
 		const gStart = groupFinal.indexOf("<details>");
 		const gEnd = groupFinal.indexOf("</details>");
-		expect(groupFinal.indexOf("Final answer: healthy.")).toBeLessThan(gStart);
+		expect(groupFinal.indexOf("Final answer: healthy.")).toBeGreaterThan(gStart);
+		expect(groupFinal.indexOf("Final answer: healthy.")).toBeLessThan(gEnd);
 		expect(groupFinal.indexOf("Checking app state first.")).toBeGreaterThan(gStart);
 		expect(groupFinal.indexOf("Let me inspect the config...")).toBeGreaterThan(gStart);
 		expect(groupFinal.indexOf("Read config")).toBeGreaterThan(gStart);
 		expect(groupFinal.indexOf("read_file")).toBeGreaterThan(gStart);
+		expect(groupFinal.indexOf("<footer>")).toBeGreaterThan(gStart);
+		expect(groupFinal.indexOf("<footer>")).toBeLessThan(gEnd);
 		expect(groupFinal.indexOf('<tg-button type="url"')).toBeGreaterThan(gEnd);
-		expect(groupFinal.indexOf("<footer>")).toBeGreaterThan(gEnd);
 
 		// PV (chatId > 0) stays completely untouched (separate <details open> Steps + <details> Tools, no thinking dump)
 		const pvFinal = await runForChat(5555);
