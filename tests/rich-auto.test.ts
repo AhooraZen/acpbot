@@ -12,6 +12,10 @@ describe("R3 TELEGRAM_SYSTEM_PROMPT_APPEND guidance", () => {
 		expect(TELEGRAM_SYSTEM_PROMPT_APPEND).toContain("- [x] done");
 		expect(TELEGRAM_SYSTEM_PROMPT_APPEND).toContain("⚠\uFE0E");
 		expect(TELEGRAM_SYSTEM_PROMPT_APPEND).toContain("ℹ\uFE0E");
+		expect(TELEGRAM_SYSTEM_PROMPT_APPEND).toContain("⚙\uFE0E");
+		expect(TELEGRAM_SYSTEM_PROMPT_APPEND).toContain("✦");
+		expect(TELEGRAM_SYSTEM_PROMPT_APPEND).toContain("◈");
+		expect(TELEGRAM_SYSTEM_PROMPT_APPEND).toContain("⌘");
 	});
 });
 

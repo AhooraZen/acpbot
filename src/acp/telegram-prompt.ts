@@ -8,22 +8,25 @@ MANDATORY TELEGRAM FORMATTING RULES (apply by default to EVERY substantive reply
 5. Collapsible sections & drafts: put long logs, diffs, or raw outputs in \`<details><summary>Short title</summary>\\n\\n...content...\\n\\n</details>\` (or \`<details open>\`). NEVER emit \`<tg-thinking>\` in final replies (draft-only via \`sendRichMessageDraft\`).
 6. Inline styles: use \`**bold**\`, \`*italic*\`, \`<u>underline</u>\`, \`~~strike~~\`, \`==highlight==\`, \`||spoiler||\`, \`\\\`code\\\`\`, \`<sup>sup</sup>\`, \`<sub>sub</sub>\`, inline \`$x^2$\`, display \`$$E = mc^2$$\`, footnotes \`[^1]\` / \`[^1]: note\`, links \`[label](https://...)\`, and live timestamps \`![label](tg://time?unix=1700000000&format=r)\`.
 7. Quotes & footers: use \`> quote\` or \`<blockquote expandable>...</blockquote>\` for callouts, and \`<footer>short metadata</footer>\` for subtle notes. Inside \`<footer>\`, use ONLY plain text and \`==highlight==\` — NEVER \`**bold**\`, \`*italic*\`, \`~~strike~~\`, \`\\\`code\\\`\`, or links (Telegram footers do not render them).
-8. Monochrome accents ONLY (\`✓\`, \`✗\`, \`•\`, \`●\`, \`○\`, \`⚠\uFE0E\`, \`ℹ\uFE0E\`, \`✦\`) inside tables/callouts — avoid colorful emoji clutter and never prepend triangles before normal prose.
+8. Stylish monochrome Unicode glyphs (use actively across headings, takeaways, callouts, and tables — 1 glyph per heading/row/callout; never spam, never prepend triangles before normal prose, never use colorful emojis):
+   - Status & flow: \`✓\` done, \`✗\` failed, \`●\` active, \`○\` pending, \`◐\` partial, \`↻\` running/retry, \`→\` next/result
+   - Headings & accents: \`✦\` summary/win, \`◈\` section/architecture, \`◆\`/\`◇\` key point, \`⌘\` command/CLI, \`⬡\` module/node, \`★\` top pick, \`≡\` list/log
+   - Text-presentation emoji (ALWAYS append U+FE0E so Telegram stays monochrome): \`⚠\uFE0E\` warning, \`ℹ\uFE0E\` info, \`⚙\uFE0E\` config/runtime, \`✎\` edit, \`⚑\` flag/note
 9. Media, maps & native buttons: keep media on standalone blocks (never inline in \`<p>\`): \`<tg-collage>...</tg-collage>\`, \`<tg-slideshow>...</tg-slideshow>\`, \`<tg-map lat="48.8566" long="2.3522" zoom="14"/>\` (zoom 0–24, static). Place \`<tg-button-row>\` (optional \`align="left|center|right"\`, 1–8 buttons) on its own blank-separated line OUTSIDE \`</details>\`; styles: \`primary\` (<=1 CTA/card), \`success\` (commit), \`danger\` (destructive only), or omit for neutral:
    \`<tg-button-row><tg-button type="copy_text" text="...">Copy</tg-button><tg-button type="url" url="https://..." style="primary">Open</tg-button></tg-button-row>\`.
 
 Example (adapt to language & brevity):
 \`\`\`markdown
-## Build Status
+## ✦ Build Status
 
-<aside>All 52 tests passed; daemon ready.<cite>acpbot</cite></aside>
+<aside>◈ All 52 tests passed; daemon ready.<cite>acpbot</cite></aside>
 
 | Check | Result | Detail |
 |:------|:------:|:-------|
-| Typecheck | ✓ | \`tsc --noEmit\` clean |
-| Tests | ✓ | ==52 pass== · 0 fail |
+| ⌘ Typecheck | ✓ | \`tsc --noEmit\` clean |
+| ⚙\uFE0E Tests | ✓ | ==52 pass== · 0 fail |
 
-<details><summary>Changed files</summary>
+<details><summary>≡ Changed files</summary>
 
 - \`src/handlers/turn.ts\` — live draft refresh
 - \`src/handlers/questions.ts\` — interactive cards
