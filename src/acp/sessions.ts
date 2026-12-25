@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AcpSessionSummary } from "./types";
@@ -187,6 +187,69 @@ export function readLocalConversationsDb(dbPath: string): AcpSessionSummary[] {
 			// Ignore close errors on failed/readonly handles
 		}
 	}
+}
+
+export interface SessionPromptEntry {
+	readonly stepIndex: number;
+	readonly text: string;
+	readonly createdAt?: string;
+}
+
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const USER_REQUEST_TAG_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i;
+const CONTEXT_SUMMARY_BLOCK_RE = /<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gi;
+const ADDITIONAL_METADATA_RE = /<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi;
+
+function extractPromptTextFromContent(raw: unknown): string {
+	if (typeof raw !== "string" || !raw) return "";
+	const match = USER_REQUEST_TAG_RE.exec(raw);
+	const body = match
+		? match[1] ?? ""
+		: raw.replace(CONTEXT_SUMMARY_BLOCK_RE, "").replace(ADDITIONAL_METADATA_RE, "");
+	return body.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Reads user prompts from `<appDataDir>/brain/<sessionId>/.system_generated/logs/transcript.jsonl`,
+ * returned newest-first (index 0 = most recent prompt).
+ */
+export function readSessionPrompts(
+	sessionId: string,
+	explicitAppDataDir?: string,
+): SessionPromptEntry[] {
+	if (!SAFE_SESSION_ID_RE.test(sessionId)) return [];
+	const appDataDir = resolveAppDataDir(explicitAppDataDir);
+	if (!appDataDir) return [];
+	const logPath = join(appDataDir, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
+	let raw: string;
+	try {
+		raw = readFileSync(logPath, "utf8");
+	} catch {
+		return [];
+	}
+	const entries: SessionPromptEntry[] = [];
+	const lines = raw.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]?.trim();
+		if (!line || !line.includes("USER_INPUT")) continue;
+		let obj: Record<string, unknown>;
+		try {
+			obj = JSON.parse(line) as Record<string, unknown>;
+		} catch {
+			continue;
+		}
+		if (obj.type !== "USER_INPUT") continue;
+		const text = extractPromptTextFromContent(obj.content);
+		if (!text) continue;
+		const stepIndex =
+			typeof obj.step_index === "number" && Number.isFinite(obj.step_index)
+				? obj.step_index
+				: i;
+		const createdAt = typeof obj.created_at === "string" ? obj.created_at : undefined;
+		entries.push({ stepIndex, text, createdAt });
+	}
+	entries.reverse();
+	return entries;
 }
 
 export function mergeSessionsWithLocalDb(

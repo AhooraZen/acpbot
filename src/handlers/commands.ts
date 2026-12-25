@@ -3,6 +3,7 @@ import { join, relative, resolve, sep } from "node:path";
 import type { Bot, Context } from "grammy";
 import type { Message } from "grammy/types";
 import type { AcpSessionSummary } from "../acp/types";
+import { readSessionPrompts, type SessionPromptEntry } from "../acp/sessions";
 import { formatTokenCount, fetchAgyEnvironment, fetchAgyUsage, resolveContextUsage } from "../acp/usage";
 import { dispatchRichEdit, dispatchRichReply } from "../telegram/commands/rich-reply";
 import { chatKey, normalizeThreadId } from "../store";
@@ -41,6 +42,7 @@ export const BOT_MENU_COMMANDS = [
 	{ command: "ls", description: "Browse workspace files" },
 	{ command: "send", description: "Send a local file to Telegram" },
 	{ command: "fork", description: "Fork current session" },
+	{ command: "undo", description: "Undo conversation to an earlier prompt" },
 	{ command: "status", description: "Session & context status" },
 	{ command: "compact", description: "Compact session context" },
 	{ command: "env", description: "MCP servers, plugins & runtime env" },
@@ -57,6 +59,7 @@ export const BUILTIN_BOT_COMMANDS = new Set<string>([
 	"sessions",
 	"resume",
 	"fork",
+	"undo",
 	"model",
 	"effort",
 	"mode",
@@ -86,7 +89,15 @@ const SESSION_PAGE_CACHE_TTL_MS = 15_000;
 
 const SESSIONS_PER_PAGE = 6;
 const COMMANDS_PER_PAGE = 14;
+const UNDO_PER_PAGE = 5;
+const UNDO_CACHE_TTL_MS = 60_000;
+interface UndoCacheEntry {
+	readonly sessionId: string;
+	readonly prompts: readonly SessionPromptEntry[];
+	readonly cachedAt: number;
+}
 const sessionPageCache = new Map<string, SessionPageCacheEntry>();
+const undoPromptCache = new Map<string, UndoCacheEntry>();
 const modelOptionCache = new Map<string, readonly string[]>();
 let sessionCacheEpoch = 0;
 
@@ -1006,6 +1017,150 @@ async function buildCommandsView(deps: BotDeps, chatId: number, threadId: number
 	return { md };
 }
 
+function clipInlineText(text: string, maxLen: number): string {
+	const clean = text.replace(/\s+/g, " ").trim();
+	if (clean.length <= maxLen) return clean;
+	return `${clean.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+async function getUndoPrompts(
+	deps: BotDeps,
+	key: string,
+	sessionId: string,
+	reuseCache: boolean,
+): Promise<readonly SessionPromptEntry[]> {
+	const existing = undoPromptCache.get(key);
+	if (
+		reuseCache &&
+		existing &&
+		existing.sessionId === sessionId &&
+		Date.now() - existing.cachedAt < UNDO_CACHE_TTL_MS
+	) {
+		return existing.prompts;
+	}
+	const prompts = readSessionPrompts(sessionId);
+	undoPromptCache.set(key, { sessionId, prompts, cachedAt: Date.now() });
+	return prompts;
+}
+
+async function buildUndoView(
+	deps: BotDeps,
+	chatId: number,
+	threadId: number | undefined,
+	page: number,
+	reuseCache = false,
+): Promise<{ md: string }> {
+	const key = chatKey(chatId, threadId);
+	const session = await ensureChatSession(deps, chatId, threadId);
+	const prompts = await getUndoPrompts(deps, key, session.sessionId, reuseCache);
+
+	if (prompts.length === 0) {
+		const md = [
+			"### ↩ Undo History",
+			"",
+			"<aside>ℹ︎ No user prompts found in this session transcript yet.<cite>acpbot</cite></aside>",
+			"",
+			"<footer>Send a prompt first, or check ==/sessions==</footer>",
+			"",
+			renderButtonRows([[{ text: "← Back", data: "menu:status" }]]),
+		].join("\n");
+		return { md };
+	}
+
+	const totalPages = Math.max(1, Math.ceil(prompts.length / UNDO_PER_PAGE));
+	const safePage = Math.max(0, Math.min(page, totalPages - 1));
+	const start = safePage * UNDO_PER_PAGE;
+	const slice = prompts.slice(start, start + UNDO_PER_PAGE);
+
+	const tableRows = slice.map((p, idx) => {
+		const num = start + idx + 1;
+		const snippet = escapeCell(clipInlineText(p.text, 44));
+		const when = formatIsoTimestampTag(p.createdAt);
+		return `| **${num}** | ${snippet} | ${when} |`;
+	});
+
+	// One button per row stacked vertically, each with a short prompt preview
+	const btnRows: RichBtnSpec[][] = slice.map((p, idx) => {
+		const globalIdx = start + idx;
+		const num = globalIdx + 1;
+		const label = `↩ ${num}. ${clipInlineText(p.text, 28)}`;
+		return [{ text: label, data: `undo:pick:${globalIdx}` }];
+	});
+
+	if (totalPages > 1) {
+		const nav: RichBtnSpec[] = [];
+		if (safePage > 0) {
+			nav.push({ text: "← Prev", data: `undo:page:${safePage - 1}` });
+		}
+		nav.push({ text: `${safePage + 1}/${totalPages}`, data: "undo:noop" });
+		if (safePage < totalPages - 1) {
+			nav.push({ text: "Next →", data: `undo:page:${safePage + 1}` });
+		}
+		btnRows.push(nav);
+	}
+	btnRows.push([
+		{ text: "Refresh", data: `undo:refresh:${safePage}` },
+		{ text: "← Back", data: "menu:status" },
+	]);
+
+	const md = [
+		"## ↩ Undo Conversation",
+		"",
+		`<aside>◈ Pick a prompt to roll back to · **${prompts.length}** prompts total · showing **${start + 1}–${start + slice.length}**<cite>${escapeCell(session.sessionId.slice(0, 8))}</cite></aside>`,
+		"",
+		"| # | Prompt | When |",
+		"|--:|:-------|:-----|",
+		...tableRows,
+		"",
+		`<footer>Page ${safePage + 1} of ${totalPages} · newest first · ==1 tap to preview before undoing==</footer>`,
+		"",
+		renderButtonRows(btnRows),
+	].join("\n");
+	return { md };
+}
+
+function buildUndoConfirmView(
+	prompts: readonly SessionPromptEntry[],
+	globalIdx: number,
+): { md: string } {
+	const entry = prompts[globalIdx];
+	if (!entry) {
+		return {
+			md: [
+				"### ⚠︎ Prompt Expired",
+				"",
+				"<aside>Refresh `/undo` to reload the prompt list.</aside>",
+				"",
+				renderButtonRows([[{ text: "↻ Refresh", data: "undo:refresh:0", style: "primary" }]]),
+			].join("\n"),
+		};
+	}
+	const page = Math.floor(globalIdx / UNDO_PER_PAGE);
+	const rollbackCount = globalIdx + 1;
+	const preview = escapeCell(clipInlineText(entry.text, 280));
+	const copyVal = entry.text.length <= 250 ? entry.text : entry.text.slice(0, 250);
+	const when = formatIsoTimestampTag(entry.createdAt);
+
+	const md = [
+		"### ↩ Confirm Undo",
+		"",
+		`<aside>⚠︎ Rolling back **${rollbackCount}** prompt${rollbackCount === 1 ? "" : "s"} (from latest back to **#${rollbackCount}**).<cite>${when}</cite></aside>`,
+		"",
+		`> ${preview}`,
+		"",
+		"<footer>Opens a clean session keeping your settings · copy prompt button included for ==instant resend==</footer>",
+		"",
+		renderButtonRows([
+			[{ text: `↩ Undo #${rollbackCount} & Start Fresh`, data: `undo:confirm:${globalIdx}`, style: "danger" }],
+			[
+				{ text: "Copy Prompt", type: "copy_text", copyText: copyVal },
+				{ text: "← Cancel", data: `undo:page:${page}` },
+			],
+		]),
+	].join("\n");
+	return { md };
+}
+
 async function buildSessionsView(
 	deps: BotDeps,
 	chatId: number,
@@ -1710,6 +1865,14 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 		);
 	});
 
+	bot.command("undo", async (ctx) => {
+		const rawArg = getCommandArgs(ctx).trim();
+		const pageArg = /^\d+$/.test(rawArg) ? Number.parseInt(rawArg, 10) : 1;
+		const page = Number.isInteger(pageArg) && pageArg > 0 ? pageArg - 1 : 0;
+		const view = await buildUndoView(deps, ctx.chat.id, getThreadId(ctx), page, false);
+		await dispatchRichReply(ctx, view.md, { noCollapse: true });
+	});
+
 	bot.command("sessions", async (ctx) => {
 		const rawArg = getCommandArgs(ctx).trim();
 		const isNumeric = /^\d+$/.test(rawArg);
@@ -1904,6 +2067,85 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildModeView(deps, chatId, threadId);
 				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "menu:undo") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildUndoView(deps, chatId, threadId, 0, false);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "undo:noop") {
+				await ctx.answerCallbackQuery().catch(() => {});
+				return;
+			}
+			if (data.startsWith("undo:page:") || data.startsWith("undo:refresh:")) {
+				const isRefresh = data.startsWith("undo:refresh:");
+				const page = Number.parseInt(data.slice(isRefresh ? "undo:refresh:".length : "undo:page:".length), 10) || 0;
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildUndoView(deps, chatId, threadId, page, !isRefresh);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data.startsWith("undo:pick:")) {
+				const globalIdx = Number.parseInt(data.slice("undo:pick:".length), 10);
+				const session = await ensureChatSession(deps, chatId, threadId);
+				const prompts = await getUndoPrompts(deps, key, session.sessionId, true);
+				const confirm = buildUndoConfirmView(prompts, globalIdx);
+				await Promise.all([
+					ctx.answerCallbackQuery().catch(() => {}),
+					dispatchRichEdit(ctx, msgId, confirm.md, { noCollapse: true }),
+				]);
+				return;
+			}
+			if (data.startsWith("undo:confirm:")) {
+				const globalIdx = Number.parseInt(data.slice("undo:confirm:".length), 10);
+				const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+				const oldSid = rec.sessionId;
+				const prompts = oldSid ? await getUndoPrompts(deps, key, oldSid, true) : [];
+				const target = prompts[globalIdx];
+				if (!target) {
+					await ctx.answerCallbackQuery({ text: "Prompt list expired, refresh /undo" }).catch(() => {});
+					return;
+				}
+				if (oldSid) {
+					await deps.acp.closeSession(oldSid).catch(() => {});
+				}
+				const handle = await startFreshChatSession({
+					deps,
+					chatId,
+					threadId,
+					cwd: rec.cwd,
+					additionalDirs: rec.additionalDirs,
+				});
+				sessionPageCache.delete(key);
+				undoPromptCache.delete(key);
+				const copyVal = target.text.length <= 250 ? target.text : target.text.slice(0, 250);
+				const md = [
+					"### ✓ Undone & Ready",
+					"",
+					`<aside>◈ Rolled back **${globalIdx + 1}** prompt${globalIdx === 0 ? "" : "s"}. Fresh session \`${escapeCell(handle.sessionId.slice(0, 8))}\` started with your settings.<cite>Previous session preserved</cite></aside>`,
+					"",
+					`<details><summary>≡ Undone prompt (#${globalIdx + 1})</summary>`,
+					"",
+					target.text,
+					"",
+					"</details>",
+					"",
+					"<footer>Tap Copy Prompt to edit & resend · ==old session still in /sessions==</footer>",
+					"",
+					renderButtonRows([
+						[{ text: "⌘ Copy Prompt", type: "copy_text", copyText: copyVal, style: "primary" }],
+						[
+							{ text: "Status", data: "menu:status" },
+							{ text: "Sessions", data: "menu:sessions" },
+						],
+					]),
+				].join("\n");
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: `Undone to #${globalIdx + 1}` }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, md, { noCollapse: true }),
+				]);
 				return;
 			}
 			if (data === "menu:sessions") {
