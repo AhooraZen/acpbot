@@ -33,7 +33,7 @@ import { editRichMessage, sendRichMessage } from "../telegram/utils/rich-dispatc
 import { ChatActionHeartbeat } from "../telegram/utils/typing";
 import { cleanErrorMessage } from "../utils/secret-redactor";
 import { buildPromptFromMessages } from "./media";
-import type { PermissionBroker } from "./permissions";
+import { BYPASS_MODE_ID, type PermissionBroker } from "./permissions";
 import {
 	type AcpQuestionItem,
 	extractQuestionsFromToolUpdate,
@@ -214,7 +214,12 @@ export async function applyPersistedSettings(
 	const cache = acp.getSessionCache(sessionId);
 	const parallelOps: Promise<unknown>[] = [];
 
-	if (rec.modeId && cache?.modes?.currentModeId !== rec.modeId) {
+	if (rec.modeId === BYPASS_MODE_ID) {
+		const hasAuto = cache?.modes?.availableModes.some((m) => m.id === "auto");
+		if (hasAuto && cache?.modes?.currentModeId !== "auto") {
+			parallelOps.push(acp.setMode(sessionId, "auto").catch(() => {}));
+		}
+	} else if (rec.modeId && cache?.modes?.currentModeId !== rec.modeId) {
 		parallelOps.push(
 			acp.setMode(sessionId, rec.modeId).catch((err) => {
 				console.warn("[turn] failed to apply persisted mode:", err);
@@ -559,7 +564,12 @@ async function executeTurn(
 			additionalDirs: currentRecord.additionalDirs,
 			replyMsgId: msg.message_id,
 		});
-		deps.permissions.bindSession(sessionId, { chatId, threadId, userId });
+		deps.permissions.bindSession(sessionId, {
+			chatId,
+			threadId,
+			userId,
+			autoApprove: currentRecord.modeId === BYPASS_MODE_ID,
+		});
 
 		if (blocks.length === 0) {
 			if (thinkingStarted) {
@@ -1327,6 +1337,9 @@ async function executeTurn(
 					break;
 				}
 				case "current_mode_update": {
+					if (currentRecord.modeId === BYPASS_MODE_ID) {
+						break;
+					}
 					currentRecord = { ...currentRecord, modeId: update.currentModeId };
 					deps.store.updateSettings(key, deps.config.defaultCwd, {
 						modeId: update.currentModeId,

@@ -16,6 +16,7 @@ import { escapeHtml } from "../telegram/utils/formatter/sanitizer";
 import { sendRichMessage } from "../telegram/utils/rich-dispatch";
 import { expandHome, sendLocalFileToTelegram } from "../telegram/utils/send-file";
 import { cleanErrorMessage } from "../utils/secret-redactor";
+import { BYPASS_MODE_ID } from "./permissions";
 import {
 	type ActiveSessionHandle,
 	applyPersistedSettings,
@@ -756,13 +757,26 @@ async function buildModeView(
 ) {
 	const session = existingSession ?? (await ensureChatSession(deps, chatId, threadId));
 	const cache = deps.acp.getSessionCache(session.sessionId);
-	const modes = cache?.modes?.availableModes ?? [
+	const baseModes = cache?.modes?.availableModes ?? [
 		{ id: "default", name: "Default", description: "Ask before edits and commands." },
 		{ id: "accept-edits", name: "Accept edits", description: "Auto-approve workspace edits." },
 		{ id: "auto", name: "Auto", description: "Auto-approve edits and safe commands." },
 		{ id: "plan", name: "Plan", description: "Plan before executing." },
 	];
-	const current = cache?.modes?.currentModeId ?? "default";
+	const modes = baseModes.some((m) => m.id === BYPASS_MODE_ID)
+		? baseModes
+		: [
+				...baseModes,
+				{
+					id: BYPASS_MODE_ID,
+					name: "Bypass (No Ask)",
+					description: "Auto-approve every permission request without asking.",
+				},
+			];
+	const current =
+		session.record.modeId === BYPASS_MODE_ID
+			? BYPASS_MODE_ID
+			: (cache?.modes?.currentModeId ?? session.record.modeId ?? "default");
 	const rows: RichBtnSpec[][] = [];
 	for (let i = 0; i < modes.length; i += 2) {
 		rows.push(
@@ -1296,19 +1310,31 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 
 	const isPrivate = ctx.chat?.type === "private";
 	const draftId = isPrivate ? (Date.now() & 0x7fffffff) || 1 : 0;
+	let compactDraftSent = false;
 	let statusMsgId: number | undefined;
 	if (isPrivate) {
-		try {
-			await (ctx.api as unknown as { raw: { sendRichMessageDraft: (p: Record<string, unknown>) => Promise<unknown> } }).raw.sendRichMessageDraft({
-				chat_id: chatId,
-				draft_id: draftId,
-				...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-				rich_message: { markdown: "<tg-thinking>Compacting session context...</tg-thinking>" },
-			});
-		} catch {
-			// Fall back to regular status message below.
+		const raw = (
+			ctx.api as unknown as {
+				raw?: { sendRichMessageDraft?: (p: Record<string, unknown>) => Promise<unknown> };
+			}
+		).raw;
+		if (typeof raw?.sendRichMessageDraft === "function") {
+			try {
+				await raw.sendRichMessageDraft({
+					chat_id: chatId,
+					draft_id: draftId,
+					...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+					rich_message: { markdown: "<tg-thinking>Compacting session context…</tg-thinking>" },
+					can_stop: false,
+					keep_on_stop: false,
+				});
+				compactDraftSent = true;
+			} catch {
+				// Fall back to regular rich status card below.
+			}
 		}
-	} else {
+	}
+	if (!compactDraftSent) {
 		const sent = await sendRichMessage(
 			ctx.api,
 			chatId,
@@ -1345,6 +1371,7 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 			{
 				noCollapse: true,
 				replyToCaller: true,
+				...(compactDraftSent ? { other: { draft_id: draftId } } : {}),
 			},
 		);
 		return;
@@ -1402,7 +1429,10 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 		]),
 	].join("\n");
 
-	await dispatchRichReply(ctx, md, { noCollapse: true });
+	await dispatchRichReply(ctx, md, {
+		noCollapse: true,
+		...(compactDraftSent ? { other: { draft_id: draftId } } : {}),
+	});
 }
 
 /** Register all bot commands, inline menu callbacks, and Antigravity slash pass-through. */
@@ -1932,9 +1962,22 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 			if (data.startsWith("mode:set:")) {
 				const modeId = data.slice("mode:set:".length);
 				const session = await ensureChatSession(deps, chatId, threadId);
-				await deps.acp.setMode(session.sessionId, modeId);
+				if (modeId === BYPASS_MODE_ID) {
+					const cache = deps.acp.getSessionCache(session.sessionId);
+					if (cache?.modes?.availableModes.some((m) => m.id === "auto")) {
+						await deps.acp.setMode(session.sessionId, "auto").catch(() => {});
+					}
+					deps.permissions.setAutoApprove(session.sessionId, true);
+				} else {
+					await deps.acp.setMode(session.sessionId, modeId);
+					deps.permissions.setAutoApprove(session.sessionId, false);
+				}
 				deps.store.updateSettings(key, deps.config.defaultCwd, { modeId });
-				const view = await buildModeView(deps, chatId, threadId, session);
+				const updatedRecord = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+				const view = await buildModeView(deps, chatId, threadId, {
+					...session,
+					record: updatedRecord,
+				});
 				await Promise.all([
 					ctx.answerCallbackQuery({ text: `Mode: ${modeId}` }).catch(() => {}),
 					dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true }),
