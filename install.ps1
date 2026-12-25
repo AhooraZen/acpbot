@@ -1,71 +1,161 @@
+param(
+    [string]$Dir = $(if ($env:ACPBOT_DIR) { $env:ACPBOT_DIR } else { Join-Path $HOME "acpbot" }),
+    [switch]$Start,
+    [switch]$Yes,
+    [switch]$Help
+)
+
 $ErrorActionPreference = "Stop"
 
-$RepoUrl = if ($env:ACPBOT_REPO_URL) { $env:ACPBOT_REPO_URL } else { "https://github.com/AhooraZen/acpbot.git" }
-$InstallDir = if ($env:ACPBOT_DIR) { $env:ACPBOT_DIR } else { "acpbot" }
+if ($Help) {
+    @"
+acpbot installer (Windows PowerShell)
 
-Write-Host "acpbot installer (Windows)"
-Write-Host "  MCP bridge (telegram_send_file, telegram_send_media_group, telegram_send_rich_message, antigravity_get_usage)"
-Write-Host "  is started and registered automatically with every ACP session -- no manual MCP config needed."
+Usage:
+  install.ps1 [-Dir <path>] [-Start] [-Yes]
+
+Options:
+  -Dir <path>  Target directory when cloning (default: ~\acpbot)
+  -Start       Run bun run start after setup
+  -Yes         Skip interactive prompts (auto-install Bun if missing)
+  -Help        Show this help
+"@
+    exit 0
+}
+
+$RepoUrl = if ($env:ACPBOT_REPO_URL) { $env:ACPBOT_REPO_URL } else { "https://github.com/AhooraZen/acpbot.git" }
+
+function Write-Step([string]$Num, [string]$Text) {
+    Write-Host "[$Num] " -ForegroundColor Cyan -NoNewline
+    Write-Host $Text -ForegroundColor White
+}
+function Write-Ok([string]$Text)   { Write-Host "  [OK] $Text" -ForegroundColor Green }
+function Write-Warn([string]$Text) { Write-Host "  [!]  $Text" -ForegroundColor Yellow }
+function Set-EnvKey([string]$Key, [string]$Value) {
+    $lines = if (Test-Path ".env") { @(Get-Content ".env") } else { @() }
+    $found = $false
+    $out = foreach ($line in $lines) {
+        if ($line.StartsWith("$Key=")) {
+            $found = $true
+            "$Key=$Value"
+        } else {
+            $line
+        }
+    }
+    if (-not $found) { $out += "$Key=$Value" }
+    Set-Content ".env" -Value ($out -join "`n") -NoNewline
+    Add-Content ".env" "`n"
+}
+
+Write-Host ""
+Write-Host "acpbot installer" -ForegroundColor White
+Write-Host "Google Antigravity CLI -> Telegram Bot API 10.4 (MCP auto-attached per session)" -ForegroundColor DarkGray
 Write-Host ""
 
+# [1/5] Runtime check (Bun >= 1.5)
+Write-Step "1/5" "Checking runtime..."
 if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
-    Write-Host "Bun not found."
-    $ans = Read-Host "Install Bun now via https://bun.sh/install.ps1? [y/N]"
-    if ($ans -match '^[Yy]$') {
-        powershell -c "irm https://bun.sh/install.ps1 | iex"
+    $installBun = if ($Yes) { "y" } else { Read-Host "  Bun not found. Install from https://bun.sh/install.ps1? [Y/n]" }
+    if ($installBun -eq "" -or $installBun -match '^[Yy]$') {
+        Invoke-RestMethod https://bun.sh/install.ps1 | Invoke-Expression
         $env:PATH = "$HOME\.bun\bin;$env:PATH"
     } else {
-        throw "Install Bun 1.5.0+ and re-run."
+        throw "Cancelled. Install Bun 1.5.0+ and re-run."
     }
 }
 
-Write-Host "OK: Bun $(bun --version)"
+$bunVer = (& bun --version).Trim()
+$parts = $bunVer -split '\.'
+if ([int]$parts[0] -lt 1 -or ([int]$parts[0] -eq 1 -and [int]$parts[1] -lt 5)) {
+    throw "Bun $bunVer is too old; need 1.5.0+ (run: bun upgrade)"
+}
+Write-Ok "Bun $bunVer"
 
-if (-not (Get-Command agy -ErrorAction SilentlyContinue)) {
-    Write-Warning "Antigravity CLI (agy) not found on PATH. Install and sign in before running acpbot (or set AGY_BIN in .env)."
+$agyCmd = Get-Command agy -ErrorAction SilentlyContinue
+if ($agyCmd) {
+    Write-Ok "agy found ($($agyCmd.Source))"
 } else {
-    Write-Host "OK: agy found at $((Get-Command agy).Source)"
+    Write-Warn "agy CLI not on PATH -- install & sign in before starting (or set AGY_BIN in .env)"
 }
 
+# [2/5] Repo setup
+Write-Step "2/5" "Preparing repository..."
 if ((Test-Path "package.json") -and (Test-Path "src/index.ts")) {
     $TargetDir = (Get-Location).Path
-} elseif (Test-Path "$InstallDir\.git") {
-    $TargetDir = (Resolve-Path $InstallDir).Path
+    Write-Ok "Using existing checkout: $TargetDir"
+} elseif (Test-Path (Join-Path $Dir ".git")) {
+    $TargetDir = (Resolve-Path $Dir).Path
+    Write-Ok "Updating $TargetDir..."
+    git -C $TargetDir pull --ff-only
+    if ($LASTEXITCODE -ne 0) { Write-Warn "Could not fast-forward; keeping local state" }
 } else {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         throw "git is required to clone $RepoUrl"
     }
-    git clone $RepoUrl $InstallDir
-    $TargetDir = (Resolve-Path $InstallDir).Path
+    $parent = Split-Path -Parent $Dir
+    if ($parent -and -not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+    git clone --depth 1 $RepoUrl $Dir
+    $TargetDir = (Resolve-Path $Dir).Path
+    Write-Ok "Cloned to $TargetDir"
 }
 
+# [3/5] Dependencies
+Write-Step "3/5" "Installing dependencies..."
 Set-Location $TargetDir
-Write-Host "Installing dependencies in $TargetDir..."
-bun install
+bun install --frozen-lockfile 2>$null
+if ($LASTEXITCODE -ne 0) { bun install }
+Write-Ok "Dependencies installed"
 
+# [4/5] Environment config
+Write-Step "4/5" "Configuring .env..."
 if (-not (Test-Path ".env")) {
     Copy-Item ".env.example" ".env"
-    Write-Host "OK: Created .env from .env.example"
+    Write-Ok "Created .env from .env.example"
 } else {
-    Write-Host "OK: Existing .env preserved"
+    Write-Ok "Existing .env preserved"
 }
 
-$envText = Get-Content ".env" -Raw
-if ($envText -match '(?m)^TELEGRAM_BOT_TOKEN=(?:\s*|your_.*)$') {
-    $botToken = Read-Host "TELEGRAM_BOT_TOKEN (from @BotFather, leave blank to edit later)"
-    if ($botToken) {
-        $envText = $envText -replace '(?m)^TELEGRAM_BOT_TOKEN=.*$', "TELEGRAM_BOT_TOKEN=$botToken"
+if (-not $Yes) {
+    $curToken = (Select-String -Path ".env" -Pattern '^TELEGRAM_BOT_TOKEN=(.*)$' | Select-Object -First 1).Matches.Groups[1].Value
+    if (-not $curToken -or $curToken -like 'your_*') {
+        while ($true) {
+            $val = Read-Host "  TELEGRAM_BOT_TOKEN (@BotFather, blank to skip)"
+            if (-not $val) { break }
+            if ($val -match '^[0-9]+:[A-Za-z0-9_-]{20,}$') {
+                Set-EnvKey "TELEGRAM_BOT_TOKEN" $val
+                Write-Ok "Saved TELEGRAM_BOT_TOKEN"
+                break
+            }
+            Write-Warn "Invalid format (expected 123456:ABC...)"
+        }
+    }
+
+    $curUsers = (Select-String -Path ".env" -Pattern '^ALLOWED_USER_IDS=(.*)$' | Select-Object -First 1).Matches.Groups[1].Value
+    if (-not $curUsers -or $curUsers -like '123456*') {
+        while ($true) {
+            $val = (Read-Host "  ALLOWED_USER_IDS (numeric, comma-separated, blank to skip)") -replace '\s+', ''
+            if (-not $val) { break }
+            if ($val -match '^[0-9]+(,[0-9]+)*$') {
+                Set-EnvKey "ALLOWED_USER_IDS" $val
+                Write-Ok "Saved ALLOWED_USER_IDS"
+                break
+            }
+            Write-Warn "Invalid format (expected e.g. 123456789 or 123,456)"
+        }
     }
 }
-if ($envText -match '(?m)^ALLOWED_USER_IDS=(?:\s*|123456.*)$') {
-    $userIds = Read-Host "ALLOWED_USER_IDS (comma-separated numeric IDs, leave blank to edit later)"
-    if ($userIds) {
-        $envText = $envText -replace '(?m)^ALLOWED_USER_IDS=.*$', "ALLOWED_USER_IDS=$userIds"
-    }
-}
-Set-Content ".env" $envText -NoNewline
+
+# [5/5] Launch or summary
+Write-Step "5/5" "Finishing up..."
+Write-Ok "Internal MCP bridge auto-starts on every ACP session (no extra config)"
 
 Write-Host ""
-Write-Host "OK: Done! Next steps:"
-Write-Host "  1. Check .env (at minimum TELEGRAM_BOT_TOKEN and ALLOWED_USER_IDS)"
-Write-Host "  2. Run: cd `"$TargetDir`" ; bun run start"
+Write-Host "Ready." -ForegroundColor Green
+Write-Host "  dir:     $TargetDir"
+Write-Host "  config:  $TargetDir\.env"
+Write-Host "  start:   cd `"$TargetDir`" ; bun run start"
+Write-Host ""
+
+if ($Start) {
+    bun run start
+}

@@ -2,94 +2,205 @@
 set -euo pipefail
 
 REPO_URL="${ACPBOT_REPO_URL:-https://github.com/AhooraZen/acpbot.git}"
-INSTALL_DIR="${ACPBOT_DIR:-acpbot}"
+INSTALL_DIR="${ACPBOT_DIR:-$HOME/acpbot}"
+AUTO_START=0
+NO_PROMPT=0
 
-echo "◈ acpbot installer"
-echo "  MCP bridge (telegram_send_file, telegram_send_media_group, telegram_send_rich_message, antigravity_get_usage)"
-echo "  is started and registered automatically with every ACP session — no manual MCP config needed."
-echo
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir)
+      [ $# -ge 2 ] || { echo "✗ --dir requires a path" >&2; exit 1; }
+      INSTALL_DIR="$2"; shift 2 ;;
+    --start)
+      AUTO_START=1; shift ;;
+    --yes|-y)
+      NO_PROMPT=1; shift ;;
+    -h|--help)
+      cat <<'EOF'
+acpbot installer (Linux / macOS)
 
+Usage:
+  install.sh [--dir <path>] [--start] [--yes]
+
+Options:
+  --dir <path>  Target directory when cloning (default: ~/acpbot)
+  --start       Start ./acpbot.sh daemon after setup
+  --yes, -y     Skip interactive prompts (auto-install Bun if missing)
+  -h, --help    Show this help
+EOF
+      exit 0 ;;
+    *)
+      echo "✗ Unknown option: $1 (try --help)" >&2
+      exit 1 ;;
+  esac
+done
+
+# Formatting (respect NO_COLOR and non-TTY)
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  BOLD=$'\033[1m'; DIM=$'\033[2m'; RESET=$'\033[0m'
+  OK=$'\033[32m✓\033[0m'; WARN=$'\033[33m⚠\033[0m'; ERR=$'\033[31m✗\033[0m'
+else
+  BOLD=""; DIM=""; RESET=""
+  OK="✓"; WARN="⚠"; ERR="✗"
+fi
+
+# Read from /dev/tty so `curl ... | bash` stays interactive
+CAN_PROMPT=0
+if [ "$NO_PROMPT" -eq 0 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+  CAN_PROMPT=1
+fi
+
+prompt_read() {
+  local __var="$1" __label="$2" __default="${3:-}" __val=""
+  printf '%s' "$__label" > /dev/tty
+  IFS= read -r __val < /dev/tty || true
+  if [ -z "$__val" ]; then __val="$__default"; fi
+  printf -v "$__var" '%s' "$__val"
+}
+
+set_env_key() {
+  local key="$1" val="$2" file=".env" tmp
+  tmp="$(mktemp)"
+  awk -v k="$key" -v v="$val" '
+    BEGIN { found = 0 }
+    index($0, k "=") == 1 { print k "=" v; found = 1; next }
+    { print }
+    END { if (!found) print k "=" v }
+  ' "$file" > "$tmp"
+  mv "$tmp" "$file"
+  chmod 600 "$file"
+}
+
+version_ge_1_5() {
+  local ver="$1" maj min
+  maj="${ver%%.*}"
+  min="${ver#*.}"; min="${min%%.*}"
+  [[ "$maj" =~ ^[0-9]+$ && "$min" =~ ^[0-9]+$ ]] || return 1
+  [ "$maj" -gt 1 ] || { [ "$maj" -eq 1 ] && [ "$min" -ge 5 ]; }
+}
+
+printf '\n%s◈ acpbot installer%s\n' "$BOLD" "$RESET"
+printf '%sGoogle Antigravity CLI -> Telegram Bot API 10.4 (MCP auto-attached per session)%s\n\n' "$DIM" "$RESET"
+
+# [1/5] Runtime check (Bun >= 1.5)
+printf '%s[1/5]%s Checking runtime...\n' "$BOLD" "$RESET"
 if ! command -v bun >/dev/null 2>&1; then
-  echo "ℹ︎ Bun not found."
-  if [ -t 0 ]; then
-    read -r -p "Install Bun now from https://bun.sh/install? [y/N] " ans
-    if [[ "$ans" =~ ^[Yy]$ ]]; then
-      curl -fsSL https://bun.sh/install | bash
-      export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
-      export PATH="$BUN_INSTALL/bin:$PATH"
-    else
-      echo "✗ Install Bun 1.5.0+ and re-run."
-      exit 1
-    fi
+  if [ "$NO_PROMPT" -eq 1 ]; then
+    ans="y"
+  elif [ "$CAN_PROMPT" -eq 1 ]; then
+    prompt_read ans "  Bun not found. Install from https://bun.sh/install? [Y/n] " "y"
   else
-    echo "✗ Install Bun 1.5.0+ first: https://bun.sh"
+    echo "  $ERR Bun 1.5.0+ required (https://bun.sh)" >&2
+    exit 1
+  fi
+  if [[ "$ans" =~ ^[Yy]$ ]]; then
+    curl -fsSL https://bun.sh/install | bash
+    export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
+    export PATH="$BUN_INSTALL/bin:$PATH"
+  else
+    echo "  $ERR Cancelled. Install Bun 1.5.0+ and re-run." >&2
     exit 1
   fi
 fi
 
-echo "✓ Bun $(bun --version)"
+BUN_VER="$(bun --version 2>/dev/null || echo 0.0.0)"
+if ! version_ge_1_5 "$BUN_VER"; then
+  echo "  $ERR Bun $BUN_VER is too old; need 1.5.0+ (run: bun upgrade)" >&2
+  exit 1
+fi
+echo "  $OK Bun $BUN_VER"
 
-if ! command -v agy >/dev/null 2>&1; then
-  echo "⚠︎ Antigravity CLI (agy) not found on PATH. Install and sign in before running acpbot (or set AGY_BIN in .env)."
+if command -v agy >/dev/null 2>&1; then
+  AGY_LOC="$(command -v agy)"
+  AGY_VER="$(agy --version 2>/dev/null | head -n 1 || echo "")"
+  echo "  $OK agy ${AGY_VER:-found} ($AGY_LOC)"
 else
-  echo "✓ agy found at $(command -v agy)"
+  echo "  $WARN agy CLI not on PATH — install & sign in before starting (or set AGY_BIN in .env)"
 fi
 
+# [2/5] Repo setup
+printf '%s[2/5]%s Preparing repository...\n' "$BOLD" "$RESET"
 if [ -f "package.json" ] && [ -f "src/index.ts" ]; then
   TARGET_DIR="$(pwd)"
+  echo "  $OK Using existing checkout: $TARGET_DIR"
 elif [ -d "$INSTALL_DIR/.git" ]; then
   TARGET_DIR="$(cd "$INSTALL_DIR" && pwd)"
+  echo "  $OK Updating $TARGET_DIR..."
+  git -C "$TARGET_DIR" pull --ff-only || echo "  $WARN Could not fast-forward; keeping local state"
 else
-  command -v git >/dev/null 2>&1 || { echo "✗ git is required to clone $REPO_URL"; exit 1; }
-  git clone "$REPO_URL" "$INSTALL_DIR"
+  command -v git >/dev/null 2>&1 || { echo "  $ERR git is required to clone $REPO_URL" >&2; exit 1; }
+  mkdir -p "$(dirname "$INSTALL_DIR")"
+  git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
   TARGET_DIR="$(cd "$INSTALL_DIR" && pwd)"
+  echo "  $OK Cloned to $TARGET_DIR"
 fi
 
+# [3/5] Dependencies
+printf '%s[3/5]%s Installing dependencies...\n' "$BOLD" "$RESET"
 cd "$TARGET_DIR"
-echo "▸ Installing dependencies in $TARGET_DIR..."
-bun install
+bun install --frozen-lockfile 2>/dev/null || bun install
+chmod +x acpbot.sh 2>/dev/null || true
+echo "  $OK Dependencies installed"
 
+# [4/5] Environment config
+printf '%s[4/5]%s Configuring .env...\n' "$BOLD" "$RESET"
 if [ ! -f ".env" ]; then
   cp .env.example .env
   chmod 600 .env
-  echo "✓ Created .env from .env.example"
+  echo "  $OK Created .env (mode 0600)"
 else
-  echo "✓ Existing .env preserved"
+  chmod 600 .env 2>/dev/null || true
+  echo "  $OK Existing .env preserved"
 fi
 
-if [ -t 0 ]; then
-  if grep -q '^TELEGRAM_BOT_TOKEN=\s*$\|^TELEGRAM_BOT_TOKEN=your_' .env 2>/dev/null; then
-    read -r -p "TELEGRAM_BOT_TOKEN (from @BotFather, leave blank to edit later): " bot_token
-    if [ -n "$bot_token" ]; then
-      python3 -c '
-import pathlib, re, sys
-p = pathlib.Path(".env")
-t = p.read_text()
-val = sys.argv[1]
-t = re.sub(r"^TELEGRAM_BOT_TOKEN=.*$", f"TELEGRAM_BOT_TOKEN={val}", t, flags=re.M)
-p.write_text(t)
-' "$bot_token"
-    fi
+CUR_TOKEN="$(grep -E '^TELEGRAM_BOT_TOKEN=' .env | head -n 1 | cut -d= -f2- || true)"
+CUR_USERS="$(grep -E '^ALLOWED_USER_IDS=' .env | head -n 1 | cut -d= -f2- || true)"
+
+if [ "$CAN_PROMPT" -eq 1 ]; then
+  if [ -z "$CUR_TOKEN" ] || [[ "$CUR_TOKEN" == your_* ]]; then
+    while true; do
+      prompt_read val "  TELEGRAM_BOT_TOKEN (@BotFather, blank to skip): " ""
+      [ -z "$val" ] && break
+      if [[ "$val" =~ ^[0-9]+:[A-Za-z0-9_-]{20,}$ ]]; then
+        set_env_key "TELEGRAM_BOT_TOKEN" "$val"
+        echo "  $OK Saved TELEGRAM_BOT_TOKEN"
+        break
+      fi
+      echo "  $WARN Invalid format (expected 123456:ABC...)"
+    done
   fi
-  if grep -q '^ALLOWED_USER_IDS=\s*$\|^ALLOWED_USER_IDS=123456' .env 2>/dev/null; then
-    read -r -p "ALLOWED_USER_IDS (comma-separated numeric IDs, leave blank to edit later): " user_ids
-    if [ -n "$user_ids" ]; then
-      python3 -c '
-import pathlib, re, sys
-p = pathlib.Path(".env")
-t = p.read_text()
-val = sys.argv[1]
-t = re.sub(r"^ALLOWED_USER_IDS=.*$", f"ALLOWED_USER_IDS={val}", t, flags=re.M)
-p.write_text(t)
-' "$user_ids"
-    fi
+  if [ -z "$CUR_USERS" ] || [[ "$CUR_USERS" == 123456* ]]; then
+    while true; do
+      prompt_read val "  ALLOWED_USER_IDS (numeric, comma-separated, blank to skip): " ""
+      [ -z "$val" ] && break
+      val="${val// /}"
+      if [[ "$val" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+        set_env_key "ALLOWED_USER_IDS" "$val"
+        echo "  $OK Saved ALLOWED_USER_IDS"
+        break
+      fi
+      echo "  $WARN Invalid format (expected e.g. 123456789 or 123,456)"
+    done
   fi
 fi
 
-chmod +x acpbot.sh 2>/dev/null || true
+# [5/5] Launch or summary
+printf '%s[5/5]%s Finishing up...\n' "$BOLD" "$RESET"
+echo "  $OK Internal MCP bridge auto-starts on every ACP session (no extra config)"
 
-echo
-echo "✓ Done! Next steps:"
-echo "  1. Check .env (at minimum TELEGRAM_BOT_TOKEN and ALLOWED_USER_IDS)"
-echo "  2. Start daemon: cd \"$TARGET_DIR\" && ./acpbot.sh start"
-echo "  3. Check status: ./acpbot.sh status"
+if [ "$AUTO_START" -eq 1 ]; then
+  ./acpbot.sh start
+  ./acpbot.sh status || true
+elif [ "$CAN_PROMPT" -eq 1 ]; then
+  prompt_read start_now "  Start daemon now? [y/N] " "n"
+  if [[ "$start_now" =~ ^[Yy]$ ]]; then
+    ./acpbot.sh start
+    ./acpbot.sh status || true
+  fi
+fi
+
+printf '\n%s%s Ready.%s\n' "$OK" "$BOLD" "$RESET"
+printf '  dir:     %s\n' "$TARGET_DIR"
+printf '  config:  %s/.env\n' "$TARGET_DIR"
+printf '  start:   cd "%s" && ./acpbot.sh start\n' "$TARGET_DIR"
+printf '  logs:    cd "%s" && ./acpbot.sh logs 100\n\n' "$TARGET_DIR"
