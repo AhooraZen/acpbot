@@ -491,6 +491,7 @@ export async function sendRichMessage(
 		allowedRoots?: readonly string[];
 		autoRich?: boolean;
 		strictMediaPreflight?: boolean;
+		skipEntityDetection?: boolean;
 	},
 ): Promise<Message.TextMessage | undefined> {
 	if (!api) return undefined;
@@ -604,6 +605,7 @@ export async function sendRichMessage(
 				senderId: options?.senderId,
 				isAdmin: options?.isAdmin,
 				allowedRoots: options?.allowedRoots,
+				skipEntityDetection: options?.skipEntityDetection,
 			});
 			debugRichMarkdown = richMarkdown;
 			if (!mediaPreflight.ok) {
@@ -799,6 +801,7 @@ export async function editRichMessage(
 		isAdmin?: boolean;
 		allowedRoots?: readonly string[];
 		strictMediaPreflight?: boolean;
+		skipEntityDetection?: boolean;
 	},
 ): Promise<Message | boolean | undefined> {
 	if (!api) return undefined;
@@ -877,6 +880,7 @@ export async function editRichMessage(
 				senderId: options?.senderId,
 				isAdmin: options?.isAdmin,
 				allowedRoots: options?.allowedRoots,
+				skipEntityDetection: options?.skipEntityDetection,
 			});
 			debugEditRichMarkdown = richMarkdown;
 			if (!mediaPreflight.ok) {

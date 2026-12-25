@@ -570,6 +570,7 @@ export class TelegramMcpBridge {
 						media: resolvedMedia.length > 0 ? resolvedMedia : undefined,
 						other: replyOther,
 						allowedRoots: [target.cwd, ...(target.additionalDirs ?? [])],
+						skipEntityDetection: args.skip_entity_detection,
 					});
 					return {
 						content: [{ type: "text", text: JSON.stringify({ ok: true, messageId: sent?.message_id }) }],
@@ -601,8 +602,20 @@ export class TelegramMcpBridge {
 						content: [{ type: "text", text: "Bot API raw.sendRichMessage is unavailable" }],
 					};
 				}
+				const normalizedHtml = args.html
+					? redactSensitiveSecrets(args.html).replace(
+							/<(aside|footer)(\s[^>]*)?>([\s\S]*?)<\/\1>/gi,
+							(_m, tag: string, attrs = "", inner: string) => {
+								const nextInner = inner.replace(
+									/==(?=\S)([^=\r\n]+?\S|[^\s=])==/g,
+									"<mark>$1</mark>",
+								);
+								return `<${tag}${attrs}>${nextInner}</${tag}>`;
+							},
+						)
+					: undefined;
 				const richPayload: Record<string, unknown> = {
-					...(args.html ? { html: redactSensitiveSecrets(args.html) } : { blocks: args.blocks }),
+					...(normalizedHtml ? { html: normalizedHtml } : { blocks: args.blocks }),
 					...(args.is_rtl ? { is_rtl: true } : {}),
 					...(args.skip_entity_detection ? { skip_entity_detection: true } : {}),
 					...(resolvedMedia.length > 0 ? { media: resolvedMedia } : {}),

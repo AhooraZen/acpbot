@@ -399,6 +399,7 @@ export function prepareRichMessageDispatchPayload(
 		senderId?: number;
 		isAdmin?: boolean;
 		allowedRoots?: readonly string[];
+		skipEntityDetection?: boolean;
 	},
 ): PreparedRichPayload {
 	const formattedRich = formatSmartTelegramRichMarkdown(safeRaw, {
@@ -473,6 +474,7 @@ export function prepareRichMessageDispatchPayload(
 	const richMessagePayload: Record<string, unknown> = {
 		markdown: finalRichMarkdown,
 		...(options.isFa ? { is_rtl: true } : {}),
+		...(options.skipEntityDetection ? { skip_entity_detection: true } : {}),
 		...(richMediaSpecPayload.length > 0 ? { media: richMediaSpecPayload } : {}),
 	};
 	return {
