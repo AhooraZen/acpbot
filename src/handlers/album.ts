@@ -32,6 +32,9 @@ export class AlbumCollector {
 		const bucketKey = `${chatKey}:${groupId}`;
 		const existing = this.buckets.get(bucketKey);
 		if (existing) {
+			if (existing.messages.some((m) => m.message_id === msg.message_id)) {
+				return true;
+			}
 			clearTimeout(existing.timer);
 			existing.messages.push(msg);
 			if (existing.messages.length >= MAX_ALBUM_ITEMS) {

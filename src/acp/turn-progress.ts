@@ -43,6 +43,21 @@ interface InternalTaskEntry {
 }
 
 const STEP_STATUS_PREFIX_RE = /^(?:CORTEX_STEP_STATUS_|VOICE_STEP_STATUS_|STEP_STATUS_)+/i;
+const STEP_STATUS_SEP_RE = /[\s-]+/g;
+const INLINE_LABEL_DIRTY_RE = /[\r\n`|]/;
+const INLINE_LABEL_REPLACE_RE = /[\r\n`|]+/g;
+const MULTI_SPACE_RE = /\s{2,}/g;
+const TG_THINKING_TAG_RE = /<tg-thinking\b[^>]*>[\s\S]*?<\/tg-thinking>|<\/?tg-thinking\b[^>]*>/gi;
+const RICH_TEXT_ESCAPE_RE = /[<>]/g;
+const TABLE_CELL_ESCAPE_RE = /[|<>\r\n]/g;
+const FOOTER_UNSAFE_RE = /[*_~`<>|[\]]+|==/g;
+const CONV_ID_RE = /(?:conversationId|conversation_id)["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{6,})/i;
+const BG_TASK_ID_RE =
+	/(?:Tool is running as a background task with task id|background\s+task\s+id)\s*[:=]\s*["']?([A-Za-z0-9_-]{3,})/i;
+const EXPLICIT_BG_TEXT_RE = /Tool is running as a background task with task id\s*:/i;
+const CMD_EXITED_RE = /Command exited with code\s+\d+/i;
+const SCHED_TASK_ID_RE = /(?:TaskId|taskId|task_id)["']?\s*[:=\s]+["']?([A-Za-z0-9_-]{3,})/i;
+const RUN_INVOKE_SUBAGENT_RE = /^Run invoke_subagent$/i;
 
 const FRIENDLY_MODEL_ALIASES: Record<string, string> = {
 	flash_lite: "Flash Lite",
@@ -64,7 +79,7 @@ export function normalizeStepStatus(raw: unknown): NormalizedStepStatus {
 	if (typeof raw !== "string") return "undone";
 	const stripped = raw
 		.trim()
-		.replace(/[\s-]+/g, "_")
+		.replace(STEP_STATUS_SEP_RE, "_")
 		.replace(STEP_STATUS_PREFIX_RE, "")
 		.toLowerCase();
 	switch (stripped) {
@@ -117,17 +132,51 @@ export function stepStatusIcon(status: NormalizedStepStatus): string {
 	}
 }
 
-function formatStepMarkdownLine(step: StepProgressItem): string {
-	const label = sanitizeInlineLabel(step.label, 96);
+function safeTruncate(str: string, maxLen: number): string {
+	if (str.length <= maxLen) return str;
+	if (maxLen <= 1) return str.slice(0, Math.max(0, maxLen));
+	let cut = maxLen - 1;
+	const code = str.charCodeAt(cut - 1);
+	if (code >= 0xd800 && code <= 0xdbff) {
+		cut -= 1;
+	}
+	return `${str.slice(0, Math.max(0, cut))}…`;
+}
+
+function escapeRichText(text: string): string {
+	if (!text) return "";
+	let s = text;
+	if (s.includes("<")) {
+		s = s.replace(TG_THINKING_TAG_RE, "");
+	}
+	if (s.includes("<") || s.includes(">")) {
+		s = s.replace(RICH_TEXT_ESCAPE_RE, (ch) => (ch === "<" ? "&lt;" : "&gt;"));
+	}
+	return s;
+}
+
+function stripDoubleDelims(text: string, marker: "**" | "~~"): string {
+	return text.includes(marker) ? text.replaceAll(marker, "") : text;
+}
+
+function escapeFooterText(text: string): string {
+	if (!text) return "";
+	let s = text;
+	if (s.includes("<")) s = s.replace(TG_THINKING_TAG_RE, "");
+	return s.replace(FOOTER_UNSAFE_RE, "").replace(MULTI_SPACE_RE, " ").trim();
+}
+
+function formatStepMarkdownLine(step: StepProgressItem, maxLabelLen = 96): string {
+	const label = escapeRichText(sanitizeInlineLabel(step.label, maxLabelLen)) || "Step";
 	switch (step.status) {
 		case "done":
 			return `- [x] ${label}`;
 		case "in_progress":
-			return `- [ ] **${label}** — *in progress*`;
+			return `- [ ] **${stripDoubleDelims(label, "**")}** — *in progress*`;
 		case "failed":
-			return `- [ ] ~~${label}~~ — **failed**`;
+			return `- [ ] ~~${stripDoubleDelims(label, "~~")}~~ — **failed**`;
 		case "skipped":
-			return `- [ ] ~~${label}~~ — *skipped*`;
+			return `- [ ] ~~${stripDoubleDelims(label, "~~")}~~ — *skipped*`;
 		case "undone":
 		default:
 			return `- [ ] ${label}`;
@@ -341,13 +390,19 @@ function resolveRequestedModelEffort(
 }
 
 function sanitizeInlineLabel(raw: string, maxLen = 72): string {
-	const clean = redactSensitiveSecrets(raw)
-		.replace(/[\r\n`]+/g, " ")
-		.replace(/\|/g, "/")
-		.replace(/\s+/g, " ")
-		.trim();
-	if (clean.length <= maxLen) return clean;
-	return `${clean.slice(0, Math.max(1, maxLen - 3))}...`;
+	if (!raw) return "";
+	let clean = raw.length >= 8 ? redactSensitiveSecrets(raw) : raw;
+	if (clean.includes("<")) {
+		clean = clean.replace(TG_THINKING_TAG_RE, "");
+	}
+	if (INLINE_LABEL_DIRTY_RE.test(clean)) {
+		clean = clean.replace(INLINE_LABEL_REPLACE_RE, (m) => (m === "|" ? "/" : " "));
+	}
+	if (clean.includes("  ") || clean.includes("\t")) {
+		clean = clean.replace(MULTI_SPACE_RE, " ");
+	}
+	clean = clean.trim();
+	return safeTruncate(clean, maxLen);
 }
 
 /**
@@ -358,26 +413,36 @@ export function renderStepsMarkdown(
 	steps: readonly StepProgressItem[],
 	options?: { maxItems?: number; maxChars?: number; collapsible?: boolean },
 ): string {
-	if (steps.length === 0) return "";
-	const doneCount = steps.filter((s) => s.status === "done").length;
-	const hasUnfinished = steps.some((s) => s.status === "in_progress" || s.status === "failed" || s.status === "undone");
+	const total = steps.length;
+	if (total === 0) return "";
+
+	let doneCount = 0;
+	let hasUnfinished = false;
+	for (let i = 0; i < total; i++) {
+		const st = steps[i]!.status;
+		if (st === "done") {
+			doneCount += 1;
+		} else if (st !== "skipped") {
+			hasUnfinished = true;
+		}
+	}
+
 	const collapsible = options?.collapsible ?? false;
 	const header = collapsible
-		? `<details${hasUnfinished ? " open" : ""}><summary>Steps (${doneCount}/${steps.length})</summary>`
-		: `**Steps** (\`${doneCount}/${steps.length}\`)`;
+		? `<details${hasUnfinished ? " open" : ""}><summary>Steps (${doneCount}/${total})</summary>`
+		: `**Steps** (\`${doneCount}/${total}\`)`;
 	const footer = collapsible ? "</details>" : "";
 
-	const maxItems = options?.maxItems ?? steps.length;
+	const maxItems = options?.maxItems ?? total;
 	const maxChars = options?.maxChars ?? 3000;
 	const reserveFooter = footer ? footer.length + 2 : 0;
 
 	const lines: string[] = [header, ""];
-	let usedChars = header.length + 1;
+	let usedChars = header.length + 2;
 	let shown = 0;
 
-	for (const step of steps) {
-		if (shown >= maxItems) break;
-		const line = formatStepMarkdownLine(step);
+	for (let i = 0; i < total && shown < maxItems; i++) {
+		const line = formatStepMarkdownLine(steps[i]!);
 		const nextLen = usedChars + 1 + line.length;
 		if (nextLen > maxChars - reserveFooter - 24 && shown > 0) break;
 		lines.push(line);
@@ -385,9 +450,9 @@ export function renderStepsMarkdown(
 		shown += 1;
 	}
 
-	const remaining = steps.length - shown;
+	const remaining = total - shown;
 	if (remaining > 0) {
-		lines.push(`- [ ] *… +${remaining} more*`);
+		lines.push("", `*… +${remaining} more*`);
 	}
 	if (footer) {
 		lines.push("", footer);
@@ -400,26 +465,43 @@ export function renderTasksMarkdown(
 	tasks: readonly TrackedTaskItem[],
 	options?: { maxChars?: number; swarmTitle?: string },
 ): string {
-	if (tasks.length === 0) return "";
+	const total = tasks.length;
+	if (total === 0) return "";
 	const maxChars = options?.maxChars ?? 1200;
-	const hasSwarm = Boolean(options?.swarmTitle) || tasks.some((t) => t.isSwarm);
+
+	let activeCount = 0;
+	let hasSwarm = Boolean(options?.swarmTitle);
+	for (let i = 0; i < total; i++) {
+		const t = tasks[i]!;
+		if (t.running) activeCount += 1;
+		if (t.isSwarm) hasSwarm = true;
+	}
+
 	const lines: string[] = [];
 	let usedChars = 0;
 
 	if (hasSwarm) {
-		const activeCount = tasks.filter((t) => t.running).length;
-		const title = options?.swarmTitle ? sanitizeInlineLabel(options.swarmTitle, 48) : "Swarm";
-		const heading = `**${title}** (\`${activeCount}/${tasks.length}\` active)`;
+		const title = escapeRichText(
+			stripDoubleDelims(
+				options?.swarmTitle ? sanitizeInlineLabel(options.swarmTitle, 48) : "Swarm",
+				"**",
+			),
+		);
+		const heading = `**${title}** (\`${activeCount}/${total}\` active)`;
 		lines.push(heading, "");
 		usedChars = heading.length + 2;
 	}
 
 	const col1 = hasSwarm ? "Member / Task" : "Subagent / Task";
-	const header = [`| ${col1} | Status | Model | Effort |`, "|:----------------|:-------|:------|:-------|"];
-	lines.push(...header);
-	usedChars += header.join("\n").length;
+	const hdrLine = `| ${col1} | Status | Model | Effort |`;
+	const sepLine = "|:----------------|:-------|:------|:-------|";
+	lines.push(hdrLine, sepLine);
+	usedChars += hdrLine.length + 1 + sepLine.length;
 
-	for (const task of tasks) {
+	const minRowsStart = lines.length;
+	let shown = 0;
+	for (let i = 0; i < total; i++) {
+		const task = tasks[i]!;
 		const statusLabel = task.running
 			? task.isSwarm
 				? "● Active"
@@ -428,15 +510,25 @@ export function renderTasksMarkdown(
 				? "○ Idle"
 				: "○ Not running";
 		const rawName = sanitizeInlineLabel(task.name, 40) || task.kind;
-		const name = task.isSwarm && !rawName.startsWith("@") ? `@${rawName}` : rawName;
-		const model = sanitizeInlineLabel(task.model, 36) || "default";
-		const effort = sanitizeInlineLabel(task.effort, 20) || "default";
+		const prefixed = task.isSwarm && !rawName.startsWith("@") ? `@${rawName}` : rawName;
+		const name = escapeMdTableCell(stripDoubleDelims(prefixed, "**"));
+		const model = escapeMdTableCell(sanitizeInlineLabel(task.model, 36) || "default");
+		const effort = escapeMdTableCell(sanitizeInlineLabel(task.effort, 20) || "default");
 		const line = `| **${name}** | ${statusLabel} | \`${model}\` | \`${effort}\` |`;
-		if (usedChars + 1 + line.length > maxChars && lines.length > header.length + (hasSwarm ? 2 : 0)) {
+		if (usedChars + 1 + line.length > maxChars - 20 && lines.length > minRowsStart) {
 			break;
 		}
 		lines.push(line);
 		usedChars += 1 + line.length;
+		shown += 1;
+	}
+
+	const remaining = total - shown;
+	if (remaining > 0) {
+		const note = `*… +${remaining} more*`;
+		if (usedChars + 2 + note.length <= maxChars) {
+			lines.push("", note);
+		}
 	}
 	return lines.join("\n");
 }
@@ -472,17 +564,21 @@ export function renderTurnProgressMarkdown(params: {
 		maxChars: stepsBudget,
 		collapsible: params.collapsibleSteps ?? false,
 	});
-	return [stepsBlock, tasksBlock].filter(Boolean).join("\n\n");
+	return stepsBlock && tasksBlock ? `${stepsBlock}\n\n${tasksBlock}` : stepsBlock || tasksBlock;
 }
 
 function formatCompactDur(ms: number): string {
-	const sec = Math.max(0.1, ms / 1000);
+	const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
+	const sec = Math.max(0.1, safeMs / 1000);
 	if (sec < 10) return `${sec.toFixed(1)}s`;
 	const s = Math.round(sec);
 	if (s < 60) return `${s}s`;
 	const m = Math.floor(s / 60);
 	const rem = s % 60;
-	return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+	if (m < 60) return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+	const h = Math.floor(m / 60);
+	const remM = m % 60;
+	return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
 }
 
 function renderMiniBar(done: number, total: number, width = 8): string {
@@ -492,18 +588,27 @@ function renderMiniBar(done: number, total: number, width = 8): string {
 }
 
 function escapeMdTableCell(text: string): string {
-	return text
-		.replace(/\|/g, "\\|")
-		.replace(/[\r\n]+/g, " ")
-		.replace(/</g, "&lt;")
-		.replace(/>/g, "&gt;")
-		.trim();
+	if (!text) return "";
+	let s = text;
+	if (s.includes("<")) s = s.replace(TG_THINKING_TAG_RE, "");
+	if (s.includes("|") || s.includes("<") || s.includes(">") || s.includes("\n") || s.includes("\r")) {
+		s = s.replace(TABLE_CELL_ESCAPE_RE, (ch) => {
+			if (ch === "|") return "\\|";
+			if (ch === "<") return "&lt;";
+			if (ch === ">") return "&gt;";
+			return " ";
+		});
+	}
+	return s.trim();
 }
+
+const GROUP_STOP_BUTTON =
+	'<tg-button-row><tg-button type="callback_data" style="danger" data="turn:stop">Stop</tg-button></tg-button-row>';
 
 /**
  * Render a native Bot API 10.4 Rich Message status card for group chats.
  * Never uses draft-only `<tg-thinking>`; uses `<aside>`, native task lists,
- * compact GFM pipe tables, plain+highlight `<footer>`, and a Stop button.
+ * compact 3-column GFM pipe tables, strict plain+`==highlight==` `<footer>`, and a Stop button.
  */
 export function renderGroupProgressRichMarkdown(params: {
 	tools: readonly GroupToolDisplayItem[];
@@ -517,68 +622,107 @@ export function renderGroupProgressRichMarkdown(params: {
 	const maxChars = params.maxChars ?? 3600;
 	const now = Date.now();
 	const elapsedLabel =
-		params.elapsedMs !== undefined && params.elapsedMs >= 0
+		params.elapsedMs !== undefined && Number.isFinite(params.elapsedMs) && params.elapsedMs >= 0
 			? formatCompactDur(params.elapsedMs)
 			: "";
 
-	const hasSwarm = Boolean(params.swarmTitle) || params.tasks.some((t) => t.isSwarm);
-	const runningTasks = params.tasks.filter((t) => t.running);
+	// Single pass over tasks
+	let hasSwarm = Boolean(params.swarmTitle);
+	let runningTaskCount = 0;
+	let firstRunningTaskName = "";
+	for (let i = 0; i < params.tasks.length; i++) {
+		const t = params.tasks[i]!;
+		if (t.isSwarm) hasSwarm = true;
+		if (t.running) {
+			runningTaskCount += 1;
+			if (!firstRunningTaskName) {
+				firstRunningTaskName =
+					t.isSwarm && !t.name.startsWith("@") ? `@${t.name}` : t.name;
+			}
+		}
+	}
+
+	// Single pass over tools
+	let doneTools = 0;
+	let errorTools = 0;
 	let activeTool: GroupToolDisplayItem | undefined;
-	for (let i = params.tools.length - 1; i >= 0; i--) {
-		if (params.tools[i]!.status === "running") {
-			activeTool = params.tools[i];
-			break;
+	for (let i = 0; i < params.tools.length; i++) {
+		const t = params.tools[i]!;
+		if (t.status === "done") doneTools += 1;
+		else if (t.status === "error") errorTools += 1;
+		else activeTool = t;
+	}
+
+	// Single pass over steps
+	let doneSteps = 0;
+	let firstActiveStepIdx = -1;
+	for (let i = 0; i < params.steps.length; i++) {
+		const st = params.steps[i]!.status;
+		if (st === "done") doneSteps += 1;
+		else if (firstActiveStepIdx === -1 && (st === "in_progress" || st === "undone" || st === "failed")) {
+			firstActiveStepIdx = i;
 		}
 	}
 
 	const cite = elapsedLabel ? `<cite>${elapsedLabel}</cite>` : "";
 	let header: string;
 	if (hasSwarm) {
-		const title = escapeMdTableCell(sanitizeInlineLabel(params.swarmTitle || "Swarm", 42));
-		header = `<aside>**${title}** · ==${runningTasks.length}/${params.tasks.length} active==${cite}</aside>`;
+		const title = escapeRichText(
+			stripDoubleDelims(sanitizeInlineLabel(params.swarmTitle || "Swarm", 42), "**"),
+		);
+		header = `<aside>**${title}** · ==${runningTaskCount}/${params.tasks.length} active==${cite}</aside>`;
 	} else if (activeTool) {
-		const toolName = escapeMdTableCell(sanitizeInlineLabel(activeTool.name, 28));
+		const toolName = escapeRichText(
+			stripDoubleDelims(sanitizeInlineLabel(activeTool.name, 28), "**"),
+		);
 		const rawTarget = activeTool.preview || activeTool.title || "";
 		const target =
 			rawTarget && rawTarget !== activeTool.name
-				? ` \`${escapeMdTableCell(sanitizeInlineLabel(rawTarget, 44)).replace(/`/g, "'")}\``
+				? ` \`${escapeRichText(sanitizeInlineLabel(rawTarget, 44)).replaceAll("`", "'")}\``
 				: "";
-		header = `<aside>**${toolName}**${target}${cite}</aside>`;
-	} else if (runningTasks.length > 0) {
-		const first = escapeMdTableCell(sanitizeInlineLabel(runningTasks[0]!.name, 32));
-		const extra = runningTasks.length > 1 ? ` +${runningTasks.length - 1}` : "";
-		header = `<aside>Waiting on **${first}${extra}**${cite}</aside>`;
+		header = `<aside>▸ **${toolName}**${target}${cite}</aside>`;
+	} else if (runningTaskCount > 0) {
+		const first = escapeRichText(
+			stripDoubleDelims(sanitizeInlineLabel(firstRunningTaskName, 32), "**"),
+		);
+		const extra = runningTaskCount > 1 ? ` +${runningTaskCount - 1}` : "";
+		header = `<aside>● Waiting on **${first}${extra}**${cite}</aside>`;
 	} else if (params.tools.length > 0) {
-		const doneCount = params.tools.filter((t) => t.status === "done").length;
-		header = `<aside>Working · ==${doneCount}/${params.tools.length} tools==${cite}</aside>`;
+		header = `<aside>Working · ==${doneTools}/${params.tools.length} tools==${cite}</aside>`;
 	} else {
 		header = `<aside>Thinking…${cite}</aside>`;
 	}
 
-	const sections: string[] = [header];
+	const bodySections: string[] = [];
 
 	if (params.steps.length > 0) {
-		const done = params.steps.filter((s) => s.status === "done").length;
-		const bar = renderMiniBar(done, params.steps.length, 6);
-		const stepLines = params.steps.slice(0, 5).map((step) => {
-			const label = escapeMdTableCell(sanitizeInlineLabel(step.label, 48));
-			if (step.status === "done") return `- [x] ${label}`;
-			if (step.status === "in_progress") return `- [ ] **${label}** — *in progress*`;
-			if (step.status === "failed") return `- [ ] ~~${label}~~ — **failed**`;
-			if (step.status === "skipped") return `- [ ] ~~${label}~~ — *skipped*`;
-			return `- [ ] ${label}`;
-		});
-		if (params.steps.length > 5) {
-			stepLines.push(`- *… +${params.steps.length - 5} more*`);
+		const totalSteps = params.steps.length;
+		const maxVisible = 5;
+		const bar = renderMiniBar(doneSteps, totalSteps, 6);
+		let winStart = 0;
+		if (totalSteps > maxVisible && firstActiveStepIdx >= maxVisible) {
+			winStart = Math.min(totalSteps - maxVisible, Math.max(0, firstActiveStepIdx - 1));
 		}
-		sections.push(`**Steps ${done}/${params.steps.length}** \`${bar}\`\n\n${stepLines.join("\n")}`);
+		const winEnd = Math.min(totalSteps, winStart + maxVisible);
+		const stepLines: string[] = [];
+		for (let i = winStart; i < winEnd; i++) {
+			stepLines.push(formatStepMarkdownLine(params.steps[i]!, 48));
+		}
+		const stepParts = [`**Steps ${doneSteps}/${totalSteps}** \`${bar}\``];
+		if (winStart > 0) stepParts.push(`*… ${winStart} earlier*`);
+		stepParts.push(stepLines.join("\n"));
+		if (winEnd < totalSteps) stepParts.push(`*… +${totalSteps - winEnd} more*`);
+		bodySections.push(stepParts.join("\n\n"));
 	}
 
 	if (params.tools.length > 0) {
-		const recent = params.tools.slice(-5);
-		const rows = recent.map((t) => {
+		const totalTools = params.tools.length;
+		const startIdx = totalTools > 5 ? totalTools - 5 : 0;
+		const rows: string[] = ["| Tool | Target | Time |", "|:-----|:-------|-----:|"];
+		for (let i = startIdx; i < totalTools; i++) {
+			const t = params.tools[i]!;
 			const icon = t.status === "done" ? "✓" : t.status === "error" ? "✗" : "▸";
-			const name = escapeMdTableCell(sanitizeInlineLabel(t.name, 22)).replace(/`/g, "'");
+			const name = escapeMdTableCell(sanitizeInlineLabel(t.name, 22)).replaceAll("`", "'");
 			const durMs = t.durationMs ?? Math.max(0, now - t.startTime);
 			const dur = formatCompactDur(durMs);
 			const rawDetail = t.preview || t.title || "";
@@ -586,63 +730,78 @@ export function renderGroupProgressRichMarkdown(params: {
 				rawDetail && rawDetail !== t.name
 					? escapeMdTableCell(sanitizeInlineLabel(rawDetail, 36))
 					: "—";
-			return `| ${icon} \`${name}\` | ${detail} | ${dur} |`;
-		});
-		const earlierNote =
-			params.tools.length > recent.length
-				? `\n*… ${params.tools.length - recent.length} earlier*`
-				: "";
-		sections.push(
-			`| Tool | Target | Time |\n|:-----|:-------|-----:|\n${rows.join("\n")}${earlierNote}`,
-		);
+			rows.push(`| ${icon} \`${name}\` | ${detail} | ${dur} |`);
+		}
+		const table = rows.join("\n");
+		bodySections.push(startIdx > 0 ? `${table}\n\n*… ${startIdx} earlier*` : table);
 	}
 
 	if (params.tasks.length > 0) {
-		const taskRows = params.tasks.slice(0, 6).map((t) => {
+		const totalTasks = params.tasks.length;
+		const limit = Math.min(totalTasks, 6);
+		const taskRows: string[] = ["| Agent | State | Model |", "|:------|:------|:------|"];
+		for (let i = 0; i < limit; i++) {
+			const t = params.tasks[i]!;
 			const state = t.running ? "● Active" : "○ Idle";
 			const rawName = sanitizeInlineLabel(t.name, 28) || t.kind;
-			const label = escapeMdTableCell(t.isSwarm && !rawName.startsWith("@") ? `@${rawName}` : rawName);
+			const prefixed = t.isSwarm && !rawName.startsWith("@") ? `@${rawName}` : rawName;
+			const label = escapeMdTableCell(stripDoubleDelims(prefixed, "**"));
 			const model =
 				t.model && t.model !== "default"
-					? `\`${escapeMdTableCell(sanitizeInlineLabel(t.model, 22)).replace(/`/g, "'")}\``
+					? `\`${escapeMdTableCell(sanitizeInlineLabel(t.model, 22)).replaceAll("`", "'")}\``
 					: "—";
-			return `| **${label}** | ${state} | ${model} |`;
-		});
-		const extraNote =
-			params.tasks.length > 6 ? `\n*… +${params.tasks.length - 6} more*` : "";
-		sections.push(
-			`| Agent | State | Model |\n|:------|:------|:------|\n${taskRows.join("\n")}${extraNote}`,
+			taskRows.push(`| **${label}** | ${state} | ${model} |`);
+		}
+		const table = taskRows.join("\n");
+		bodySections.push(
+			totalTasks > limit ? `${table}\n\n*… +${totalTasks - limit} more*` : table,
 		);
 	}
 
+	// Strictly plain text + ==highlight== ONLY inside <footer>
 	const footerParts: string[] = [];
 	if (params.tools.length > 0) {
-		const doneCount = params.tools.filter((t) => t.status === "done").length;
-		footerParts.push(`${doneCount}/${params.tools.length} tools`);
-	}
-	if (params.steps.length > 0) {
-		const doneSteps = params.steps.filter((s) => s.status === "done").length;
-		footerParts.push(`Steps ${doneSteps}/${params.steps.length}`);
-	}
-	if (runningTasks.length > 0) {
-		footerParts.push(`${runningTasks.length} running`);
-	}
-	if (elapsedLabel) {
-		footerParts.push(`==${elapsedLabel}==`);
-	}
-	if (footerParts.length > 0) {
-		sections.push(`<footer>${footerParts.join(" · ")}</footer>`);
-	}
-
-	if (params.includeStopButton !== false) {
-		sections.push(
-			`<tg-button-row><tg-button type="callback_data" style="danger" data="turn:stop">Stop</tg-button></tg-button-row>`,
+		footerParts.push(
+			errorTools > 0
+				? `${doneTools}/${params.tools.length} tools (${errorTools} failed)`
+				: `${doneTools}/${params.tools.length} tools`,
 		);
 	}
+	if (params.steps.length > 0) {
+		footerParts.push(`Steps ${doneSteps}/${params.steps.length}`);
+	}
+	if (runningTaskCount > 0) {
+		footerParts.push(`${runningTaskCount} running`);
+	}
+	if (elapsedLabel) {
+		footerParts.push(`==${escapeFooterText(elapsedLabel)}==`);
+	}
+	const footerBlock = footerParts.length > 0 ? `<footer>${footerParts.join(" · ")}</footer>` : "";
+	const stopBlock = params.includeStopButton !== false ? GROUP_STOP_BUTTON : "";
 
-	const combined = sections.join("\n\n");
-	if (combined.length <= maxChars) return combined;
-	return [header, ...sections.slice(-2)].join("\n\n").slice(0, maxChars);
+	// Fit body sections cleanly within maxChars without ever slicing through tags
+	const tailBlocks: string[] = [];
+	if (footerBlock) tailBlocks.push(footerBlock);
+	if (stopBlock) tailBlocks.push(stopBlock);
+
+	let tailLen = 0;
+	for (let i = 0; i < tailBlocks.length; i++) {
+		tailLen += 2 + tailBlocks[i]!.length;
+	}
+
+	const kept: string[] = [header];
+	let used = header.length + tailLen;
+	for (let i = 0; i < bodySections.length; i++) {
+		const sec = bodySections[i]!;
+		if (used + 2 + sec.length <= maxChars) {
+			kept.push(sec);
+			used += 2 + sec.length;
+		}
+	}
+	for (let i = 0; i < tailBlocks.length; i++) {
+		kept.push(tailBlocks[i]!);
+	}
+	return kept.join("\n\n");
 }
 
 /**
@@ -660,24 +819,36 @@ export function renderGroupProgressHtml(params: {
 	const maxChars = params.maxChars ?? 3600;
 	const now = Date.now();
 	const elapsedText =
-		params.elapsedMs !== undefined && params.elapsedMs >= 0
+		params.elapsedMs !== undefined && Number.isFinite(params.elapsedMs) && params.elapsedMs >= 0
 			? ` · <i>${escapeHtml(formatCompactDur(params.elapsedMs))}</i>`
 			: "";
 
-	const hasSwarm = Boolean(params.swarmTitle) || params.tasks.some((t) => t.isSwarm);
-	const runningTasks = params.tasks.filter((t) => t.running);
-	let activeTool: GroupToolDisplayItem | undefined;
-	for (let i = params.tools.length - 1; i >= 0; i--) {
-		if (params.tools[i]!.status === "running") {
-			activeTool = params.tools[i];
-			break;
+	let hasSwarm = Boolean(params.swarmTitle);
+	let runningTaskCount = 0;
+	let firstRunningName = "";
+	for (let i = 0; i < params.tasks.length; i++) {
+		const t = params.tasks[i]!;
+		if (t.isSwarm) hasSwarm = true;
+		if (t.running) {
+			runningTaskCount += 1;
+			if (!firstRunningName) {
+				firstRunningName = t.isSwarm && !t.name.startsWith("@") ? `@${t.name}` : t.name;
+			}
 		}
+	}
+
+	let doneTools = 0;
+	let activeTool: GroupToolDisplayItem | undefined;
+	for (let i = 0; i < params.tools.length; i++) {
+		const t = params.tools[i]!;
+		if (t.status === "done") doneTools += 1;
+		else if (t.status === "running") activeTool = t;
 	}
 
 	let header: string;
 	if (hasSwarm) {
 		const title = escapeHtml(sanitizeInlineLabel(params.swarmTitle || "Swarm", 42));
-		header = `<blockquote><b>${title}</b> · <code>${runningTasks.length}/${params.tasks.length} active</code>${elapsedText}</blockquote>`;
+		header = `<blockquote><b>${title}</b> · <code>${runningTaskCount}/${params.tasks.length} active</code>${elapsedText}</blockquote>`;
 	} else if (activeTool) {
 		const toolName = escapeHtml(sanitizeInlineLabel(activeTool.name, 28));
 		const rawTarget = activeTool.preview || activeTool.title || "";
@@ -685,14 +856,13 @@ export function renderGroupProgressHtml(params: {
 			rawTarget && rawTarget !== activeTool.name
 				? ` <code>${escapeHtml(sanitizeInlineLabel(rawTarget, 44))}</code>`
 				: "";
-		header = `<blockquote>⏳ <b>${toolName}</b>${target}${elapsedText}</blockquote>`;
-	} else if (runningTasks.length > 0) {
-		const first = sanitizeInlineLabel(runningTasks[0]!.name, 32);
-		const extra = runningTasks.length > 1 ? ` +${runningTasks.length - 1}` : "";
-		header = `<blockquote>⏳ <b>Waiting on</b> <code>${escapeHtml(first)}${extra}</code>${elapsedText}</blockquote>`;
+		header = `<blockquote>▸ <b>${toolName}</b>${target}${elapsedText}</blockquote>`;
+	} else if (runningTaskCount > 0) {
+		const first = sanitizeInlineLabel(firstRunningName, 32);
+		const extra = runningTaskCount > 1 ? ` +${runningTaskCount - 1}` : "";
+		header = `<blockquote>● <b>Waiting on</b> <code>${escapeHtml(first)}${extra}</code>${elapsedText}</blockquote>`;
 	} else if (params.tools.length > 0) {
-		const doneCount = params.tools.filter((t) => t.status === "done").length;
-		header = `<blockquote><b>Working</b> · <code>${doneCount}/${params.tools.length} tools</code>${elapsedText}</blockquote>`;
+		header = `<blockquote><b>Working</b> · <code>${doneTools}/${params.tools.length} tools</code>${elapsedText}</blockquote>`;
 	} else {
 		header = `<blockquote><b>Thinking…</b>${elapsedText}</blockquote>`;
 	}
@@ -700,9 +870,14 @@ export function renderGroupProgressHtml(params: {
 	const sections: string[] = [header];
 
 	if (params.steps.length > 0) {
-		const done = params.steps.filter((s) => s.status === "done").length;
+		let done = 0;
+		let currentStep: StepProgressItem | undefined;
+		for (let i = 0; i < params.steps.length; i++) {
+			const s = params.steps[i]!;
+			if (s.status === "done") done += 1;
+			else if (!currentStep && s.status === "in_progress") currentStep = s;
+		}
 		const bar = renderMiniBar(done, params.steps.length, 6);
-		const currentStep = params.steps.find((s) => s.status === "in_progress");
 		const stepSuffix = currentStep
 			? ` — ${escapeHtml(sanitizeInlineLabel(currentStep.label, 42))}`
 			: "";
@@ -710,8 +885,14 @@ export function renderGroupProgressHtml(params: {
 	}
 
 	if (params.tools.length > 0) {
-		const recent = params.tools.slice(-4);
-		const toolLines = recent.map((t) => {
+		const totalTools = params.tools.length;
+		const startIdx = totalTools > 4 ? totalTools - 4 : 0;
+		const toolLines: string[] = [];
+		if (startIdx > 0) {
+			toolLines.push(`<i>… ${startIdx} earlier</i>`);
+		}
+		for (let i = startIdx; i < totalTools; i++) {
+			const t = params.tools[i]!;
 			const icon = t.status === "done" ? "✓" : t.status === "error" ? "✗" : "▸";
 			const name = escapeHtml(sanitizeInlineLabel(t.name, 24));
 			const durMs = t.durationMs ?? Math.max(0, now - t.startTime);
@@ -721,31 +902,41 @@ export function renderGroupProgressHtml(params: {
 				rawDetail && rawDetail !== t.name
 					? ` · ${escapeHtml(sanitizeInlineLabel(rawDetail, 34))}`
 					: "";
-			return `${icon} <code>${name}</code>${detail} <i>(${dur})</i>`;
-		});
-		if (params.tools.length > recent.length) {
-			toolLines.unshift(`<i>… ${params.tools.length - recent.length} earlier</i>`);
+			toolLines.push(`${icon} <code>${name}</code>${detail} <i>(${dur})</i>`);
 		}
 		sections.push(toolLines.join("\n"));
 	}
 
 	if (params.tasks.length > 0) {
-		const taskLines = params.tasks.slice(0, 6).map((t) => {
+		const limit = Math.min(params.tasks.length, 6);
+		const taskLines: string[] = [];
+		for (let i = 0; i < limit; i++) {
+			const t = params.tasks[i]!;
 			const icon = t.running ? "●" : "○";
 			const rawName = sanitizeInlineLabel(t.name, 30) || t.kind;
 			const label = t.isSwarm && !rawName.startsWith("@") ? `@${rawName}` : rawName;
-			const model = t.model && t.model !== "default" ? ` <code>${escapeHtml(sanitizeInlineLabel(t.model, 22))}</code>` : "";
-			return `${icon} <b>${escapeHtml(label)}</b>${model}`;
-		});
-		if (params.tasks.length > 6) {
-			taskLines.push(`<i>… +${params.tasks.length - 6} more</i>`);
+			const model =
+				t.model && t.model !== "default"
+					? ` <code>${escapeHtml(sanitizeInlineLabel(t.model, 22))}</code>`
+					: "";
+			taskLines.push(`${icon} <b>${escapeHtml(label)}</b>${model}`);
+		}
+		if (params.tasks.length > limit) {
+			taskLines.push(`<i>… +${params.tasks.length - limit} more</i>`);
 		}
 		sections.push(taskLines.join("\n"));
 	}
 
-	const combined = sections.join("\n");
-	if (combined.length <= maxChars) return combined;
-	return sections.slice(0, 2).join("\n").slice(0, maxChars);
+	const kept: string[] = [sections[0]!];
+	let used = kept[0]!.length;
+	for (let i = 1; i < sections.length; i++) {
+		const sec = sections[i]!;
+		if (used + 1 + sec.length <= maxChars) {
+			kept.push(sec);
+			used += 1 + sec.length;
+		}
+	}
+	return kept.join("\n");
 }
 
 export function renderGroupProgressLine(params: {
@@ -756,11 +947,17 @@ export function renderGroupProgressLine(params: {
 	const parts: string[] = [];
 	if (params.toolSummary) parts.push(params.toolSummary);
 	if (params.steps.length > 0) {
-		const done = params.steps.filter((s) => s.status === "done").length;
+		let done = 0;
+		for (let i = 0; i < params.steps.length; i++) {
+			if (params.steps[i]!.status === "done") done += 1;
+		}
 		parts.push(`Steps ${done}/${params.steps.length}`);
 	}
 	if (params.tasks.length > 0) {
-		const runningCount = params.tasks.filter((t) => t.running).length;
+		let runningCount = 0;
+		for (let i = 0; i < params.tasks.length; i++) {
+			if (params.tasks[i]!.running) runningCount += 1;
+		}
 		parts.push(runningCount > 0 ? `● ${runningCount} running` : `○ ${params.tasks.length} stopped`);
 	}
 	return parts.join(" · ");
@@ -783,6 +980,9 @@ const TRACKED_TOOL_NAMES = new Set([
 	"schedule",
 	"manage_task",
 	"swarm",
+	"post_message",
+	"read_board",
+	"swarm_wait",
 ]);
 
 export class TurnProgressTracker {
@@ -793,18 +993,39 @@ export class TurnProgressTracker {
 	private readonly stepToolCallIds = new Set<string>();
 	private readonly toolNameByCallId = new Map<string, string>();
 	private swarmTitle: string | undefined;
+	private stepsVersion = 0;
+	private tasksVersion = 0;
+	private cachedStepsRender: { version: number; maxChars: number; value: string } | null = null;
+	private cachedTasksRender: { version: number; maxChars: number; value: string } | null = null;
+	private cachedFinalRender: {
+		stepsVersion: number;
+		tasksVersion: number;
+		maxChars: number;
+		value: string;
+	} | null = null;
 
 	constructor(private readonly getContext: () => SessionModelEffortContext = () => ({})) {}
+
+	private getTasksView(): TrackedTaskItem[] {
+		const out: TrackedTaskItem[] = [];
+		for (let i = 0; i < this.taskOrder.length; i++) {
+			const item = this.tasks.get(this.taskOrder[i]!)?.item;
+			if (item) out.push(item);
+		}
+		return out;
+	}
 
 	getSteps(): StepProgressItem[] {
 		return this.steps.map((s) => ({ ...s }));
 	}
 
 	getTasks(): TrackedTaskItem[] {
-		return this.taskOrder
-			.map((k) => this.tasks.get(k)?.item)
-			.filter((t): t is TrackedTaskItem => Boolean(t))
-			.map((t) => ({ ...t }));
+		const out: TrackedTaskItem[] = [];
+		for (let i = 0; i < this.taskOrder.length; i++) {
+			const item = this.tasks.get(this.taskOrder[i]!)?.item;
+			if (item) out.push({ ...item });
+		}
+		return out;
 	}
 
 	hasSteps(): boolean {
@@ -864,27 +1085,64 @@ export class TurnProgressTracker {
 	}
 
 	renderSteps(maxChars = 1400): string {
-		return renderStepsMarkdown(this.steps, { maxChars, collapsible: false });
+		if (
+			this.cachedStepsRender &&
+			this.cachedStepsRender.version === this.stepsVersion &&
+			this.cachedStepsRender.maxChars === maxChars
+		) {
+			return this.cachedStepsRender.value;
+		}
+		const value = renderStepsMarkdown(this.steps, { maxChars, collapsible: false });
+		this.cachedStepsRender = { version: this.stepsVersion, maxChars, value };
+		return value;
 	}
 
 	renderTasks(maxChars = 900): string {
-		return renderTasksMarkdown(this.getTasks(), { maxChars, swarmTitle: this.swarmTitle });
+		if (
+			this.cachedTasksRender &&
+			this.cachedTasksRender.version === this.tasksVersion &&
+			this.cachedTasksRender.maxChars === maxChars
+		) {
+			return this.cachedTasksRender.value;
+		}
+		const value = renderTasksMarkdown(this.getTasksView(), {
+			maxChars,
+			swarmTitle: this.swarmTitle,
+		});
+		this.cachedTasksRender = { version: this.tasksVersion, maxChars, value };
+		return value;
 	}
 
 	renderFinal(maxChars = 2200): string {
-		return renderTurnProgressMarkdown({
+		if (
+			this.cachedFinalRender &&
+			this.cachedFinalRender.stepsVersion === this.stepsVersion &&
+			this.cachedFinalRender.tasksVersion === this.tasksVersion &&
+			this.cachedFinalRender.maxChars === maxChars
+		) {
+			return this.cachedFinalRender.value;
+		}
+		const value = renderTurnProgressMarkdown({
 			steps: this.steps,
-			tasks: this.getTasks(),
+			tasks: this.getTasksView(),
 			maxChars,
 			collapsibleSteps: true,
 			swarmTitle: this.swarmTitle,
 		});
+		this.cachedFinalRender = {
+			stepsVersion: this.stepsVersion,
+			tasksVersion: this.tasksVersion,
+			maxChars,
+			value,
+		};
+		return value;
 	}
 
 	ingestPlan(update: Extract<AcpSessionUpdate, { sessionUpdate: "plan" }>): boolean {
 		const extracted = extractStepsFromContainer(update.entries);
 		if (extracted.length === 0) return false;
 		this.steps = extracted;
+		this.stepsVersion += 1;
 		return true;
 	}
 
@@ -929,6 +1187,7 @@ export class TurnProgressTracker {
 			if (params.explicitName && entry.item.name) {
 				this.taskAlias.set(entry.item.name.toLowerCase(), entryKey);
 			}
+			this.tasksVersion += 1;
 			return true;
 		}
 
@@ -972,6 +1231,7 @@ export class TurnProgressTracker {
 			entry.item.running = false;
 			changed = true;
 		}
+		if (changed) this.tasksVersion += 1;
 		return changed;
 	}
 
@@ -1006,6 +1266,7 @@ export class TurnProgressTracker {
 			let stepsUpdated = false;
 			if (stepsFound.length > 0) {
 				this.steps = stepsFound;
+				this.stepsVersion += 1;
 				stepsUpdated = true;
 			}
 			return {
@@ -1028,12 +1289,20 @@ export class TurnProgressTracker {
 			};
 		}
 
-		const objs = collectObjects(rec);
-		const inputObjs = [asRecord(tryParseJson(rec.args)), asRecord(tryParseJson(rec.rawInput))].filter(
-			(x): x is Record<string, unknown> => Boolean(x),
-		);
-		const inputRec = inputObjs[0] ?? objs[0];
-		const outputSources = [rec.rawOutput, rec.content, rec._meta];
+		// Internal swarm board coordination tools: never leak message board text or clutter tool lists
+		if (normName === "post_message" || normName === "read_board" || normName === "swarm_wait") {
+			return {
+				isStepTool: false,
+				isSubagentOrTaskTool: true,
+				suppressPreview: true,
+				hideFromToolList: true,
+				safePreview: normName === "post_message" ? "swarm message" : normName,
+				stepsUpdated: false,
+				tasksUpdated: false,
+			};
+		}
+
+		const inputRec = asRecord(tryParseJson(rec.args)) ?? asRecord(tryParseJson(rec.rawInput));
 
 		if (normName === "manage_subagents") {
 			const action = (readStringField(inputRec, ["Action", "action"]) ?? "").toLowerCase();
@@ -1072,6 +1341,7 @@ export class TurnProgressTracker {
 					}
 				}
 			}
+			if (tasksUpdated) this.tasksVersion += 1;
 			return {
 				isStepTool: false,
 				isSubagentOrTaskTool: true,
@@ -1108,53 +1378,12 @@ export class TurnProgressTracker {
 					}
 				}
 			}
+			if (tasksUpdated) this.tasksVersion += 1;
 			return {
 				isStepTool: false,
 				isSubagentOrTaskTool: true,
 				suppressPreview: true,
 				safePreview: action ? `manage_task (${action})` : "manage_task",
-				stepsUpdated: false,
-				tasksUpdated,
-			};
-		}
-
-		if (normName === "invoke_subagent") {
-			const convId = extractIdFromObjects(
-				objs,
-				outputSources,
-				["conversationId", "conversation_id", "ConversationId"],
-				/(?:conversationId|conversation_id)["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{6,})/i,
-			);
-			const explicitName = readStringField(inputRec, ["Role", "role", "TypeName", "typeName", "name"]);
-			const reqName =
-				explicitName ||
-				(update.title && !update.title.includes("{") && !/^Run invoke_subagent$/i.test(update.title)
-					? update.title
-					: undefined) ||
-				"subagent";
-			const reqModel = readStringField(inputRec, ["Model", "model"]);
-			const reqEffort = readStringField(inputRec, ["Effort", "effort", "ThoughtLevel", "thoughtLevel"]);
-			const resolved = resolveRequestedModelEffort(reqModel, reqEffort, this.getContext());
-
-			// invoke_subagent completes immediately when launched asynchronously; it remains running until killed or turn end.
-			const running = !isFailureToolStatus(update.status);
-			const tasksUpdated = this.upsertTaskEntry({
-				callId,
-				externalId: convId,
-				kind: "subagent",
-				name: reqName,
-				explicitName: Boolean(explicitName),
-				model: resolved.model,
-				effort: resolved.effort,
-				running,
-				isDaemon: false,
-			});
-
-			return {
-				isStepTool: false,
-				isSubagentOrTaskTool: true,
-				suppressPreview: true,
-				safePreview: sanitizeInlineLabel(reqName, 40),
 				stepsUpdated: false,
 				tasksUpdated,
 			};
@@ -1166,7 +1395,10 @@ export class TurnProgressTracker {
 				const rawTitle = readStringField(inputRec, ["title", "Title"]);
 				const cleanTitle = rawTitle ? sanitizeInlineLabel(rawTitle, 48) : undefined;
 				const changed = Boolean(cleanTitle && cleanTitle !== this.swarmTitle);
-				if (cleanTitle) this.swarmTitle = cleanTitle;
+				if (cleanTitle) {
+					this.swarmTitle = cleanTitle;
+					if (changed) this.tasksVersion += 1;
+				}
 				return {
 					isStepTool: false,
 					isSubagentOrTaskTool: true,
@@ -1188,7 +1420,8 @@ export class TurnProgressTracker {
 					tasksUpdated: false,
 				};
 			}
-			const memberName = readStringField(inputRec, ["name", "Name"]);
+			const rawMemberName = readStringField(inputRec, ["name", "Name"]);
+			const memberName = rawMemberName ? sanitizeInlineLabel(rawMemberName, 36) : undefined;
 			const reqModel = readStringField(inputRec, ["model", "Model"]);
 			const reqEffort = readStringField(inputRec, ["effort", "Effort"]);
 			const resolved = resolveRequestedModelEffort(reqModel, reqEffort, this.getContext());
@@ -1197,7 +1430,10 @@ export class TurnProgressTracker {
 				const key = this.taskAlias.get(memberName.toLowerCase()) ?? memberName;
 				const entry = this.tasks.get(key);
 				const changed = Boolean(entry && entry.item.running);
-				if (entry) entry.item.running = false;
+				if (entry && entry.item.running) {
+					entry.item.running = false;
+					this.tasksVersion += 1;
+				}
 				return {
 					isStepTool: false,
 					isSubagentOrTaskTool: true,
@@ -1286,8 +1522,65 @@ export class TurnProgressTracker {
 			};
 		}
 
+		const objs = collectObjects(rec);
+		const resolvedInputRec = inputRec ?? objs[0];
+		const outputSources = [rec.rawOutput, rec.content, rec._meta];
+
+		if (normName === "invoke_subagent") {
+			const convId = extractIdFromObjects(
+				objs,
+				outputSources,
+				["conversationId", "conversation_id", "ConversationId"],
+				CONV_ID_RE,
+			);
+			const explicitName = readStringField(resolvedInputRec, [
+				"Role",
+				"role",
+				"TypeName",
+				"typeName",
+				"name",
+			]);
+			const reqName =
+				explicitName ||
+				(update.title && !update.title.includes("{") && !RUN_INVOKE_SUBAGENT_RE.test(update.title)
+					? update.title
+					: undefined) ||
+				"subagent";
+			const reqModel = readStringField(resolvedInputRec, ["Model", "model"]);
+			const reqEffort = readStringField(resolvedInputRec, [
+				"Effort",
+				"effort",
+				"ThoughtLevel",
+				"thoughtLevel",
+			]);
+			const resolved = resolveRequestedModelEffort(reqModel, reqEffort, this.getContext());
+
+			// invoke_subagent completes immediately when launched asynchronously; it remains running until killed or turn end.
+			const running = !isFailureToolStatus(update.status);
+			const tasksUpdated = this.upsertTaskEntry({
+				callId,
+				externalId: convId,
+				kind: "subagent",
+				name: reqName,
+				explicitName: Boolean(explicitName),
+				model: resolved.model,
+				effort: resolved.effort,
+				running,
+				isDaemon: false,
+			});
+
+			return {
+				isStepTool: false,
+				isSubagentOrTaskTool: true,
+				suppressPreview: true,
+				safePreview: sanitizeInlineLabel(reqName, 40),
+				stepsUpdated: false,
+				tasksUpdated,
+			};
+		}
+
 		if (normName === "run_command") {
-			const rawIsDaemon = readBooleanField(inputRec, ["IsDaemon", "isDaemon", "is_daemon"]);
+			const rawIsDaemon = readBooleanField(resolvedInputRec, ["IsDaemon", "isDaemon", "is_daemon"]);
 			const isDaemon = rawIsDaemon === true;
 			const outputObjs = [
 				asRecord(tryParseJson(rec.rawOutput)),
@@ -1301,12 +1594,10 @@ export class TurnProgressTracker {
 				outputObjs,
 				outputSources,
 				["TaskId", "taskId", "task_id", "backgroundTaskId"],
-				/(?:Tool is running as a background task with task id|background\s+task\s+id)\s*[:=]\s*["']?([A-Za-z0-9_-]{3,})/i,
+				BG_TASK_ID_RE,
 			);
 			const rawOutText = outputSources.map(extractTextValue).join(" ");
-			const hasExplicitBgText = /Tool is running as a background task with task id\s*:/i.test(
-				rawOutText,
-			);
+			const hasExplicitBgText = EXPLICIT_BG_TEXT_RE.test(rawOutText);
 			const isBackgrounded =
 				rawIsDaemon === false
 					? false
@@ -1323,13 +1614,11 @@ export class TurnProgressTracker {
 				};
 			}
 
-			const explicitCmd = readStringField(inputRec, ["CommandLine", "commandLine", "command"]);
+			const explicitCmd = readStringField(resolvedInputRec, ["CommandLine", "commandLine", "command"]);
 			const label = sanitizeInlineLabel(explicitCmd ?? "background_command", 36);
 			const resolved = resolveSessionModelAndEffort(this.getContext());
 			const finishedInline =
-				!isDaemon &&
-				!hasExplicitBgText &&
-				/Command exited with code\s+\d+/i.test(rawOutText);
+				!isDaemon && !hasExplicitBgText && CMD_EXITED_RE.test(rawOutText);
 			const running = !isFailureToolStatus(update.status) && !finishedInline;
 
 			const tasksUpdated = this.upsertTaskEntry({
@@ -1355,21 +1644,20 @@ export class TurnProgressTracker {
 		}
 
 		// normName === "schedule"
-		const isDaemon = readBooleanField(inputRec, ["IsDaemon", "isDaemon", "is_daemon"]) === true;
+		const isDaemon = readBooleanField(resolvedInputRec, ["IsDaemon", "isDaemon", "is_daemon"]) === true;
 		const taskId = extractIdFromObjects(
 			objs,
 			outputSources,
 			["TaskId", "taskId", "task_id"],
-			/(?:TaskId|taskId|task_id)["']?\s*[:=\s]+["']?([A-Za-z0-9_-]{3,})/i,
+			SCHED_TASK_ID_RE,
 		);
-		const cronExpr = readStringField(inputRec, ["CronExpression", "cronExpression"]);
-		const durationSec = inputRec?.DurationSeconds;
-		const prompt = readStringField(inputRec, ["Prompt", "prompt"]);
+		const cronExpr = readStringField(resolvedInputRec, ["CronExpression", "cronExpression"]);
+		const durationSec = resolvedInputRec?.DurationSeconds;
 		const explicitSchedName = cronExpr
 			? `cron (${cronExpr})`
 			: typeof durationSec === "number"
 				? `timer (${durationSec}s)`
-				: prompt;
+				: undefined;
 		const label = sanitizeInlineLabel(explicitSchedName ?? "schedule", 36);
 		const resolved = resolveSessionModelAndEffort(this.getContext());
 		// schedule returns immediately after arming a timer/cron in the background.
@@ -1398,10 +1686,13 @@ export class TurnProgressTracker {
 	}
 
 	finalizeTurn(): void {
+		let changed = false;
 		for (const entry of this.tasks.values()) {
-			if (!entry.isDaemon) {
+			if (!entry.isDaemon && entry.item.running) {
 				entry.item.running = false;
+				changed = true;
 			}
 		}
+		if (changed) this.tasksVersion += 1;
 	}
 }

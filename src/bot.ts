@@ -6,6 +6,7 @@ import { AlbumCollector } from "./handlers/album";
 import {
 	BUILTIN_BOT_COMMANDS,
 	handleStatusCommand,
+	handleSteerCommand,
 	handleStopCommand,
 	handleUsageCommand,
 	registerCommandsAndCallbacks,
@@ -46,6 +47,22 @@ const EMPTY_TRIGGER_COOLDOWN_MS = 10 * 1000;
 const MAX_TRACKED_MEDIA_GROUPS = 500;
 const DEFAULT_REPLY_FALLBACK_TEXT = "Please review and reply to this message";
 const DEFAULT_FILE_FALLBACK_TEXT = "Please review and reply to this file";
+const TRIGGER_BOUNDARY_RE = /^[\s\u200c\u200d.,!?؟،؛:\-_]+/;
+const FAST_CMD_RE = /^\/([a-z]+)(?:@\S+)?(?:\s|$)/i;
+const GROUP_CMD_RE = /^\/([^\s@]+)(?:@([^\s@]+))?/;
+
+const NORMALIZED_TRIGGER_PHRASES = GROUP_TRIGGER_PHRASES.map((raw) => {
+	const isLatin = /^[a-z]/i.test(raw);
+	const lower = raw.toLowerCase();
+	return {
+		raw,
+		lower,
+		len: raw.length,
+		isLatin,
+		firstLowerCode: lower.charCodeAt(0),
+		firstUpperCode: raw.toUpperCase().charCodeAt(0),
+	} as const;
+});
 
 /** Match a leading group trigger word (case-insensitive, word/punctuation bounded) and strip it. */
 export function matchAndStripPrefixTrigger(text: string): {
@@ -53,16 +70,23 @@ export function matchAndStripPrefixTrigger(text: string): {
 	readonly stripped: string;
 } {
 	const trimmed = text.trim();
-	const lowerTrimmed = trimmed.toLowerCase();
-	for (const phrase of GROUP_TRIGGER_PHRASES) {
-		const isLatin = /^[a-z]/i.test(phrase);
-		const matched = isLatin
-			? lowerTrimmed.startsWith(phrase.toLowerCase())
-			: trimmed.startsWith(phrase);
-		if (!matched) continue;
-		const after = trimmed.slice(phrase.length);
-		if (after.length === 0 || /^[\s\u200c\u200d.,!?؟،؛:\-_]/.test(after)) {
-			const stripped = after.replace(/^[\s\u200c\u200d.,!?؟،؛:\-_]+/, "").trim();
+	if (!trimmed) return { matched: false, stripped: text };
+	const firstCode = trimmed.charCodeAt(0);
+	for (const phrase of NORMALIZED_TRIGGER_PHRASES) {
+		if (trimmed.length < phrase.len) continue;
+		if (phrase.isLatin) {
+			if (firstCode !== phrase.firstLowerCode && firstCode !== phrase.firstUpperCode) continue;
+			if (trimmed.slice(0, phrase.len).toLowerCase() !== phrase.lower) continue;
+		} else if (!trimmed.startsWith(phrase.raw)) {
+			continue;
+		}
+		if (trimmed.length === phrase.len) {
+			return { matched: true, stripped: "" };
+		}
+		const after = trimmed.slice(phrase.len);
+		const boundaryMatch = TRIGGER_BOUNDARY_RE.exec(after);
+		if (boundaryMatch) {
+			const stripped = after.slice(boundaryMatch[0].length).trim();
 			return { matched: true, stripped };
 		}
 	}
@@ -84,7 +108,7 @@ function getGroupBotMentionRegex(username: string): RegExp {
 	return cached;
 }
 
-function setBoundedExpiry(map: Map<string, number>, key: string, expiresAt: number): void {
+function setBoundedExpiry<K>(map: Map<K, number>, key: K, expiresAt: number): void {
 	if (map.size >= MAX_TRACKED_MEDIA_GROUPS && !map.has(key)) {
 		const now = Date.now();
 		for (const [k, exp] of map) {
@@ -124,17 +148,70 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 	);
 	const addressedMediaGroups = new Map<string, number>();
 	const emptyTriggerCooldowns = new Map<number, number>();
-	let cachedMe: { id: number; username?: string } | null = null;
+	interface BotIdentity {
+		readonly id: number;
+		readonly username?: string;
+		readonly usernameLower?: string;
+	}
+	let cachedMe: BotIdentity | null = null;
+	let pendingMe: Promise<BotIdentity> | null = null;
 
-	const getBotIdentity = async (): Promise<{ id: number; username?: string }> => {
-		if (bot.botInfo) {
-			cachedMe = { id: bot.botInfo.id, username: bot.botInfo.username };
+	const getBotIdentitySync = (): BotIdentity | null => {
+		const info = bot.botInfo;
+		if (info) {
+			if (!cachedMe || cachedMe.id !== info.id || cachedMe.username !== info.username) {
+				cachedMe = {
+					id: info.id,
+					username: info.username,
+					usernameLower: info.username?.toLowerCase(),
+				};
+			}
 			return cachedMe;
 		}
-		if (cachedMe) return cachedMe;
-		const me = await bot.api.getMe();
-		cachedMe = { id: me.id, username: me.username };
 		return cachedMe;
+	};
+
+	const getBotIdentity = async (): Promise<BotIdentity> => {
+		const sync = getBotIdentitySync();
+		if (sync) return sync;
+		if (!pendingMe) {
+			pendingMe = bot.api
+				.getMe()
+				.then((me) => {
+					if (!bot.botInfo) {
+						bot.botInfo = me;
+					}
+					cachedMe = {
+						id: me.id,
+						username: me.username,
+						usernameLower: me.username?.toLowerCase(),
+					};
+					return cachedMe;
+				})
+				.finally(() => {
+					pendingMe = null;
+				});
+		}
+		return pendingMe;
+	};
+
+	const BARE_TRIGGER_HINT = `Send a prompt after \`${GROUP_TRIGGER_PHRASES[0]}\`, reply to my message, or @mention me.`;
+	const sendBareTriggerHint = async (
+		api: Bot["api"],
+		userId: number,
+		groupChatId: number,
+		threadId: number | undefined,
+		replyMsgId: number,
+	): Promise<void> => {
+		const now = Date.now();
+		const until = emptyTriggerCooldowns.get(userId);
+		if (until && until > now) return;
+		setBoundedExpiry(emptyTriggerCooldowns, userId, now + EMPTY_TRIGGER_COOLDOWN_MS);
+		await sendRichMessage(api, groupChatId, BARE_TRIGGER_HINT, {
+			threadId,
+			replyMsgId,
+			noCollapse: true,
+		}).catch(() => {});
 	};
 
 	// 1. Pre-sequentialize 0ms middleware: auth gate, group trigger gate, native draft stop, /stop, permissions, and album batching
@@ -169,9 +246,13 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 				acp.cancel(rec.sessionId);
 				permissions.cancelForSession(rec.sessionId);
 			}
-			await cleanupTurnArtifacts(ctx.api as never, stopChatId, stopUserId, undefined, {
-				skipDraftFlush: true,
-			});
+			await cleanupTurnArtifacts(
+				ctx.api as unknown as Parameters<typeof cleanupTurnArtifacts>[0],
+				stopChatId,
+				stopUserId,
+				undefined,
+				{ skipDraftFlush: true },
+			);
 			return;
 		}
 
@@ -183,31 +264,36 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 			return;
 		}
 
-		if (ctx.callbackQuery?.data?.startsWith("perm:")) {
-			await permissions.handleCallback(ctx);
-			return;
-		}
-		if (ctx.callbackQuery?.data === "turn:stop") {
-			await ctx.answerCallbackQuery({ text: "Stopping active turn..." }).catch(() => {});
-			await handleStopCommand(ctx, deps);
+		const cbQuery = ctx.callbackQuery;
+		if (cbQuery) {
+			const cbData = cbQuery.data;
+			if (cbData) {
+				if (cbData.startsWith("perm:")) {
+					await permissions.handleCallback(ctx);
+					return;
+				}
+				if (cbData === "turn:stop") {
+					await ctx.answerCallbackQuery({ text: "Stopping active turn..." }).catch(() => {});
+					await handleStopCommand(ctx, deps);
+					return;
+				}
+			}
+			await next();
 			return;
 		}
 
 		const msg = ctx.message ?? ctx.editedMessage;
 		const chatType = ctx.chat?.type;
 		const isGroupChat = chatType === "group" || chatType === "supergroup";
+		let cachedMsgTrimmed: string | undefined;
+
 		if (isGroupChat && msg && ctx.chat?.id) {
 			const groupChatId = ctx.chat.id;
 			const threadId = normalizeThreadId(msg);
-			const me = await getBotIdentity();
+			const me = getBotIdentitySync() ?? (await getBotIdentity());
 			const mediaGroupId =
 				"media_group_id" in msg && msg.media_group_id ? String(msg.media_group_id) : undefined;
 			const groupKey = mediaGroupId ? `${groupChatId}:${mediaGroupId}` : undefined;
-			const markAddressedAlbum = () => {
-				if (groupKey) {
-					setBoundedExpiry(addressedMediaGroups, groupKey, Date.now() + ADDRESSED_MEDIA_GROUP_TTL_MS);
-				}
-			};
 			const rawContent =
 				("text" in msg && typeof msg.text === "string" ? msg.text : undefined) ??
 				("caption" in msg && typeof msg.caption === "string" ? msg.caption : undefined) ??
@@ -231,45 +317,36 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 			// Direct reply to THIS bot only (never indirect chains through another/unauthorized user).
 			if (!addressed && !isForumTopicRootReply && replyTo?.from?.is_bot && replyTo.from.id === me.id) {
 				addressed = true;
-				markAddressedAlbum();
+				if (groupKey) {
+					setBoundedExpiry(addressedMediaGroups, groupKey, Date.now() + ADDRESSED_MEDIA_GROUP_TTL_MS);
+				}
 			}
 
-			if (!addressed && trimmedContent.startsWith("/")) {
-				const cmdMatch = trimmedContent.match(/^\/([^\s@]+)(?:@([^\s@]+))?/);
+			if (!addressed && trimmedContent.charCodeAt(0) === 47) {
+				const cmdMatch = GROUP_CMD_RE.exec(trimmedContent);
 				const cmdName = cmdMatch?.[1]?.toLowerCase() ?? "";
-				const targetBot = cmdMatch?.[2];
-				if (targetBot && me.username && targetBot.toLowerCase() !== me.username.toLowerCase()) {
+				const targetBot = cmdMatch?.[2]?.toLowerCase();
+				if (targetBot && me.usernameLower && targetBot !== me.usernameLower) {
 					return;
 				}
 				const addressedByMention = Boolean(
-					targetBot && me.username && targetBot.toLowerCase() === me.username.toLowerCase(),
+					targetBot && me.usernameLower && targetBot === me.usernameLower,
 				);
 				if (addressedByMention || BUILTIN_BOT_COMMANDS.has(cmdName)) {
 					addressed = true;
-					markAddressedAlbum();
+					if (groupKey) {
+						setBoundedExpiry(addressedMediaGroups, groupKey, Date.now() + ADDRESSED_MEDIA_GROUP_TTL_MS);
+					}
 				} else {
 					return;
 				}
 			}
 
-			const replyBareHint = async (): Promise<void> => {
-				const now = Date.now();
-				const until = emptyTriggerCooldowns.get(userId);
-				if (until && until > now) return;
-				emptyTriggerCooldowns.set(userId, now + EMPTY_TRIGGER_COOLDOWN_MS);
-				const hint = `Send a prompt after \`${GROUP_TRIGGER_PHRASES[0]}\`, reply to my message, or @mention me.`;
-				await sendRichMessage(ctx.api, groupChatId, hint, {
-					threadId,
-					replyMsgId: msg.message_id,
-					noCollapse: true,
-				}).catch(() => {});
-			};
-
 			if (!addressed && trimmedContent) {
 				const prefixMatch = matchAndStripPrefixTrigger(trimmedContent);
 				if (prefixMatch.matched) {
 					if (!prefixMatch.stripped && !replyTo) {
-						await replyBareHint();
+						await sendBareTriggerHint(ctx.api, userId, groupChatId, threadId, msg.message_id);
 						return;
 					}
 					if ("text" in msg && typeof msg.text === "string") {
@@ -278,7 +355,9 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 						msg.caption = prefixMatch.stripped || DEFAULT_FILE_FALLBACK_TEXT;
 					}
 					addressed = true;
-					markAddressedAlbum();
+					if (groupKey) {
+						setBoundedExpiry(addressedMediaGroups, groupKey, Date.now() + ADDRESSED_MEDIA_GROUP_TTL_MS);
+					}
 				}
 			}
 
@@ -288,7 +367,7 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 					mentionRegex.lastIndex = 0;
 					const strippedMention = trimmedContent.replace(mentionRegex, "").trim();
 					if (!strippedMention && !replyTo) {
-						await replyBareHint();
+						await sendBareTriggerHint(ctx.api, userId, groupChatId, threadId, msg.message_id);
 						return;
 					}
 					if ("text" in msg && typeof msg.text === "string") {
@@ -297,27 +376,43 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 						msg.caption = strippedMention || DEFAULT_FILE_FALLBACK_TEXT;
 					}
 					addressed = true;
-					markAddressedAlbum();
+					if (groupKey) {
+						setBoundedExpiry(addressedMediaGroups, groupKey, Date.now() + ADDRESSED_MEDIA_GROUP_TTL_MS);
+					}
 				}
 			}
 
 			if (!addressed) {
 				return;
 			}
+			if (msg === ctx.message) {
+				if (typeof msg.text === "string") {
+					cachedMsgTrimmed = msg.text.trim();
+				} else if (typeof msg.caption === "string") {
+					cachedMsgTrimmed = msg.caption.trim();
+				}
+			}
 		}
 
-		const text = ctx.message?.text?.trim();
-		if (text && /^\/stop(?:@\S+)?(?:\s|$)/i.test(text)) {
-			await handleStopCommand(ctx, deps);
-			return;
-		}
-		if (text && /^\/status(?:@\S+)?(?:\s|$)/i.test(text)) {
-			await handleStatusCommand(ctx, deps);
-			return;
-		}
-		if (text && /^\/usage(?:@\S+)?(?:\s|$)/i.test(text)) {
-			await handleUsageCommand(ctx, deps);
-			return;
+		const text = cachedMsgTrimmed ?? (ctx.message?.text ?? ctx.message?.caption)?.trim();
+		if (text && text.charCodeAt(0) === 47) {
+			const cmd = FAST_CMD_RE.exec(text)?.[1]?.toLowerCase();
+			if (cmd === "stop") {
+				await handleStopCommand(ctx, deps);
+				return;
+			}
+			if (cmd === "status") {
+				await handleStatusCommand(ctx, deps);
+				return;
+			}
+			if (cmd === "usage") {
+				await handleUsageCommand(ctx, deps);
+				return;
+			}
+			if (cmd === "steer" || cmd === "s") {
+				await handleSteerCommand(ctx, deps);
+				return;
+			}
 		}
 
 		if (ctx.message?.media_group_id && ctx.chat?.id) {

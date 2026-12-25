@@ -204,11 +204,12 @@ function buildQuestionCardMarkdown(state: PendingQuestionState): string {
 	const btnRows: string[] = [];
 	if (isAwaitingCustom) {
 		btnRows.push(
-			`<tg-button-row><tg-button type="callback_data" style="danger" data="q:${state.token}:custom_cancel">Cancel Custom</tg-button></tg-button-row>`,
+			`<tg-button-row><tg-button type="callback_data" data="q:${state.token}:custom_cancel">Cancel Custom</tg-button></tg-button-row>`,
 		);
 	} else {
 		const allShort = q.options.every((o) => o.length <= 22);
 		const perRow = allShort ? 2 : 1;
+		let usedPrimary = false;
 		for (let i = 0; i < q.options.length; i += perRow) {
 			const slice = q.options.slice(i, i + perRow);
 			const btns = slice
@@ -216,7 +217,13 @@ function buildQuestionCardMarkdown(state: PendingQuestionState): string {
 					const optIdx = i + offset;
 					const isPicked = selected.has(optIdx);
 					const isRec = /^\(Recommended\)/i.test(opt);
-					const style = isPicked ? "success" : isRec ? "primary" : undefined;
+					let style: "primary" | "success" | undefined;
+					if (isPicked) {
+						style = "success";
+					} else if (isRec && !usedPrimary) {
+						style = "primary";
+						usedPrimary = true;
+					}
 					const styleAttr = style ? ` style="${style}"` : "";
 					const prefix = isPicked ? "✓ " : `${optIdx + 1}. `;
 					return `<tg-button type="callback_data"${styleAttr} data="q:${state.token}:${idx}:${optIdx}">${escapeHtml(`${prefix}${clipButtonLabel(opt)}`)}</tg-button>`;
@@ -254,21 +261,21 @@ function buildQuestionCardMarkdown(state: PendingQuestionState): string {
 				);
 			}
 			actionBtns.push(
-				`<tg-button type="callback_data" style="danger" data="q:${state.token}:cancel">Cancel</tg-button>`,
+				`<tg-button type="callback_data" data="q:${state.token}:cancel">Cancel</tg-button>`,
 			);
 			btnRows.push(`<tg-button-row>${actionBtns.join("")}</tg-button-row>`);
 		}
 	}
 
 	const promptNotice = isAwaitingCustom
-		? `\n\n> ✎ **Type and send your custom answer for Q${idx + 1} in chat now.**`
+		? `\n\n<aside>ℹ\uFE0E Type and send your custom answer for Q${idx + 1} in chat now.</aside>`
 		: "";
 
 	const footerText = isAwaitingCustom
-		? `Waiting for your typed answer for Q${idx + 1}`
+		? `Waiting for your typed answer for ==Q${idx + 1}==`
 		: isSingleQuick
-			? "Tap an option below, or reply with custom text"
-			: "Tap options or Custom, then Submit";
+			? "Tap an option below, or reply with ==custom text=="
+			: "Tap options or Custom, then ==Submit==";
 
 	return [
 		title,
@@ -292,13 +299,13 @@ function buildAnsweredSummaryMarkdown(
 		const q = questions[0]!;
 		const chosen = formatQuestionAnswerParts(q, selections[0], customAnswers[0]);
 		return [
-			"### Question Answered",
+			"### ✓ Question Answered",
 			"",
 			`> ${q.question}`,
 			"",
 			`- **Selected:** ${chosen.join(", ") || "_none_"}`,
 			"",
-			"<footer>Sent to Antigravity</footer>",
+			"<footer>✓ Sent to ==Antigravity==</footer>",
 		].join("\n");
 	}
 	const rows = questions.map((q, i) => {
@@ -306,13 +313,13 @@ function buildAnsweredSummaryMarkdown(
 		return `| ${i + 1} | ${escapeCell(q.question).slice(0, 64)} | **${escapeCell(chosen.join(", ") || "—")}** |`;
 	});
 	return [
-		"### Questions Answered",
+		"### ✓ Questions Answered",
 		"",
 		"| # | Question | Answer |",
 		"|--:|:---------|:-------|",
 		...rows,
 		"",
-		"<footer>Sent to Antigravity</footer>",
+		"<footer>✓ Sent to ==Antigravity==</footer>",
 	].join("\n");
 }
 
@@ -607,7 +614,12 @@ export class QuestionBroker {
 					state.chatId,
 					state.messageId,
 					buildAnsweredSummaryMarkdown(state.questions, state.selections, state.customAnswers),
-					{ threadId: state.threadId, isFa: state.isFa, noCollapse: true },
+					{
+						threadId: state.threadId,
+						isFa: state.isFa,
+						noCollapse: true,
+						other: { reply_markup: { inline_keyboard: [] } },
+					},
 				).catch(() => {});
 			}
 			return { captured: true, submitText: formatted };
@@ -674,14 +686,22 @@ export class QuestionBroker {
 		if (actionOrQIdx === "cancel") {
 			this.markHandled(state);
 			this.deleteState(token);
-			await ctx.answerCallbackQuery({ text: "Question dismissed" }).catch(() => {});
-			if (msgId) {
-				await editRichMessage(this.api, state.chatId, msgId, "_Question dismissed._", {
-					threadId: state.threadId,
-					isFa: state.isFa,
-					noCollapse: true,
-				}).catch(() => {});
-			}
+			const ack = ctx.answerCallbackQuery({ text: "Question dismissed" }).catch(() => {});
+			const edit = msgId
+				? editRichMessage(
+						this.api,
+						state.chatId,
+						msgId,
+						"### ✗ Question Dismissed\n\n<footer>Dismissed by user</footer>",
+						{
+							threadId: state.threadId,
+							isFa: state.isFa,
+							noCollapse: true,
+							other: { reply_markup: { inline_keyboard: [] } },
+						},
+					).catch(() => {})
+				: Promise.resolve();
+			await Promise.all([ack, edit]);
 			return true;
 		}
 
@@ -693,27 +713,29 @@ export class QuestionBroker {
 			}
 			state.currentIndex = targetIdx;
 			state.awaitingCustomIndex = targetIdx;
-			await ctx.answerCallbackQuery({ text: `Type your answer for Q${targetIdx + 1}` }).catch(() => {});
-			if (msgId) {
-				await editRichMessage(this.api, state.chatId, msgId, buildQuestionCardMarkdown(state), {
-					threadId: state.threadId,
-					isFa: state.isFa,
-					noCollapse: true,
-				}).catch(() => {});
-			}
+			const ack = ctx.answerCallbackQuery({ text: `Type your answer for Q${targetIdx + 1}` }).catch(() => {});
+			const edit = msgId
+				? editRichMessage(this.api, state.chatId, msgId, buildQuestionCardMarkdown(state), {
+						threadId: state.threadId,
+						isFa: state.isFa,
+						noCollapse: true,
+					}).catch(() => {})
+				: Promise.resolve();
+			await Promise.all([ack, edit]);
 			return true;
 		}
 
 		if (actionOrQIdx === "custom_cancel") {
 			state.awaitingCustomIndex = null;
-			await ctx.answerCallbackQuery().catch(() => {});
-			if (msgId) {
-				await editRichMessage(this.api, state.chatId, msgId, buildQuestionCardMarkdown(state), {
-					threadId: state.threadId,
-					isFa: state.isFa,
-					noCollapse: true,
-				}).catch(() => {});
-			}
+			const ack = ctx.answerCallbackQuery().catch(() => {});
+			const edit = msgId
+				? editRichMessage(this.api, state.chatId, msgId, buildQuestionCardMarkdown(state), {
+						threadId: state.threadId,
+						isFa: state.isFa,
+						noCollapse: true,
+					}).catch(() => {})
+				: Promise.resolve();
+			await Promise.all([ack, edit]);
 			return true;
 		}
 
@@ -723,14 +745,15 @@ export class QuestionBroker {
 				state.currentIndex = nextIdx;
 				state.awaitingCustomIndex = null;
 			}
-			await ctx.answerCallbackQuery().catch(() => {});
-			if (msgId) {
-				await editRichMessage(this.api, state.chatId, msgId, buildQuestionCardMarkdown(state), {
-					threadId: state.threadId,
-					isFa: state.isFa,
-					noCollapse: true,
-				}).catch(() => {});
-			}
+			const ack = ctx.answerCallbackQuery().catch(() => {});
+			const edit = msgId
+				? editRichMessage(this.api, state.chatId, msgId, buildQuestionCardMarkdown(state), {
+						threadId: state.threadId,
+						isFa: state.isFa,
+						noCollapse: true,
+					}).catch(() => {})
+				: Promise.resolve();
+			await Promise.all([ack, edit]);
 			return true;
 		}
 
@@ -746,20 +769,22 @@ export class QuestionBroker {
 			}
 			this.markHandled(state);
 			this.deleteState(token);
-			await ctx.answerCallbackQuery({ text: "Answers submitted" }).catch(() => {});
-			if (msgId) {
-				await editRichMessage(
-					this.api,
-					state.chatId,
-					msgId,
-					buildAnsweredSummaryMarkdown(state.questions, state.selections, state.customAnswers),
-					{
-						threadId: state.threadId,
-						isFa: state.isFa,
-						noCollapse: true,
-					},
-				).catch(() => {});
-			}
+			const ack = ctx.answerCallbackQuery({ text: "Answers submitted" }).catch(() => {});
+			const edit = msgId
+				? editRichMessage(
+						this.api,
+						state.chatId,
+						msgId,
+						buildAnsweredSummaryMarkdown(state.questions, state.selections, state.customAnswers),
+						{
+							threadId: state.threadId,
+							isFa: state.isFa,
+							noCollapse: true,
+							other: { reply_markup: { inline_keyboard: [] } },
+						},
+					).catch(() => {})
+				: Promise.resolve();
+			await Promise.all([ack, edit]);
 			await onSubmitAnswer(ctx, formatted);
 			return true;
 		}
@@ -787,20 +812,22 @@ export class QuestionBroker {
 			);
 			this.markHandled(state);
 			this.deleteState(token);
-			await ctx.answerCallbackQuery({ text: `Selected: ${clipButtonLabel(opt, 48)}` }).catch(() => {});
-			if (msgId) {
-				await editRichMessage(
-					this.api,
-					state.chatId,
-					msgId,
-					buildAnsweredSummaryMarkdown(state.questions, state.selections, state.customAnswers),
-					{
-						threadId: state.threadId,
-						isFa: state.isFa,
-						noCollapse: true,
-					},
-				).catch(() => {});
-			}
+			const ack = ctx.answerCallbackQuery({ text: `Selected: ${clipButtonLabel(opt, 48)}` }).catch(() => {});
+			const edit = msgId
+				? editRichMessage(
+						this.api,
+						state.chatId,
+						msgId,
+						buildAnsweredSummaryMarkdown(state.questions, state.selections, state.customAnswers),
+						{
+							threadId: state.threadId,
+							isFa: state.isFa,
+							noCollapse: true,
+							other: { reply_markup: { inline_keyboard: [] } },
+						},
+					).catch(() => {})
+				: Promise.resolve();
+			await Promise.all([ack, edit]);
 			await onSubmitAnswer(ctx, formatted);
 			return true;
 		}
@@ -823,14 +850,15 @@ export class QuestionBroker {
 			}
 		}
 
-		await ctx.answerCallbackQuery({ text: clipButtonLabel(opt, 48) }).catch(() => {});
-		if (msgId) {
-			await editRichMessage(this.api, state.chatId, msgId, buildQuestionCardMarkdown(state), {
-				threadId: state.threadId,
-				isFa: state.isFa,
-				noCollapse: true,
-			}).catch(() => {});
-		}
+		const ack = ctx.answerCallbackQuery({ text: clipButtonLabel(opt, 48) }).catch(() => {});
+		const edit = msgId
+			? editRichMessage(this.api, state.chatId, msgId, buildQuestionCardMarkdown(state), {
+					threadId: state.threadId,
+					isFa: state.isFa,
+					noCollapse: true,
+				}).catch(() => {})
+			: Promise.resolve();
+		await Promise.all([ack, edit]);
 		return true;
 	}
 }

@@ -39,8 +39,13 @@ function isPathInsideRoot(candidateReal: string, root: string, isDefault: boolea
 
 /** Resolve local file path safely within allowed workspace/scratch roots. */
 export function resolveLocalMediaPath(rawPath: string, scope?: LocalMediaScope): string | null {
-	if (!rawPath) return null;
-	const cleaned = rawPath.startsWith("file://") ? rawPath.slice(7) : rawPath;
+	const trimmed = rawPath.trim();
+	if (!trimmed) return null;
+	const cleaned = trimmed.startsWith("file://localhost")
+		? trimmed.slice("file://localhost".length)
+		: trimmed.startsWith("file://")
+			? trimmed.slice("file://".length)
+			: trimmed;
 	const customRoots = scope?.allowedRoots;
 	const baseDir = customRoots?.[0] ?? process.cwd();
 	const candidate = isAbsolute(cleaned) ? cleaned : resolve(baseDir, cleaned);
@@ -82,8 +87,18 @@ function isPrivateOrLoopbackHost(hostname: string): boolean {
 		if (a === 100 && b >= 64 && b <= 127) return true;
 	}
 	if (ipVer === 6) {
-		if (h === "::1" || h === "::" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")) {
+		if (
+			h === "::1" ||
+			h === "::" ||
+			h.startsWith("fc") ||
+			h.startsWith("fd") ||
+			/^fe[89ab]/.test(h)
+		) {
 			return true;
+		}
+		if (h.startsWith("::ffff:")) {
+			const mapped = h.slice("::ffff:".length);
+			return isIP(mapped) === 4 ? isPrivateOrLoopbackHost(mapped) : true;
 		}
 	}
 	return false;

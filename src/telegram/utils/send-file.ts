@@ -1,4 +1,5 @@
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { type Api, InputFile } from "grammy";
@@ -9,7 +10,7 @@ import type {
 	InputMediaVideo,
 } from "grammy/types";
 import { adjustSurrogateBoundary } from "./formatter/splitter";
-import { sendChatActionSafe } from "./typing";
+import { isThreadRelatedError, sendChatActionSafe } from "./typing";
 import { redactSensitiveSecrets } from "../../utils/secret-redactor";
 
 export type TelegramMediaKind =
@@ -51,6 +52,7 @@ export interface SendMediaGroupOptions {
 		readonly path: string;
 		readonly caption?: string;
 		readonly kind?: "photo" | "video" | "audio" | "document" | "auto";
+		readonly spoiler?: boolean;
 	}[];
 	readonly apiRoot?: string;
 }
@@ -76,11 +78,7 @@ export function expandHome(rawPath: string): string {
 	return rawPath;
 }
 
-export function resolveFileOnDisk(
-	rawPath: string,
-	cwd: string,
-	apiRoot?: string,
-): { readonly fullPath: string; readonly sizeBytes: number } {
+function normalizeRawLocalPath(rawPath: string, cwd: string): string {
 	let cleaned = rawPath.trim();
 	if (cleaned.startsWith("file://localhost")) {
 		cleaned = cleaned.slice("file://localhost".length);
@@ -91,11 +89,14 @@ export function resolveFileOnDisk(
 	if (!cleaned) {
 		throw new Error("File path is empty");
 	}
-	const fullPath = isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned);
-	if (!existsSync(fullPath)) {
-		throw new Error(`File not found: ${fullPath}`);
-	}
-	const st = statSync(fullPath);
+	return isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned);
+}
+
+function validateFileStats(
+	fullPath: string,
+	st: { isFile(): boolean; size: number },
+	apiRoot?: string,
+): { readonly fullPath: string; readonly sizeBytes: number } {
 	if (!st.isFile()) {
 		throw new Error(`Not a regular file: ${fullPath}`);
 	}
@@ -106,6 +107,38 @@ export function resolveFileOnDisk(
 		);
 	}
 	return { fullPath, sizeBytes: st.size };
+}
+
+export function resolveFileOnDisk(
+	rawPath: string,
+	cwd: string,
+	apiRoot?: string,
+): { readonly fullPath: string; readonly sizeBytes: number } {
+	const fullPath = normalizeRawLocalPath(rawPath, cwd);
+	try {
+		return validateFileStats(fullPath, statSync(fullPath), apiRoot);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+			throw new Error(`File not found: ${fullPath}`);
+		}
+		throw err;
+	}
+}
+
+export async function resolveFileOnDiskAsync(
+	rawPath: string,
+	cwd: string,
+	apiRoot?: string,
+): Promise<{ readonly fullPath: string; readonly sizeBytes: number }> {
+	const fullPath = normalizeRawLocalPath(rawPath, cwd);
+	try {
+		return validateFileStats(fullPath, await stat(fullPath), apiRoot);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+			throw new Error(`File not found: ${fullPath}`);
+		}
+		throw err;
+	}
 }
 
 export function inferTelegramMediaKind(filePath: string, sizeBytes: number): TelegramMediaKind {
@@ -148,107 +181,138 @@ function isMediaFallbackableError(err: unknown): boolean {
 	);
 }
 
+function normalizePositiveId(id: number | undefined): number | undefined {
+	return typeof id === "number" && id > 0 ? id : undefined;
+}
+
+function buildDeliveryOptions(
+	threadId: number | undefined,
+	replyMsgId: number | undefined,
+	caption?: string,
+): Record<string, unknown> {
+	return {
+		...(caption ? { caption } : {}),
+		...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+		...(replyMsgId !== undefined
+			? {
+					reply_parameters: {
+						message_id: replyMsgId,
+						allow_sending_without_reply: true,
+					},
+				}
+			: {}),
+	};
+}
+
 /** Send a local file to a Telegram chat with automatic kind inference and document fallback. */
 export async function sendLocalFileToTelegram(
 	api: Api,
 	opts: SendLocalFileOptions,
 ): Promise<SendLocalFileResult> {
-	const { fullPath, sizeBytes } = resolveFileOnDisk(opts.path, opts.cwd, opts.apiRoot);
+	const { fullPath, sizeBytes } = await resolveFileOnDiskAsync(opts.path, opts.cwd, opts.apiRoot);
 	const fileName = opts.fileName?.trim() || basename(fullPath) || "file";
 	const kind: TelegramMediaKind =
 		opts.kind && opts.kind !== "auto"
 			? opts.kind
 			: inferTelegramMediaKind(fullPath, sizeBytes);
 	const caption = clipCaption(opts.caption);
+	const threadId = normalizePositiveId(opts.threadId);
+	const replyMsgId = normalizePositiveId(opts.replyMsgId);
 
-	await sendChatActionSafe(api, opts.chatId, chatActionForKind(kind), opts.threadId);
+	// Fire upload chat action without blocking the file transfer RTT.
+	void sendChatActionSafe(api, opts.chatId, chatActionForKind(kind), threadId);
 
-	const baseOther: Record<string, unknown> = {
-		...(caption ? { caption } : {}),
-		...(opts.threadId !== undefined ? { message_thread_id: opts.threadId } : {}),
-		...(opts.replyMsgId !== undefined ? { reply_parameters: { message_id: opts.replyMsgId } } : {}),
-	};
+	const dispatchWithThread = async (
+		effectiveThreadId: number | undefined,
+	): Promise<SendLocalFileResult> => {
+		const baseOther = buildDeliveryOptions(effectiveThreadId, replyMsgId, caption);
 
-	const sendAsDocument = async (): Promise<SendLocalFileResult> => {
-		const msg = await api.sendDocument(
-			opts.chatId,
-			new InputFile(fullPath, fileName),
-			baseOther as never,
-		);
-		return {
-			ok: true,
-			kind: "document",
-			path: fullPath,
-			fileName,
-			sizeBytes,
-			messageId: msg.message_id,
-		};
-	};
-
-	try {
-		if (kind === "photo") {
-			const msg = await api.sendPhoto(opts.chatId, new InputFile(fullPath, fileName), {
-				...baseOther,
-				...(opts.spoiler ? { has_spoiler: true } : {}),
-			} as never);
-			return { ok: true, kind, path: fullPath, fileName, sizeBytes, messageId: msg.message_id };
-		}
-		if (kind === "animation") {
-			const msg = await api.sendAnimation(opts.chatId, new InputFile(fullPath, fileName), {
-				...baseOther,
-				...(opts.spoiler ? { has_spoiler: true } : {}),
-			} as never);
-			return { ok: true, kind, path: fullPath, fileName, sizeBytes, messageId: msg.message_id };
-		}
-		if (kind === "video") {
-			const msg = await api.sendVideo(opts.chatId, new InputFile(fullPath, fileName), {
-				...baseOther,
-				supports_streaming: true,
-				...(opts.spoiler ? { has_spoiler: true } : {}),
-			} as never);
-			return { ok: true, kind, path: fullPath, fileName, sizeBytes, messageId: msg.message_id };
-		}
-		if (kind === "voice") {
-			const msg = await api.sendVoice(
+		const sendAsDocument = async (): Promise<SendLocalFileResult> => {
+			const msg = await api.sendDocument(
 				opts.chatId,
 				new InputFile(fullPath, fileName),
 				baseOther as never,
 			);
-			return { ok: true, kind, path: fullPath, fileName, sizeBytes, messageId: msg.message_id };
-		}
-		if (kind === "audio") {
-			const msg = await api.sendAudio(opts.chatId, new InputFile(fullPath, fileName), {
-				...baseOther,
-				title: fileName.replace(/\.[^.]+$/, ""),
-			} as never);
-			return { ok: true, kind, path: fullPath, fileName, sizeBytes, messageId: msg.message_id };
-		}
-		return await sendAsDocument();
-	} catch (err) {
-		if (kind === "voice") {
-			try {
-				const msg = await api.sendAudio(
+			return {
+				ok: true,
+				kind: "document",
+				path: fullPath,
+				fileName,
+				sizeBytes,
+				messageId: msg.message_id,
+			};
+		};
+
+		try {
+			if (kind === "photo") {
+				const msg = await api.sendPhoto(opts.chatId, new InputFile(fullPath, fileName), {
+					...baseOther,
+					...(opts.spoiler ? { has_spoiler: true } : {}),
+				} as never);
+				return { ok: true, kind, path: fullPath, fileName, sizeBytes, messageId: msg.message_id };
+			}
+			if (kind === "animation") {
+				const msg = await api.sendAnimation(opts.chatId, new InputFile(fullPath, fileName), {
+					...baseOther,
+					...(opts.spoiler ? { has_spoiler: true } : {}),
+				} as never);
+				return { ok: true, kind, path: fullPath, fileName, sizeBytes, messageId: msg.message_id };
+			}
+			if (kind === "video") {
+				const msg = await api.sendVideo(opts.chatId, new InputFile(fullPath, fileName), {
+					...baseOther,
+					supports_streaming: true,
+					...(opts.spoiler ? { has_spoiler: true } : {}),
+				} as never);
+				return { ok: true, kind, path: fullPath, fileName, sizeBytes, messageId: msg.message_id };
+			}
+			if (kind === "voice") {
+				const msg = await api.sendVoice(
 					opts.chatId,
 					new InputFile(fullPath, fileName),
 					baseOther as never,
 				);
-				return {
-					ok: true,
-					kind: "audio",
-					path: fullPath,
-					fileName,
-					sizeBytes,
-					messageId: msg.message_id,
-				};
-			} catch {
+				return { ok: true, kind, path: fullPath, fileName, sizeBytes, messageId: msg.message_id };
+			}
+			if (kind === "audio") {
+				const msg = await api.sendAudio(opts.chatId, new InputFile(fullPath, fileName), {
+					...baseOther,
+					title: fileName.replace(/\.[^.]+$/, ""),
+				} as never);
+				return { ok: true, kind, path: fullPath, fileName, sizeBytes, messageId: msg.message_id };
+			}
+			return await sendAsDocument();
+		} catch (err) {
+			if (effectiveThreadId !== undefined && isThreadRelatedError(err)) {
+				return await dispatchWithThread(undefined);
+			}
+			if (kind === "voice") {
+				try {
+					const msg = await api.sendAudio(
+						opts.chatId,
+						new InputFile(fullPath, fileName),
+						baseOther as never,
+					);
+					return {
+						ok: true,
+						kind: "audio",
+						path: fullPath,
+						fileName,
+						sizeBytes,
+						messageId: msg.message_id,
+					};
+				} catch {
+					return await sendAsDocument();
+				}
+			}
+			if (kind !== "document" && isMediaFallbackableError(err)) {
 				return await sendAsDocument();
 			}
+			throw err;
 		}
-		if (kind !== "document" && isMediaFallbackableError(err)) {
-			return await sendAsDocument();
-		}
-		throw err;
-	}
+	};
+
+	return dispatchWithThread(threadId);
 }
 
 /** Send 2-10 local files as a single Telegram album / media group. */
@@ -260,62 +324,99 @@ export async function sendMediaGroupToTelegram(
 		throw new Error("sendMediaGroup requires between 2 and 10 files");
 	}
 
-	const resolved = opts.files.map((item) => {
-		const { fullPath, sizeBytes } = resolveFileOnDisk(item.path, opts.cwd, opts.apiRoot);
-		const fileName = basename(fullPath) || "file";
-		const inferred = inferTelegramMediaKind(fullPath, sizeBytes);
-		const rawKind =
-			item.kind && item.kind !== "auto"
-				? item.kind
-				: inferred === "animation"
-					? "video"
-					: inferred === "voice"
-						? "audio"
-						: inferred;
-		return {
-			fullPath,
-			fileName,
-			caption: clipCaption(item.caption),
-			kind: rawKind,
-		};
-	});
+	const resolved = await Promise.all(
+		opts.files.map(async (item) => {
+			const { fullPath, sizeBytes } = await resolveFileOnDiskAsync(
+				item.path,
+				opts.cwd,
+				opts.apiRoot,
+			);
+			const fileName = basename(fullPath) || "file";
+			const inferred = inferTelegramMediaKind(fullPath, sizeBytes);
+			const rawKind =
+				item.kind && item.kind !== "auto"
+					? item.kind
+					: inferred === "animation"
+						? "video"
+						: inferred === "voice"
+							? "audio"
+							: inferred;
+			return {
+				fullPath,
+				fileName,
+				caption: clipCaption(item.caption),
+				kind: rawKind,
+				spoiler: item.spoiler,
+			};
+		}),
+	);
 
 	// Telegram forbids mixing document or audio with photo/video in a media group.
 	const allVisual = resolved.every((r) => r.kind === "photo" || r.kind === "video");
 	const allAudio = resolved.every((r) => r.kind === "audio");
 
-	const media:
+	const buildMediaPayload = ():
 		| InputMediaAudio[]
 		| InputMediaDocument[]
-		| Array<InputMediaPhoto | InputMediaVideo> = allVisual
-		? resolved.map((r): InputMediaPhoto | InputMediaVideo => {
-				const input = new InputFile(r.fullPath, r.fileName);
-				return r.kind === "photo"
-					? { type: "photo", media: input, ...(r.caption ? { caption: r.caption } : {}) }
-					: {
-							type: "video",
-							media: input,
-							supports_streaming: true,
-							...(r.caption ? { caption: r.caption } : {}),
-						};
-			})
-		: allAudio
-			? resolved.map((r): InputMediaAudio => ({
-					type: "audio",
-					media: new InputFile(r.fullPath, r.fileName),
-					...(r.caption ? { caption: r.caption } : {}),
-				}))
-			: resolved.map((r): InputMediaDocument => ({
-					type: "document",
-					media: new InputFile(r.fullPath, r.fileName),
-					...(r.caption ? { caption: r.caption } : {}),
-				}));
+		| Array<InputMediaPhoto | InputMediaVideo> =>
+		allVisual
+			? resolved.map((r): InputMediaPhoto | InputMediaVideo => {
+					const input = new InputFile(r.fullPath, r.fileName);
+					return r.kind === "photo"
+						? {
+								type: "photo",
+								media: input,
+								...(r.caption ? { caption: r.caption } : {}),
+								...(r.spoiler ? { has_spoiler: true } : {}),
+							}
+						: {
+								type: "video",
+								media: input,
+								supports_streaming: true,
+								...(r.caption ? { caption: r.caption } : {}),
+								...(r.spoiler ? { has_spoiler: true } : {}),
+							};
+				})
+			: allAudio
+				? resolved.map((r): InputMediaAudio => ({
+						type: "audio",
+						media: new InputFile(r.fullPath, r.fileName),
+						...(r.caption ? { caption: r.caption } : {}),
+					}))
+				: resolved.map((r): InputMediaDocument => ({
+						type: "document",
+						media: new InputFile(r.fullPath, r.fileName),
+						...(r.caption ? { caption: r.caption } : {}),
+					}));
 
-	await sendChatActionSafe(api, opts.chatId, allVisual ? "upload_photo" : "upload_document", opts.threadId);
-	const sent = await api.sendMediaGroup(opts.chatId, media, {
-		...(opts.threadId !== undefined ? { message_thread_id: opts.threadId } : {}),
-		...(opts.replyMsgId !== undefined ? { reply_parameters: { message_id: opts.replyMsgId } } : {}),
-	});
+	const threadId = normalizePositiveId(opts.threadId);
+	const replyMsgId = normalizePositiveId(opts.replyMsgId);
+
+	void sendChatActionSafe(
+		api,
+		opts.chatId,
+		allVisual ? "upload_photo" : "upload_document",
+		threadId,
+	);
+
+	let sent;
+	try {
+		sent = await api.sendMediaGroup(
+			opts.chatId,
+			buildMediaPayload(),
+			buildDeliveryOptions(threadId, replyMsgId) as never,
+		);
+	} catch (err) {
+		if (threadId !== undefined && isThreadRelatedError(err)) {
+			sent = await api.sendMediaGroup(
+				opts.chatId,
+				buildMediaPayload(),
+				buildDeliveryOptions(undefined, replyMsgId) as never,
+			);
+		} else {
+			throw err;
+		}
+	}
 
 	return {
 		ok: true,

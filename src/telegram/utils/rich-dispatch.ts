@@ -15,18 +15,45 @@ import {
 	stripRichButtons,
 } from "./formatter";
 import {
+	exceedsRichMessageCharLimit,
 	type ExtractedInlineMedia,
 	extractNoCollapseDirective,
-	MAX_RICH_MESSAGE_UTF8_CHARS,
 	prepareRichMessageDispatchPayload,
 } from "./rich-media";
 import { enhanceReplyToRichMarkdown } from "./rich-auto";
 
+interface RawRichApi {
+	sendRichMessage?: (payload: Record<string, unknown>) => Promise<RichMessageResult | undefined>;
+	editMessageText?: (
+		payload: Record<string, unknown>,
+	) => Promise<RichMessageResult | boolean | undefined>;
+	deleteMessage?: (payload: { chat_id: number; message_id: number }) => Promise<unknown>;
+}
+
+type RichMessageResult = Message.TextMessage & { richMediaDelivered?: boolean };
+
+function getRawRichApi(api: Api): RawRichApi | undefined {
+	return (api as unknown as { raw?: RawRichApi }).raw;
+}
+
 const HTML_TAG_RE = /<[^>]+>/g;
 const REPLY_NOT_FOUND_RE =
 	/message to be replied not found|replied_message_not_found|reply_to_message_not_found/i;
+const THREAD_ERROR_RE =
+	/thread not found|not a forum|topic_id_invalid|topic_deleted|message_thread_id|chat is not a forum/i;
 const UNKNOWN_DELIVERY_RE =
-	/\b5\d{2}\b|bad gateway|service unavailable|gateway timeout|timed?\s*out|etimedout|econnreset|socket hang up|network error/i;
+	/\b5\d{2}\b|bad gateway|service unavailable|gateway timeout|timed?\s*out|timeout|etimedout|econnreset|econnrefused|epipe|enotfound|eai_again|enetunreach|ehostunreach|socket hang up|socket closed|connection reset|connection closed|premature close|fetch failed|failed to fetch|network error|und_err_/i;
+const NETWORK_ERR_CODES = new Set([
+	"ETIMEDOUT",
+	"ECONNRESET",
+	"ECONNREFUSED",
+	"EPIPE",
+	"ENOTFOUND",
+	"EAI_AGAIN",
+	"ENETUNREACH",
+	"EHOSTUNREACH",
+	"ABORT_ERR",
+]);
 const RATE_LIMIT_RE = /\b429\b|too many requests|retry_after|retry after/i;
 const FORBIDDEN_RE = /\b403\b|blocked|kicked|deactivated|chat_write_forbidden/i;
 const CHAT_NOT_FOUND_RE = /chat not found|peer_id_invalid/i;
@@ -39,7 +66,7 @@ const BAD_TG_BUTTONS_RE = /<tg-button(?=\s|>)[^>]*>[\s\S]*?<\/tg-button>/gi;
 const RICH_PIPE_SEP_RE = /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/m;
 const RICH_PIPE_ROWS_RE = /(?:^[ \t]*\|.+\|[ \t]*\r?\n){2,}/m;
 const RICH_HTML_TAG_RE =
-	/<(?:details|summary|aside|footer|table|hr|figure|figcaption|tg-time|tg-button-row|tg-button|tg-thinking|tg-spoiler|tg-emoji|tg-collage|tg-slideshow|tg-map|tg-math|tg-math-block|tg-reference|kbd|blockquote|pre|code|u|ins|s|strike|del|mark|sup|sub)[\s/>]/i;
+	/<(?:details|summary|aside|cite|footer|table|hr|figure|figcaption|h[1-6]|ul|ol|img|video|audio|tg-time|tg-button-row|tg-button|tg-thinking|tg-spoiler|tg-emoji|tg-collage|tg-slideshow|tg-map|tg-math|tg-math-block|tg-reference|kbd|blockquote|pre|code|u|ins|s|strike|del|mark|sup|sub)[\s/>]/i;
 const RICH_DISPLAY_DOLLAR_RE = /\$\$[\s\S]+?\$\$/;
 const RICH_DISPLAY_BRACKET_RE = /\\\[[\s\S]+?\\\]/;
 const RICH_INLINE_PAREN_RE = /\\\([\s\S]+?\\\)/;
@@ -72,6 +99,59 @@ const RICH_MEDIA_LINK_RE = /!?\[(?:🎥|🎬|📹|🎵|🎙️|🔊|📄|📎|�
 const RICH_MD_LINK_RE =
 	/!?\[[^\]]+\]\((?:https?:\/\/|\/|tg:\/\/|\.\.?\/)[^\s()]+(?:\([^\s()]*\)[^\s()]*)*\)/;
 const RICH_FOOTNOTE_RE = /\[\^[^\]]+\]/;
+const SHELL_CMD_CANDIDATE_RE =
+	/^[ \t]*(?:[$❯#`]|>>>|[a-z]|(?:Get|Set|New|Remove)-[A-Z]|Invoke-WebRequest|\.?\/)/m;
+
+function normalizePositiveInt(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+function hasNetworkErrCode(err: unknown): boolean {
+	if (!err || typeof err !== "object") return false;
+	const code = (err as { code?: unknown }).code;
+	if (typeof code === "string" && (NETWORK_ERR_CODES.has(code) || code.startsWith("UND_ERR_"))) {
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Classifies errors where the delivery outcome is unknown (429, 5xx, timeouts, transport/network
+ * errors) or terminal (403, chat not found). Per Bot API 10.4 delivery semantics, callers MUST NOT
+ * blind-retry or silently fall back to a second send when this returns true.
+ */
+function isTerminalOrUnknownDeliveryError(err: unknown): boolean {
+	const errMsg = err instanceof Error ? err.message : String(err);
+	const errObj = err && typeof err === "object" ? (err as Record<string, unknown>) : undefined;
+	const errCode = errObj?.error_code;
+	const params = errObj?.parameters as { retry_after?: unknown } | undefined;
+	const hasRetryAfter = typeof params?.retry_after === "number";
+	const nestedErr = errObj?.error;
+	const causeErr = errObj?.cause;
+	const nestedErrMsg =
+		nestedErr instanceof Error ? nestedErr.message : nestedErr ? String(nestedErr) : "";
+	const causeErrMsg =
+		causeErr instanceof Error ? causeErr.message : causeErr ? String(causeErr) : "";
+	const isUnknownDeliveryError =
+		(typeof errCode === "number" && errCode >= 500 && errCode < 600) ||
+		(err instanceof Error &&
+			(err.name === "TimeoutError" || err.name === "AbortError" || err.name === "HttpError")) ||
+		hasNetworkErrCode(err) ||
+		hasNetworkErrCode(nestedErr) ||
+		hasNetworkErrCode(causeErr) ||
+		UNKNOWN_DELIVERY_RE.test(errMsg) ||
+		(nestedErrMsg.length > 0 && UNKNOWN_DELIVERY_RE.test(nestedErrMsg)) ||
+		(causeErrMsg.length > 0 && UNKNOWN_DELIVERY_RE.test(causeErrMsg));
+	return (
+		errCode === 429 ||
+		errCode === 403 ||
+		hasRetryAfter ||
+		isUnknownDeliveryError ||
+		RATE_LIMIT_RE.test(errMsg) ||
+		FORBIDDEN_RE.test(errMsg) ||
+		CHAT_NOT_FOUND_RE.test(errMsg)
+	);
+}
 
 export function htmlToPlainText(html: string): string {
 	return html
@@ -115,7 +195,16 @@ export async function sendHtml(
 			return lastMsg;
 		}
 	}
-	const { draft_id: rawDraftId, ...cleanOther } = other ?? {};
+	const {
+		draft_id: rawDraftId,
+		rich_message: _ignoredRichMessage,
+		message_thread_id: rawThreadId,
+		...cleanOther
+	} = other ?? {};
+	const validThreadId = normalizePositiveInt(rawThreadId);
+	if (validThreadId !== undefined) {
+		cleanOther.message_thread_id = validThreadId;
+	}
 	const replyParamsObj = cleanOther.reply_parameters as Record<string, unknown> | undefined;
 	const hasReplyQuote = Boolean(
 		replyParamsObj &&
@@ -173,6 +262,15 @@ export async function sendHtml(
 
 		if (
 			err instanceof Error &&
+			THREAD_ERROR_RE.test(err.message) &&
+			"message_thread_id" in effectiveOther
+		) {
+			const { message_thread_id: _, ...rest } = other ?? {};
+			return sendHtml(api, chatId, safeHtml, rest);
+		}
+
+		if (
+			err instanceof Error &&
 			REPLY_NOT_FOUND_RE.test(err.message) &&
 			other &&
 			"reply_parameters" in other
@@ -224,102 +322,109 @@ export async function sendHtml(
  */
 export function shouldUseRichMessage(rawText: string): boolean {
 	if (!rawText) return false;
-	const { text: strippedDirectiveText, noCollapse } = extractNoCollapseDirective(rawText);
-	if (noCollapse && strippedDirectiveText.trim().length > 0) return true;
-	const text = strippedDirectiveText.trim();
+	let candidate = rawText;
+	if (rawText.includes("[") || rawText.includes("<")) {
+		const { text: strippedDirectiveText, noCollapse } = extractNoCollapseDirective(rawText);
+		if (noCollapse && strippedDirectiveText.trim().length > 0) return true;
+		candidate = strippedDirectiveText;
+	}
+	const text = candidate.trim();
 	if (!text) return false;
 
-	const hasPipe = text.includes("|");
-	const hasLt = text.includes("<");
-	const hasDollar = text.includes("$");
-	const hasBackslash = text.includes("\\");
-	const hasBacktick = text.includes("`");
-	const hasTilde = text.includes("~");
-	const hasHash = text.includes("#");
-	const hasGt = text.includes(">");
-	const hasStar = text.includes("*");
-	const hasUnder = text.includes("_");
-	const hasPlus = text.includes("+");
-	const hasEq = text.includes("=");
-	const hasBracket = text.includes("[");
-
-	// 1. Pipe tables (separator row or 2+ consecutive pipe-delimited rows)
-	if (hasPipe && (RICH_PIPE_SEP_RE.test(text) || RICH_PIPE_ROWS_RE.test(text))) {
+	// Lazy checks ordered by common markdown/rich-block hit rate (avoid scanning all 13 markers upfront)
+	if (text.includes("`") && (RICH_FENCE_BT_RE.test(text) || RICH_INLINE_CODE_RE.test(text))) {
 		return true;
 	}
 
-	// 2. Explicit rich HTML/Telegram tags
-	if (hasLt && RICH_HTML_TAG_RE.test(text)) {
+	if (text.includes("<") && (RICH_HTML_TAG_RE.test(text) || RICH_CALLOUT_TAG_RE.test(text))) {
 		return true;
 	}
 
-	// 2b. Standalone shell command lines (e.g. sudo pacman -S ..., docker run ..., systemctl ...)
-	if (isStandaloneShellCommand(text)) {
+	if (text.includes("*")) {
+		if (
+			text.includes("**") &&
+			(RICH_BOLD_STAR_RE.test(text) || RICH_BOLD_ITALIC_STAR_RE.test(text))
+		) {
+			return true;
+		}
+		if (RICH_ITALIC_STAR_RE.test(text)) {
+			return true;
+		}
+	}
+
+	if (text.includes("#") && RICH_ATX_HEADING_RE.test(text)) {
 		return true;
 	}
 
-	// 3. Display & Inline LaTeX Math
 	if (
-		(hasDollar && (RICH_DISPLAY_DOLLAR_RE.test(text) || RICH_INLINE_MATH_RE.test(text))) ||
-		(hasBackslash && (RICH_DISPLAY_BRACKET_RE.test(text) || RICH_INLINE_PAREN_RE.test(text)))
+		text.includes("|") &&
+		(RICH_PIPE_SEP_RE.test(text) ||
+			RICH_PIPE_ROWS_RE.test(text) ||
+			(text.includes("||") && RICH_SPOILER_RE.test(text)))
 	) {
 		return true;
 	}
 
-	// 4. Fenced code blocks (``` or ~~~) and inline code (`...`)
+	if (text.includes(">") && RICH_BLOCKQUOTE_RE.test(text)) {
+		return true;
+	}
+
 	if (
-		(hasBacktick && (RICH_FENCE_BT_RE.test(text) || RICH_INLINE_CODE_RE.test(text))) ||
-		(hasTilde && RICH_FENCE_TILDE_RE.test(text))
+		text.includes("[") &&
+		(RICH_MD_LINK_RE.test(text) ||
+			RICH_MEDIA_LINK_RE.test(text) ||
+			RICH_FOOTNOTE_RE.test(text) ||
+			RICH_GH_ALERT_RE.test(text) ||
+			RICH_TASK_LIST_RE.test(text))
 	) {
 		return true;
 	}
 
-	// 5. ATX Headings (# to ######) & Horizontal Rules (---, ***, ___)
-	if ((hasHash && RICH_ATX_HEADING_RE.test(text)) || RICH_HR_RE.test(text)) {
+	if (text.includes("_")) {
+		if (
+			text.includes("__") &&
+			(RICH_BOLD_UNDER_RE.test(text) || RICH_BOLD_ITALIC_UNDER_RE.test(text))
+		) {
+			return true;
+		}
+		if (RICH_ITALIC_UNDER_RE.test(text)) {
+			return true;
+		}
+	}
+
+	if (text.includes("~~") && (RICH_FENCE_TILDE_RE.test(text) || RICH_STRIKE_RE.test(text))) {
 		return true;
 	}
 
-	// 6. Blockquotes (> , **> ) & GitHub Alerts & Callout tags
 	if (
-		(hasGt && RICH_BLOCKQUOTE_RE.test(text)) ||
-		(hasBracket && RICH_GH_ALERT_RE.test(text)) ||
-		(hasLt && RICH_CALLOUT_TAG_RE.test(text))
+		text.includes("$") &&
+		((text.includes("$$") && RICH_DISPLAY_DOLLAR_RE.test(text)) || RICH_INLINE_MATH_RE.test(text))
 	) {
 		return true;
 	}
 
-	// 7. Task lists, unordered lists, and ordered lists
-	if (
-		(hasBracket && RICH_TASK_LIST_RE.test(text)) ||
-		RICH_UL_RE.test(text) ||
-		RICH_OL_RE.test(text)
-	) {
+	if (text.includes("\\") && (RICH_DISPLAY_BRACKET_RE.test(text) || RICH_INLINE_PAREN_RE.test(text))) {
 		return true;
 	}
 
-	// 8. Inline Markdown formatting
-	if (
-		(hasStar &&
-			(RICH_BOLD_ITALIC_STAR_RE.test(text) ||
-				RICH_BOLD_STAR_RE.test(text) ||
-				RICH_ITALIC_STAR_RE.test(text))) ||
-		(hasUnder &&
-			(RICH_BOLD_ITALIC_UNDER_RE.test(text) ||
-				RICH_BOLD_UNDER_RE.test(text) ||
-				RICH_ITALIC_UNDER_RE.test(text))) ||
-		(hasTilde && RICH_STRIKE_RE.test(text)) ||
-		(hasPipe && RICH_SPOILER_RE.test(text)) ||
-		(hasPlus && RICH_UNDERLINE_RE.test(text)) ||
-		(hasEq && RICH_HIGHLIGHT_RE.test(text))
-	) {
+	if (text.includes("++") && RICH_UNDERLINE_RE.test(text)) {
 		return true;
 	}
 
-	// 9. Markdown links [text](url), inline media ![...](url), and Footnotes [^1]
-	if (
-		hasBracket &&
-		(RICH_MEDIA_LINK_RE.test(text) || RICH_MD_LINK_RE.test(text) || RICH_FOOTNOTE_RE.test(text))
-	) {
+	if (text.includes("==") && RICH_HIGHLIGHT_RE.test(text)) {
+		return true;
+	}
+
+	if (RICH_UL_RE.test(text) || RICH_OL_RE.test(text)) {
+		return true;
+	}
+
+	if ((text.includes("-") || text.includes("*") || text.includes("_")) && RICH_HR_RE.test(text)) {
+		return true;
+	}
+
+	// Standalone shell command check last (avoids FFI overhead on rich markdown, >600 chars, or capitalized/RTL prose)
+	if (text.length <= 600 && SHELL_CMD_CANDIDATE_RE.test(text) && isStandaloneShellCommand(text)) {
 		return true;
 	}
 
@@ -385,6 +490,7 @@ export async function sendRichMessage(
 		isAdmin?: boolean;
 		allowedRoots?: readonly string[];
 		autoRich?: boolean;
+		strictMediaPreflight?: boolean;
 	},
 ): Promise<Message.TextMessage | undefined> {
 	if (!api) return undefined;
@@ -401,10 +507,25 @@ export async function sendRichMessage(
 		Array.isArray(options?.quoteRichTexts) && options.quoteRichTexts.length > 0
 			? options.quoteRichTexts
 			: undefined;
+	const validReplyMsgId = normalizePositiveInt(options?.replyMsgId);
+	const {
+		draft_id: otherDraftId,
+		text: _ignoredText,
+		parse_mode: _ignoredParseMode,
+		entities: _ignoredEntities,
+		rich_message: _ignoredRichMessage,
+		message_thread_id: otherThreadId,
+		...otherWithoutDraft
+	} = options?.other ?? {};
+	const validThreadId =
+		normalizePositiveInt(options?.threadId) ?? normalizePositiveInt(otherThreadId);
 
 	const buildReplyParams = (includeQuote = true) => {
-		if (!options?.replyMsgId) return undefined;
-		const params: Record<string, unknown> = { message_id: options.replyMsgId };
+		if (!validReplyMsgId) return undefined;
+		const params: Record<string, unknown> = {
+			message_id: validReplyMsgId,
+			allow_sending_without_reply: true,
+		};
 		if (includeQuote) {
 			if (normalizedQuote) params.quote = normalizedQuote;
 			if (validQuoteRichTexts) params.quote_rich_texts = validQuoteRichTexts;
@@ -413,11 +534,16 @@ export async function sendRichMessage(
 	};
 
 	const replyParams = buildReplyParams(true);
+	const otherReplyParams = otherWithoutDraft.reply_parameters as Record<string, unknown> | undefined;
+	const effectiveReplyParams = replyParams ?? otherReplyParams;
 	const hasReplyQuote = Boolean(
-		replyParams && ("quote" in replyParams || "quote_rich_texts" in replyParams),
+		effectiveReplyParams &&
+			((typeof effectiveReplyParams.quote === "string" &&
+				effectiveReplyParams.quote.trim().length > 0) ||
+				(Array.isArray(effectiveReplyParams.quote_rich_texts) &&
+					effectiveReplyParams.quote_rich_texts.length > 0)),
 	);
 
-	const { draft_id: otherDraftId, ...otherWithoutDraft } = options?.other ?? {};
 	const consumedDraft =
 		chatId > 0 && options?.draftId === undefined ? consumeTurnDraftId(chatId) : {};
 	const rawActiveDraftId =
@@ -443,9 +569,10 @@ export async function sendRichMessage(
 	let cachedEffectiveOther: Record<string, unknown> | undefined | null = null;
 	const getEffectiveOther = (): Record<string, unknown> | undefined => {
 		if (cachedEffectiveOther !== null) return cachedEffectiveOther;
-		const autoInlineRows = !options?.other?.reply_markup
-			? extractRichAndCopyButtonsAsInlineKeyboard(safeRaw, isFa)
-			: [];
+		const autoInlineRows =
+			!options?.isRetry && !otherWithoutDraft.reply_markup
+				? extractRichAndCopyButtonsAsInlineKeyboard(safeRaw, isFa)
+				: [];
 		cachedEffectiveOther =
 			autoInlineRows.length > 0
 				? {
@@ -456,8 +583,9 @@ export async function sendRichMessage(
 		return cachedEffectiveOther;
 	};
 
+	const rawApi = getRawRichApi(api);
 	let debugRichMarkdown = safeRaw;
-	if (useRich && typeof (api as any).raw?.sendRichMessage === "function") {
+	if (useRich && typeof rawApi?.sendRichMessage === "function") {
 		try {
 			const {
 				richMarkdown,
@@ -466,6 +594,7 @@ export async function sendRichMessage(
 				richMediaOnly,
 				docMediaItems,
 				hasRichButtons,
+				mediaPreflight,
 			} = prepareRichMessageDispatchPayload(safeRaw, {
 				noCollapse: effectiveNoCollapse,
 				minCollapseLength: options?.minCollapseLength,
@@ -477,20 +606,36 @@ export async function sendRichMessage(
 				allowedRoots: options?.allowedRoots,
 			});
 			debugRichMarkdown = richMarkdown;
-			const richOther = hasRichButtons ? { ...baseOther } : getEffectiveOther();
-			if (finalRichMarkdown.length <= MAX_RICH_MESSAGE_UTF8_CHARS) {
+			if (!mediaPreflight.ok) {
+				const msg = `[sendRichMessage] Media binding preflight failed: ${mediaPreflight.error}`;
+				console.error(msg);
+				if (options?.strictMediaPreflight) {
+					throw new Error(msg);
+				}
+			} else if (!exceedsRichMessageCharLimit(finalRichMarkdown)) {
+				let richOther: Record<string, unknown> | undefined;
+				if (hasRichButtons) {
+					if (baseOther && "reply_markup" in baseOther) {
+						const { reply_markup: _dupMarkup, ...withoutMarkup } = baseOther;
+						richOther = withoutMarkup;
+					} else {
+						richOther = baseOther;
+					}
+				} else {
+					richOther = getEffectiveOther();
+				}
 				const payload: Record<string, unknown> = {
+					...richOther,
 					chat_id: chatId,
 					rich_message: richMessagePayload,
 					...(replyParams ? { reply_parameters: replyParams } : {}),
-					...(options?.threadId !== undefined ? { message_thread_id: options.threadId } : {}),
-					...richOther,
+					...(validThreadId !== undefined ? { message_thread_id: validThreadId } : {}),
 				};
-				const res = await (api as any).raw.sendRichMessage(payload);
+				const res = await rawApi.sendRichMessage(payload);
 				if (res?.message_id) {
 					recordSentRichMessageText(chatId, res.message_id, safeRaw);
 					if (richMediaOnly.length > 0) {
-						(res as any).richMediaDelivered = true;
+						res.richMediaDelivered = true;
 					}
 					for (const doc of docMediaItems) {
 						try {
@@ -501,45 +646,30 @@ export async function sendRichMessage(
 									: new InputFile(rawDoc);
 							await api.sendDocument(chatId, docInput, {
 								caption: doc.media.caption || doc.media.fileName,
-								reply_parameters: { message_id: res.message_id },
-								message_thread_id: options?.threadId,
+								reply_parameters: {
+									message_id: res.message_id,
+									allow_sending_without_reply: true,
+								},
+								...(validThreadId !== undefined ? { message_thread_id: validThreadId } : {}),
 							});
 						} catch (docErr) {
 							console.error("[sendRichMessage] Error delivering document attachment:", docErr);
 						}
 					}
-					return res as Message.TextMessage;
+					return res;
 				}
 			}
 		} catch (err) {
+			if (options?.strictMediaPreflight && err instanceof Error && err.message.startsWith("[sendRichMessage] Media binding preflight failed:")) {
+				throw err;
+			}
 			console.error("[sendRichMessage] Error dispatching rich message:", err);
+			if (isTerminalOrUnknownDeliveryError(err)) {
+				throw err;
+			}
 			const errMsg = err instanceof Error ? err.message : String(err);
 			const errCode =
 				err && typeof err === "object" ? (err as { error_code?: unknown }).error_code : undefined;
-			const hasRetryAfter =
-				err &&
-				typeof err === "object" &&
-				typeof (err as { parameters?: { retry_after?: unknown } }).parameters?.retry_after ===
-					"number";
-			const nestedErr =
-				err && typeof err === "object" ? (err as { error?: unknown }).error : undefined;
-			const nestedErrMsg = nestedErr instanceof Error ? nestedErr.message : nestedErr ? String(nestedErr) : "";
-			const isUnknownDeliveryError =
-				(typeof errCode === "number" && errCode >= 500 && errCode < 600) ||
-				(err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
-				UNKNOWN_DELIVERY_RE.test(errMsg) ||
-				(nestedErrMsg.length > 0 && UNKNOWN_DELIVERY_RE.test(nestedErrMsg));
-			const isTerminalOrRateLimitError =
-				errCode === 429 ||
-				errCode === 403 ||
-				hasRetryAfter ||
-				isUnknownDeliveryError ||
-				RATE_LIMIT_RE.test(errMsg) ||
-				FORBIDDEN_RE.test(errMsg) ||
-				CHAT_NOT_FOUND_RE.test(errMsg);
-			if (isTerminalOrRateLimitError) {
-				throw err;
-			}
 			if (err instanceof Error && err.message.includes("BUTTON_")) {
 				const badBtns = debugRichMarkdown.match(BAD_TG_BUTTONS_RE);
 				console.error(
@@ -556,10 +686,23 @@ export async function sendRichMessage(
 			}
 			if (
 				err instanceof Error &&
-				REPLY_NOT_FOUND_RE.test(err.message) &&
-				options?.replyMsgId
+				THREAD_ERROR_RE.test(err.message) &&
+				validThreadId !== undefined
 			) {
-				const { replyMsgId: _, quote: _q, quoteRichTexts: _qr, ...restOpts } = options;
+				const { threadId: _t, other: origOther, ...restOpts } = options ?? {};
+				const { message_thread_id: _mt, ...restOther } = origOther ?? {};
+				return sendRichMessage(api, chatId, rawText, {
+					...restOpts,
+					other: Object.keys(restOther).length > 0 ? restOther : undefined,
+					draftId: rawActiveDraftId,
+				});
+			}
+			if (
+				err instanceof Error &&
+				REPLY_NOT_FOUND_RE.test(err.message) &&
+				validReplyMsgId !== undefined
+			) {
+				const { replyMsgId: _, quote: _q, quoteRichTexts: _qr, ...restOpts } = options ?? {};
 				return sendRichMessage(api, chatId, rawText, {
 					...restOpts,
 					draftId: rawActiveDraftId,
@@ -595,6 +738,9 @@ export async function sendRichMessage(
 					const retried = await sendRichMessage(api, chatId, sanitizedRaw, retryOpts);
 					if (retried) return retried;
 				} catch (retryErr) {
+					if (isTerminalOrUnknownDeliveryError(retryErr)) {
+						throw retryErr;
+					}
 					console.error("[sendRichMessage] Shielded retry also failed:", retryErr);
 				}
 			}
@@ -610,18 +756,18 @@ export async function sendRichMessage(
 	const fallbackOther = getEffectiveOther();
 	try {
 		return await sendHtml(api, chatId, formattedHtml, {
-			...(replyParams ? { reply_parameters: replyParams } : {}),
-			...(options?.threadId !== undefined ? { message_thread_id: options.threadId } : {}),
 			...fallbackOther,
+			...(replyParams ? { reply_parameters: replyParams } : {}),
+			...(validThreadId !== undefined ? { message_thread_id: validThreadId } : {}),
 			...fallbackDraftOpt,
 		});
 	} catch (err) {
 		if (err instanceof Error && QUOTE_ERROR_RE.test(err.message) && hasReplyQuote) {
 			const fallbackReplyParams = buildReplyParams(false);
 			return sendHtml(api, chatId, formattedHtml, {
-				...(fallbackReplyParams ? { reply_parameters: fallbackReplyParams } : {}),
-				...(options?.threadId !== undefined ? { message_thread_id: options.threadId } : {}),
 				...fallbackOther,
+				...(fallbackReplyParams ? { reply_parameters: fallbackReplyParams } : {}),
+				...(validThreadId !== undefined ? { message_thread_id: validThreadId } : {}),
 				...fallbackDraftOpt,
 			});
 		}
@@ -652,6 +798,7 @@ export async function editRichMessage(
 		senderId?: number;
 		isAdmin?: boolean;
 		allowedRoots?: readonly string[];
+		strictMediaPreflight?: boolean;
 	},
 ): Promise<Message | boolean | undefined> {
 	if (!api) return undefined;
@@ -665,7 +812,21 @@ export async function editRichMessage(
 		(options?.media && options.media.length > 0) ||
 		!options?.preferQuotableHtml ||
 		shouldUseRichMessage(safeRaw);
-	const passedMarkup = options?.other?.reply_markup as { inline_keyboard?: unknown[] } | undefined;
+	const {
+		text: _ignoredText,
+		parse_mode: _ignoredParseMode,
+		entities: _ignoredEntities,
+		rich_message: _ignoredRichMessage,
+		draft_id: _ignoredDraftId,
+		reply_parameters: _ignoredReplyParams,
+		message_thread_id: otherThreadId,
+		...sanitizedEditOther
+	} = options?.other ?? {};
+	const validThreadId =
+		normalizePositiveInt(options?.threadId) ?? normalizePositiveInt(otherThreadId);
+	const baseEditOther =
+		Object.keys(sanitizedEditOther).length > 0 ? sanitizedEditOther : undefined;
+	const passedMarkup = sanitizedEditOther.reply_markup as { inline_keyboard?: unknown[] } | undefined;
 	const isExplicitEmptyMarkup =
 		passedMarkup !== undefined &&
 		Array.isArray(passedMarkup.inline_keyboard) &&
@@ -682,18 +843,19 @@ export async function editRichMessage(
 		cachedEffectiveOther =
 			autoInlineRows.length > 0
 				? {
-						...options?.other,
+						...baseEditOther,
 						reply_markup: { inline_keyboard: autoInlineRows },
 					}
 				: isExplicitEmptyMarkup
 					? {
-							...options?.other,
+							...baseEditOther,
 							reply_markup: { inline_keyboard: [] },
 						}
-					: options?.other;
+					: baseEditOther;
 		return cachedEffectiveOther;
 	};
-	const rawEditFn = (api as any).raw?.editMessageText;
+	const rawApi = getRawRichApi(api);
+	const rawEditFn = rawApi?.editMessageText;
 	let debugEditRichMarkdown = safeRaw;
 
 	if (useRich && typeof rawEditFn === "function") {
@@ -702,9 +864,10 @@ export async function editRichMessage(
 				richMarkdown,
 				richMessagePayload,
 				finalRichMarkdown,
-				combinedMedia,
+				richMediaOnly,
 				docMediaItems,
 				hasRichButtons,
+				mediaPreflight,
 			} = prepareRichMessageDispatchPayload(safeRaw, {
 				noCollapse: effectiveNoCollapse,
 				minCollapseLength: options?.minCollapseLength,
@@ -716,24 +879,31 @@ export async function editRichMessage(
 				allowedRoots: options?.allowedRoots,
 			});
 			debugEditRichMarkdown = richMarkdown;
-			const richOther = hasRichButtons
-				? {
-						...options?.other,
-						reply_markup: { inline_keyboard: [] },
-					}
-				: getEffectiveOther();
-			if (finalRichMarkdown.length <= MAX_RICH_MESSAGE_UTF8_CHARS) {
+			if (!mediaPreflight.ok) {
+				const msg = `[editRichMessage] Media binding preflight failed: ${mediaPreflight.error}`;
+				console.error(msg);
+				if (options?.strictMediaPreflight) {
+					throw new Error(msg);
+				}
+			} else if (!exceedsRichMessageCharLimit(finalRichMarkdown)) {
+				const richOther = hasRichButtons
+					? {
+							...baseEditOther,
+							reply_markup: { inline_keyboard: [] },
+						}
+					: getEffectiveOther();
+				// Bot API 10.4 editMessageText: `text` and `rich_message` are strictly mutually exclusive
 				const payload: Record<string, unknown> = {
+					...richOther,
 					chat_id: chatId,
 					message_id: messageId,
 					rich_message: richMessagePayload,
-					...richOther,
 				};
 				const res = await rawEditFn(payload);
 				if (res) {
 					recordSentRichMessageText(chatId, messageId, safeRaw);
-					if (combinedMedia.length > 0 && typeof res === "object") {
-						(res as any).richMediaDelivered = true;
+					if (richMediaOnly.length > 0 && typeof res === "object") {
+						res.richMediaDelivered = true;
 					}
 					for (const doc of docMediaItems) {
 						try {
@@ -744,17 +914,23 @@ export async function editRichMessage(
 									: new InputFile(rawDoc);
 							await api.sendDocument(chatId, docInput, {
 								caption: doc.media.caption || doc.media.fileName,
-								reply_parameters: { message_id: messageId },
-								message_thread_id: options?.threadId,
+								reply_parameters: {
+									message_id: messageId,
+									allow_sending_without_reply: true,
+								},
+								...(validThreadId !== undefined ? { message_thread_id: validThreadId } : {}),
 							});
 						} catch (docErr) {
 							console.error("[editRichMessage] Error delivering document attachment:", docErr);
 						}
 					}
-					return res as Message;
+					return res;
 				}
 			}
 		} catch (err) {
+			if (options?.strictMediaPreflight && err instanceof Error && err.message.startsWith("[editRichMessage] Media binding preflight failed:")) {
+				throw err;
+			}
 			console.error("[editRichMessage] Error dispatching rich message:", err);
 			if (err instanceof Error && err.message.includes("BUTTON_")) {
 				const badBtns = debugEditRichMarkdown.match(BAD_TG_BUTTONS_RE);
@@ -767,30 +943,7 @@ export async function editRichMessage(
 			if (errMsg.includes("not modified") || errMsg.includes("message to edit not found")) {
 				return undefined;
 			}
-			const errCode =
-				err && typeof err === "object" ? (err as { error_code?: unknown }).error_code : undefined;
-			const hasRetryAfter =
-				err &&
-				typeof err === "object" &&
-				typeof (err as { parameters?: { retry_after?: unknown } }).parameters?.retry_after ===
-					"number";
-			const nestedErr =
-				err && typeof err === "object" ? (err as { error?: unknown }).error : undefined;
-			const nestedErrMsg = nestedErr instanceof Error ? nestedErr.message : nestedErr ? String(nestedErr) : "";
-			const isUnknownDeliveryError =
-				(typeof errCode === "number" && errCode >= 500 && errCode < 600) ||
-				(err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
-				UNKNOWN_DELIVERY_RE.test(errMsg) ||
-				(nestedErrMsg.length > 0 && UNKNOWN_DELIVERY_RE.test(nestedErrMsg));
-			const isTerminalOrRateLimitError =
-				errCode === 429 ||
-				errCode === 403 ||
-				hasRetryAfter ||
-				isUnknownDeliveryError ||
-				RATE_LIMIT_RE.test(errMsg) ||
-				FORBIDDEN_RE.test(errMsg) ||
-				CHAT_NOT_FOUND_RE.test(errMsg);
-			if (isTerminalOrRateLimitError) {
+			if (isTerminalOrUnknownDeliveryError(err)) {
 				throw err;
 			}
 			if (
@@ -799,12 +952,14 @@ export async function editRichMessage(
 				chatId < 0
 			) {
 				// TDLib RichMessage in group chats cannot be edited; delete old status card and send fresh RichMessage!
-				await (api as any).raw
+				await rawApi
 					?.deleteMessage?.({ chat_id: chatId, message_id: messageId })
 					.catch(() => {});
 				return await sendRichMessage(api, chatId, rawText, options);
 			}
 
+			const errCode =
+				err && typeof err === "object" ? (err as { error_code?: unknown }).error_code : undefined;
 			const isButtonError =
 				errMsg.includes("BUTTON_URL_INVALID") ||
 				errMsg.includes("BUTTON_COPY_TEXT_INVALID") ||
@@ -820,8 +975,8 @@ export async function editRichMessage(
 						: stripMarkdownLinkUrls(safeRaw);
 					const sanitizedRaw = sanitizeUnclosedRichTags(strippedBase);
 					const retryOther = isButtonError
-						? { ...options?.other, reply_markup: { inline_keyboard: [] } }
-						: options?.other;
+						? { ...baseEditOther, reply_markup: { inline_keyboard: [] } }
+						: baseEditOther;
 					const retryOpts = {
 						...options,
 						other: retryOther,
@@ -830,6 +985,9 @@ export async function editRichMessage(
 					};
 					return await editRichMessage(api, chatId, messageId, sanitizedRaw, retryOpts);
 				} catch (retryErr) {
+					if (isTerminalOrUnknownDeliveryError(retryErr)) {
+						throw retryErr;
+					}
 					console.error("[editRichMessage] Shielded retry also failed:", retryErr);
 				}
 			}
@@ -842,7 +1000,11 @@ export async function editRichMessage(
 		noCollapse: effectiveNoCollapse,
 		isFa,
 	});
-	return editHtml(api, chatId, messageId, formattedHtml, getEffectiveOther());
+	const htmlFallbackOther =
+		validThreadId !== undefined
+			? { ...getEffectiveOther(), message_thread_id: validThreadId }
+			: getEffectiveOther();
+	return editHtml(api, chatId, messageId, formattedHtml, htmlFallbackOther);
 }
 
 /** Edit a message to Telegram HTML with fallback to plain. */
@@ -858,8 +1020,17 @@ export async function editHtml(
 		repairedHtml.length > 4096 ? splitTelegramHtml(repairedHtml, 4096) : [repairedHtml];
 	const safeHtml = chunks[0] ?? repairedHtml.slice(0, adjustSurrogateBoundary(repairedHtml, 4096));
 	const remainingChunks = chunks.slice(1);
-	const { reply_markup, ...otherWithoutMarkup } = other ?? {};
-	const editOther: Record<string, any> = {
+	const {
+		reply_markup,
+		rich_message: _ignoredRichMessage,
+		text: _ignoredText,
+		draft_id: _ignoredDraftId,
+		reply_parameters: _ignoredReplyParams,
+		message_thread_id: rawThreadId,
+		...otherWithoutMarkup
+	} = other ?? {};
+	const validThreadId = normalizePositiveInt(rawThreadId);
+	const editOther: Record<string, unknown> = {
 		link_preview_options: { is_disabled: true },
 		...otherWithoutMarkup,
 		...(remainingChunks.length === 0 && reply_markup !== undefined && reply_markup !== null
@@ -874,6 +1045,7 @@ export async function editHtml(
 			const isLast = i === remainingChunks.length - 1;
 			const followOpts: Record<string, unknown> = {
 				draft_id: 0,
+				...(validThreadId !== undefined ? { message_thread_id: validThreadId } : {}),
 				...(isLast && reply_markup !== undefined ? { reply_markup } : {}),
 			};
 			const chunk = remainingChunks[i];

@@ -1,6 +1,6 @@
 export type TurnToken = symbol;
 
-export type AbortReason = "timeout" | "stop" | "user_stop" | "superseded" | "error";
+export type AbortReason = "timeout" | "stop" | "user_stop" | "user_steer" | "superseded" | "error";
 
 export interface ActiveTurnStopper {
 	stop: () => void;
@@ -30,48 +30,87 @@ export interface AbortedTurnArtifacts {
 	timestamp: number;
 }
 
-const activeTurns = new Map<string, ActiveTurn>();
-const lastAbortReasons = new Map<string, AbortReason>();
-const abortedTurnArtifacts = new Map<string, AbortedTurnArtifacts>();
-
-function stashAbortedArtifacts(key: string, turn: ActiveTurn): void {
-	if (turn.sentMessageIds.size === 0 && turn.activeDraftId === undefined) return;
-	if (abortedTurnArtifacts.size >= 500) {
-		const first = abortedTurnArtifacts.keys().next().value;
-		if (first !== undefined) abortedTurnArtifacts.delete(first);
-	}
-	const existing = abortedTurnArtifacts.get(key);
-	const mergedIds = new Set<number>([
-		...(existing?.messageIds ?? []),
-		...Array.from(turn.sentMessageIds),
-	]);
-	abortedTurnArtifacts.set(key, {
-		messageIds: Array.from(mergedIds),
-		draftId: turn.activeDraftId ?? existing?.draftId,
-		draftWasSent: Boolean(turn.draftWasSent || existing?.draftWasSent),
-		threadId: turn.threadId ?? existing?.threadId,
-		timestamp: Date.now(),
-	});
-}
 export interface ChatAbortEpochRecord {
 	timestampMs: number;
 	userId?: number;
 }
 
+const MAX_ABORTED_ARTIFACTS = 500;
+const MAX_ABORT_EPOCHS = 5000;
+const MAX_ABORT_REASONS = 1000;
+const ABORTED_ARTIFACT_TTL_MS = 10 * 60_000;
+const DRAFT_EXPIRY_MS = 35_000;
+const MAX_DELETE_MESSAGES_BATCH = 100;
+
+const activeTurns = new Map<string, ActiveTurn>();
+const lastAbortReasons = new Map<string, AbortReason>();
+const abortedTurnArtifacts = new Map<string, AbortedTurnArtifacts>();
 const chatAbortEpochs = new Map<string, ChatAbortEpochRecord | number>();
 
-export function setChatAbortEpoch(chatId: number, timestampMs: number, userId?: number): void {
-	if (chatAbortEpochs.size >= 5000) {
-		const firstKey = chatAbortEpochs.keys().next().value;
-		if (firstKey !== undefined) {
-			chatAbortEpochs.delete(firstKey);
+function getTurnKey(chatId: number, userId?: number): string {
+	if (chatId < 0 && userId !== undefined) {
+		return `${chatId}:${userId}`;
+	}
+	return String(chatId);
+}
+
+function setBoundedLru<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+	if (map.has(key)) {
+		map.delete(key);
+	} else if (map.size >= maxSize) {
+		const oldest = map.keys().next().value;
+		if (oldest !== undefined) map.delete(oldest);
+	}
+	map.set(key, value);
+}
+
+function pruneExpiredAbortedArtifacts(now: number): void {
+	if (abortedTurnArtifacts.size === 0) return;
+	for (const [key, artifact] of abortedTurnArtifacts) {
+		if (now - artifact.timestamp > ABORTED_ARTIFACT_TTL_MS) {
+			abortedTurnArtifacts.delete(key);
 		}
 	}
+}
+
+function stashAbortedArtifacts(key: string, turn: ActiveTurn): void {
+	if (turn.sentMessageIds.size === 0 && turn.activeDraftId === undefined) return;
+	const now = Date.now();
+	const existing = abortedTurnArtifacts.get(key);
+	const isExistingFresh =
+		existing !== undefined && now - existing.timestamp <= ABORTED_ARTIFACT_TTL_MS;
+	const existingDraftFresh =
+		isExistingFresh && existing.draftWasSent && now - existing.timestamp <= DRAFT_EXPIRY_MS;
+
+	const mergedIds = new Set<number>(isExistingFresh ? existing.messageIds : undefined);
+	for (const id of turn.sentMessageIds) {
+		mergedIds.add(id);
+	}
+
+	if (!isExistingFresh && abortedTurnArtifacts.size >= MAX_ABORTED_ARTIFACTS) {
+		pruneExpiredAbortedArtifacts(now);
+	}
+
+	setBoundedLru(
+		abortedTurnArtifacts,
+		key,
+		{
+			messageIds: Array.from(mergedIds),
+			draftId: turn.activeDraftId ?? (existingDraftFresh ? existing?.draftId : undefined),
+			draftWasSent: Boolean(turn.draftWasSent || existingDraftFresh),
+			threadId: turn.threadId ?? (isExistingFresh ? existing?.threadId : undefined),
+			timestamp: now,
+		},
+		MAX_ABORTED_ARTIFACTS,
+	);
+}
+
+export function setChatAbortEpoch(chatId: number, timestampMs: number, userId?: number): void {
 	if (userId !== undefined) {
 		const rec: ChatAbortEpochRecord = { timestampMs, userId };
-		chatAbortEpochs.set(getTurnKey(chatId, userId), rec);
+		setBoundedLru(chatAbortEpochs, getTurnKey(chatId, userId), rec, MAX_ABORT_EPOCHS);
 	} else {
-		chatAbortEpochs.set(String(chatId), timestampMs);
+		setBoundedLru(chatAbortEpochs, String(chatId), timestampMs, MAX_ABORT_EPOCHS);
 	}
 }
 
@@ -79,9 +118,10 @@ export function getChatAbortEpoch(
 	chatId: number,
 	userId?: number,
 ): ChatAbortEpochRecord | number | undefined {
-	const chatWide = chatAbortEpochs.get(String(chatId));
+	const chatKeyStr = String(chatId);
+	const chatWide = chatAbortEpochs.get(chatKeyStr);
 	if (userId !== undefined && chatId < 0) {
-		const scoped = chatAbortEpochs.get(getTurnKey(chatId, userId));
+		const scoped = chatAbortEpochs.get(`${chatId}:${userId}`);
 		if (scoped === undefined) return chatWide;
 		if (chatWide === undefined) return scoped;
 		const scopedTs = typeof scoped === "number" ? scoped : scoped.timestampMs;
@@ -91,21 +131,8 @@ export function getChatAbortEpoch(
 	return chatWide;
 }
 
-function getTurnKey(chatId: number, userId?: number): string {
-	if (chatId < 0 && userId !== undefined) {
-		return `${chatId}:${userId}`;
-	}
-	return String(chatId);
-}
-
 function recordLastAbortReason(key: string, reason: AbortReason): void {
-	if (lastAbortReasons.size >= 1000) {
-		const firstKey = lastAbortReasons.keys().next().value;
-		if (firstKey !== undefined) {
-			lastAbortReasons.delete(firstKey);
-		}
-	}
-	lastAbortReasons.set(key, reason);
+	setBoundedLru(lastAbortReasons, key, reason, MAX_ABORT_REASONS);
 }
 
 function stopTurnTimer(timer?: TurnTimerHandle): void {
@@ -115,6 +142,17 @@ function stopTurnTimer(timer?: TurnTimerHandle): void {
 	} else {
 		clearInterval(timer as ReturnType<typeof setInterval>);
 	}
+}
+
+function abortTurnEntry(key: string, turn: ActiveTurn, reason: AbortReason): void {
+	turn.abortReason = reason;
+	recordLastAbortReason(key, reason);
+	stashAbortedArtifacts(key, turn);
+	try {
+		turn.abortController.abort(reason);
+	} catch {}
+	stopTurnTimer(turn.typingTimer);
+	activeTurns.delete(key);
 }
 
 /**
@@ -130,17 +168,9 @@ export function registerActiveTurn(
 	const key = getTurnKey(chatId, userId);
 	const existing = activeTurns.get(key);
 	if (existing) {
-		existing.abortReason = "superseded";
-		recordLastAbortReason(key, "superseded");
-		try {
-			existing.abortController.abort("superseded");
-		} catch {}
-		stopTurnTimer(existing.typingTimer);
+		abortTurnEntry(key, existing, "superseded");
 	}
 	const token = Symbol("turn");
-	if (existing) {
-		stashAbortedArtifacts(key, existing);
-	}
 	activeTurns.set(key, {
 		abortController: ac,
 		typingTimer,
@@ -161,14 +191,18 @@ export function unregisterActiveTurn(chatId: number, token?: TurnToken, userId?:
 	const key = getTurnKey(chatId, userId);
 	const turn = activeTurns.get(key);
 	if (turn && (token === undefined || turn.token === token)) {
+		stopTurnTimer(turn.typingTimer);
 		activeTurns.delete(key);
 		lastAbortReasons.delete(key);
 		return true;
 	}
 
+	const chatKeyStr = String(chatId);
 	if (token !== undefined) {
-		for (const [k, t] of activeTurns.entries()) {
-			if ((k === String(chatId) || k.startsWith(`${chatId}:`)) && t.token === token) {
+		const prefix = `${chatId}:`;
+		for (const [k, t] of activeTurns) {
+			if ((k === chatKeyStr || k.startsWith(prefix)) && t.token === token) {
+				stopTurnTimer(t.typingTimer);
 				activeTurns.delete(k);
 				lastAbortReasons.delete(k);
 				return true;
@@ -176,11 +210,12 @@ export function unregisterActiveTurn(chatId: number, token?: TurnToken, userId?:
 		}
 	}
 
-	if (userId !== undefined) {
-		const defaultTurn = activeTurns.get(String(chatId));
+	if (key !== chatKeyStr) {
+		const defaultTurn = activeTurns.get(chatKeyStr);
 		if (defaultTurn && (token === undefined || defaultTurn.token === token)) {
-			activeTurns.delete(String(chatId));
-			lastAbortReasons.delete(String(chatId));
+			stopTurnTimer(defaultTurn.typingTimer);
+			activeTurns.delete(chatKeyStr);
+			lastAbortReasons.delete(chatKeyStr);
 			return true;
 		}
 	}
@@ -198,55 +233,46 @@ export function abortActiveTurn(
 	reason: AbortReason = "stop",
 	userId?: number,
 ): boolean {
+	const chatKeyStr = String(chatId);
 	if (userId !== undefined) {
 		const key = getTurnKey(chatId, userId);
 		let turn = activeTurns.get(key);
 		let targetKey = key;
-		if (!turn && chatId < 0) {
-			turn = activeTurns.get(String(chatId));
-			targetKey = String(chatId);
+		if (!turn && key !== chatKeyStr) {
+			turn = activeTurns.get(chatKeyStr);
+			targetKey = chatKeyStr;
 		}
 		if (!turn) return false;
-		turn.abortReason = reason;
-		recordLastAbortReason(targetKey, reason);
-		stashAbortedArtifacts(targetKey, turn);
-		try {
-			turn.abortController.abort(reason);
-		} catch {}
-		stopTurnTimer(turn.typingTimer);
-		activeTurns.delete(targetKey);
+		abortTurnEntry(targetKey, turn, reason);
 		return true;
 	}
 
 	let abortedAny = false;
-	const defaultKey = String(chatId);
-	const turn = activeTurns.get(defaultKey);
-	if (turn) {
-		turn.abortReason = reason;
-		recordLastAbortReason(defaultKey, reason);
-		stashAbortedArtifacts(defaultKey, turn);
-		try {
-			turn.abortController.abort(reason);
-		} catch {}
-		stopTurnTimer(turn.typingTimer);
-		activeTurns.delete(defaultKey);
+	const defaultTurn = activeTurns.get(chatKeyStr);
+	if (defaultTurn) {
+		abortTurnEntry(chatKeyStr, defaultTurn, reason);
 		abortedAny = true;
 	}
 
-	for (const [k, t] of activeTurns.entries()) {
-		if (k.startsWith(`${chatId}:`)) {
-			t.abortReason = reason;
-			recordLastAbortReason(k, reason);
-			stashAbortedArtifacts(k, t);
-			try {
-				t.abortController.abort(reason);
-			} catch {}
-			stopTurnTimer(t.typingTimer);
-			activeTurns.delete(k);
-			abortedAny = true;
+	if (chatId < 0) {
+		const prefix = `${chatId}:`;
+		for (const [k, t] of activeTurns) {
+			if (k.startsWith(prefix)) {
+				abortTurnEntry(k, t, reason);
+				abortedAny = true;
+			}
 		}
 	}
 	return abortedAny;
+}
+
+function getStashedArtifacts(chatId: number, userId?: number): AbortedTurnArtifacts | undefined {
+	if (abortedTurnArtifacts.size === 0) return undefined;
+	const key = getTurnKey(chatId, userId);
+	const exact = abortedTurnArtifacts.get(key);
+	if (exact) return exact;
+	const chatKeyStr = String(chatId);
+	return key !== chatKeyStr ? abortedTurnArtifacts.get(chatKeyStr) : undefined;
 }
 
 /**
@@ -264,15 +290,14 @@ export function registerTurnMessageId(
 		turn.sentMessageIds.add(messageId);
 		return;
 	}
-	const key = getTurnKey(chatId, userId);
-	const stashed = abortedTurnArtifacts.get(key) ?? abortedTurnArtifacts.get(String(chatId));
+	const stashed = getStashedArtifacts(chatId, userId);
 	if (stashed && !stashed.messageIds.includes(messageId)) {
 		stashed.messageIds.push(messageId);
 	}
 }
 
 /**
- * Track an active Bot API 9.5/10.3 streaming draft ID for immediate wipe on abort.
+ * Track an active Bot API 9.5/10.4 streaming draft ID for immediate wipe on abort.
  */
 export function registerTurnDraftId(
 	chatId: number,
@@ -297,8 +322,7 @@ export function markTurnDraftSent(chatId: number, userId?: number): void {
 		turn.draftWasSent = true;
 		return;
 	}
-	const key = getTurnKey(chatId, userId);
-	const stashed = abortedTurnArtifacts.get(key) ?? abortedTurnArtifacts.get(String(chatId));
+	const stashed = getStashedArtifacts(chatId, userId);
 	if (stashed) {
 		stashed.draftWasSent = true;
 	}
@@ -322,32 +346,39 @@ export function consumeTurnDraftId(
 	return { draftId, draftWasSent, threadId };
 }
 
+interface CleanupApiLike {
+	sendMessage?: (
+		chatId: number,
+		text: string,
+		other?: Record<string, unknown>,
+	) => Promise<{ message_id?: number } | unknown>;
+	deleteMessage?: (chatId: number, messageId: number) => Promise<unknown>;
+	deleteMessages?: (chatId: number, messageIds: number[]) => Promise<unknown>;
+	raw?: Record<string, (payload: Record<string, unknown>) => Promise<unknown>>;
+}
+
+function extractMessageId(value: unknown): number | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	const id = (value as { message_id?: unknown }).message_id;
+	return typeof id === "number" && id > 0 ? id : undefined;
+}
+
 /**
  * Deletes all messages, tool status logs, and streaming drafts generated during an aborted turn.
  * IMPORTANT: Never pass `text: ""` to `sendMessageDraft` on abort, as empty text triggers
  * Telegram's 30-second 'Thinking…' (`...`) placeholder and locks the user's Send button!
- * Instead, in Private Chats (`chatId > 0`) when a draft was sent and aborted via /stop or inline button,
+ * Instead, in Private Chats (`chatId > 0`) when a live draft was sent and aborted via /stop or inline button,
  * flush and immediately delete a transient message so the client unlocks the Send button in 0ms.
  */
 export async function cleanupTurnArtifacts(
-	api:
-		| {
-				sendMessage?: (
-					chatId: number,
-					text: string,
-					other?: Record<string, unknown>,
-				) => Promise<{ message_id?: number } | unknown>;
-				deleteMessage?: (chatId: number, messageId: number) => Promise<unknown>;
-				deleteMessages?: (chatId: number, messageIds: number[]) => Promise<unknown>;
-				raw?: Record<string, (payload: Record<string, unknown>) => Promise<unknown>>;
-		  }
-		| undefined,
+	api: CleanupApiLike | undefined,
 	chatId: number,
 	userId?: number,
 	extraMessageIds?: Array<number | null | undefined>,
 	options?: { skipDraftFlush?: boolean },
 ): Promise<number> {
 	if (!api) return 0;
+	const now = Date.now();
 	const collectedIds = new Set<number>();
 	let draftId: number | undefined;
 	let draftWasSent = false;
@@ -365,82 +396,123 @@ export async function cleanupTurnArtifacts(
 		active.sentMessageIds.clear();
 		if (active.activeDraftId) draftId = active.activeDraftId;
 		if (active.draftWasSent) draftWasSent = true;
-		if (active.threadId) threadId = active.threadId;
+		if (active.threadId !== undefined) threadId = active.threadId;
 		active.activeDraftId = undefined;
 		active.draftWasSent = false;
 	}
 
-	const keysToCheck =
-		userId !== undefined
-			? [getTurnKey(chatId, userId), String(chatId)]
-			: [
-					String(chatId),
-					...Array.from(abortedTurnArtifacts.keys()).filter((k) => k.startsWith(`${chatId}:`)),
-				];
+	if (abortedTurnArtifacts.size > 0) {
+		const chatKeyStr = String(chatId);
+		const keysToCheck: string[] = [];
+		if (userId !== undefined) {
+			const scopedKey = getTurnKey(chatId, userId);
+			keysToCheck.push(scopedKey);
+			if (scopedKey !== chatKeyStr) keysToCheck.push(chatKeyStr);
+		} else {
+			keysToCheck.push(chatKeyStr);
+			if (chatId < 0) {
+				const prefix = `${chatId}:`;
+				for (const k of abortedTurnArtifacts.keys()) {
+					if (k.startsWith(prefix)) keysToCheck.push(k);
+				}
+			}
+		}
 
-	for (const k of keysToCheck) {
-		const stashed = abortedTurnArtifacts.get(k);
-		if (stashed) {
-			for (const id of stashed.messageIds) collectedIds.add(id);
-			if (!draftId && stashed.draftId) draftId = stashed.draftId;
-			if (stashed.draftWasSent) draftWasSent = true;
-			if (!threadId && stashed.threadId) threadId = stashed.threadId;
+		for (const k of keysToCheck) {
+			const stashed = abortedTurnArtifacts.get(k);
+			if (!stashed) continue;
 			abortedTurnArtifacts.delete(k);
+			const ageMs = now - stashed.timestamp;
+			if (ageMs > ABORTED_ARTIFACT_TTL_MS) continue;
+			for (const id of stashed.messageIds) {
+				if (id > 0) collectedIds.add(id);
+			}
+			if (ageMs <= DRAFT_EXPIRY_MS) {
+				if (!draftId && stashed.draftId) draftId = stashed.draftId;
+				if (stashed.draftWasSent) draftWasSent = true;
+			}
+			if (threadId === undefined && stashed.threadId !== undefined) {
+				threadId = stashed.threadId;
+			}
 		}
 	}
 
+	const turnMessageCount = collectedIds.size;
+
 	// 1. In Private Chats (chatId > 0), if a streaming draft was active and not stopped via native stopped_message_generation,
 	// flush the pending draft slot with a silent transient message and delete it immediately to unlock the Send button without 3-dots lock!
+	let transientMsgId: number | undefined;
 	if (
 		!options?.skipDraftFlush &&
 		chatId > 0 &&
 		draftId &&
 		draftWasSent &&
 		typeof api.sendMessage === "function" &&
-		typeof api.deleteMessage === "function"
+		(typeof api.deleteMessage === "function" || typeof api.deleteMessages === "function")
 	) {
 		try {
-			const sent = (await api.sendMessage(chatId, "─", {
+			const sent = await api.sendMessage(chatId, "─", {
 				disable_notification: true,
 				...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-			})) as { message_id?: number } | undefined;
-			if (sent && typeof sent.message_id === "number" && sent.message_id > 0) {
-				await api.deleteMessage(chatId, sent.message_id).catch(() => {});
-			}
+			});
+			transientMsgId = extractMessageId(sent);
 		} catch {}
 	}
 
-	// 2. Delete all messages/media/tool-logs sent in this turn
-	const ids = Array.from(collectedIds).filter((id) => id > 0);
-	if (ids.length === 0) return 0;
+	// If we only have the transient flush message, delete it directly and return 0 turn messages deleted.
+	if (turnMessageCount === 0) {
+		if (transientMsgId !== undefined && typeof api.deleteMessage === "function") {
+			await api.deleteMessage(chatId, transientMsgId).catch(() => {});
+		}
+		return 0;
+	}
 
+	// Batch the transient flush message together with turn messages to save an extra Telegram RTT.
+	if (transientMsgId !== undefined) {
+		collectedIds.add(transientMsgId);
+	}
+
+	// 2. Delete all messages/media/tool-logs sent in this turn (chunked to Telegram's 100-ID limit)
+	const ids = Array.from(collectedIds);
 	if (ids.length > 1 && typeof api.deleteMessages === "function") {
-		try {
-			await api.deleteMessages(chatId, ids);
-			return ids.length;
-		} catch {}
+		for (let i = 0; i < ids.length; i += MAX_DELETE_MESSAGES_BATCH) {
+			const batch = ids.slice(i, i + MAX_DELETE_MESSAGES_BATCH);
+			try {
+				await api.deleteMessages(chatId, batch);
+			} catch {
+				if (typeof api.deleteMessage === "function") {
+					await Promise.allSettled(
+						batch.map((id) => api.deleteMessage?.(chatId, id).catch(() => {})),
+					);
+				}
+			}
+		}
+		return turnMessageCount;
 	}
 
 	if (typeof api.deleteMessage === "function") {
-		await Promise.allSettled(ids.map((id) => api.deleteMessage!(chatId, id).catch(() => {})));
+		await Promise.allSettled(ids.map((id) => api.deleteMessage?.(chatId, id).catch(() => {})));
 	}
-	return ids.length;
+	return turnMessageCount;
 }
 
 /**
  * Retrieve the active turn object for a chat if present.
  */
 export function getActiveTurn(chatId: number, userId?: number): ActiveTurn | undefined {
+	const chatKeyStr = String(chatId);
 	if (userId !== undefined) {
-		const specific = activeTurns.get(getTurnKey(chatId, userId));
+		const key = getTurnKey(chatId, userId);
+		const specific = activeTurns.get(key);
 		if (specific) return specific;
-		return activeTurns.get(String(chatId));
+		return key !== chatKeyStr ? activeTurns.get(chatKeyStr) : undefined;
 	}
-	const defaultTurn = activeTurns.get(String(chatId));
+	const defaultTurn = activeTurns.get(chatKeyStr);
 	if (defaultTurn) return defaultTurn;
 	if (chatId < 0) {
-		for (const [k, turn] of activeTurns.entries()) {
-			if (k.startsWith(`${chatId}:`)) return turn;
+		const prefix = `${chatId}:`;
+		for (const [k, turn] of activeTurns) {
+			if (k.startsWith(prefix)) return turn;
 		}
 	}
 	return undefined;
@@ -450,13 +522,17 @@ export function getActiveTurn(chatId: number, userId?: number): ActiveTurn | und
  * Check if a chat currently has an active turn.
  */
 export function hasActiveTurn(chatId: number, userId?: number): boolean {
+	const chatKeyStr = String(chatId);
 	if (userId !== undefined) {
-		return activeTurns.has(getTurnKey(chatId, userId)) || activeTurns.has(String(chatId));
+		const key = getTurnKey(chatId, userId);
+		if (activeTurns.has(key)) return true;
+		return key !== chatKeyStr ? activeTurns.has(chatKeyStr) : false;
 	}
-	if (activeTurns.has(String(chatId))) return true;
+	if (activeTurns.has(chatKeyStr)) return true;
 	if (chatId < 0) {
+		const prefix = `${chatId}:`;
 		for (const k of activeTurns.keys()) {
-			if (k.startsWith(`${chatId}:`)) return true;
+			if (k.startsWith(prefix)) return true;
 		}
 	}
 	return false;
@@ -522,7 +598,7 @@ export function drainTurnSteering(chatId: number, userId?: number): string[] {
 	if (!turn?.steeringQueue || turn.steeringQueue.length === 0) {
 		return [];
 	}
-	const queued = [...turn.steeringQueue];
+	const queued = turn.steeringQueue;
 	turn.steeringQueue = [];
 	return queued;
 }

@@ -26,62 +26,141 @@ function retainFfiHandle<T extends ClosableFfi>(handle: T): T {
 // Prevents JSC/Bun GC and dead-code elimination from collecting FFI argument buffers
 // while Rust is reading their raw pointer across a synchronous FFI call.
 let ffiGcPinSink = 0;
-function keepAlive(...buffers: readonly (Uint8Array | BigUint64Array | null | undefined)[]): void {
-	for (const buf of buffers) {
-		if (buf) {
-			ffiGcPinSink = (ffiGcPinSink + buf.byteLength) | 0;
-		}
-	}
+function keepAlive(
+	a?: Uint8Array | BigUint64Array | null,
+	b?: Uint8Array | BigUint64Array | null,
+	c?: Uint8Array | BigUint64Array | null,
+): void {
+	if (a) ffiGcPinSink = (ffiGcPinSink + a.byteLength) | 0;
+	if (b) ffiGcPinSink = (ffiGcPinSink + b.byteLength) | 0;
+	if (c) ffiGcPinSink = (ffiGcPinSink + c.byteLength) | 0;
 }
 const UNCHANGED_SENTINEL = 0xffff_ffff_ffff_ffffn;
-const SHARED_IN_BUF_SIZE = 16 * 1024;
+const SHARED_IN_BUF_SIZE = 64 * 1024;
 const sharedInBuf = new Uint8Array(SHARED_IN_BUF_SIZE);
 const sharedInPtr = ptr(sharedInBuf);
+const SHARED_AUX_IN_BUF_SIZE = 4 * 1024;
+const sharedAuxInBuf = new Uint8Array(SHARED_AUX_IN_BUF_SIZE);
+const sharedAuxInPtr = ptr(sharedAuxInBuf);
 const sharedTextEncoder = new TextEncoder();
+const sharedTextDecoder = new TextDecoder();
 const sharedOutLenBuf = new BigUint64Array(1);
 const sharedOutLenPtr = ptr(sharedOutLenBuf);
 const EMPTY_SENTINEL_BUF = new Uint8Array(1);
 const EMPTY_SENTINEL_PTR = ptr(EMPTY_SENTINEL_BUF);
 const DEFAULT_MODEL_NAME = "gpt-4o";
 const DEFAULT_MODEL_BUF = Buffer.from(DEFAULT_MODEL_NAME, "utf-8");
+const DEFAULT_MODEL_PTR = ptr(DEFAULT_MODEL_BUF);
 let lastModelName = DEFAULT_MODEL_NAME;
 let lastModelBuf = DEFAULT_MODEL_BUF;
+let lastModelPtr = DEFAULT_MODEL_PTR;
 
-function encodeInput(text: string): { buf: Uint8Array; len: number; ptrVal: ReturnType<typeof ptr> } {
+interface EncodedFfiArg {
+	readonly buf: Uint8Array;
+	readonly len: number;
+	readonly ptrVal: ReturnType<typeof ptr>;
+}
+
+const EMPTY_ENCODED_ARG: EncodedFfiArg = {
+	buf: EMPTY_SENTINEL_BUF,
+	len: 0,
+	ptrVal: EMPTY_SENTINEL_PTR,
+};
+
+function encodeInput(text: string): EncodedFfiArg {
+	if (!text) return EMPTY_ENCODED_ARG;
 	// Worst-case UTF-8 expansion is 3 bytes per UTF-16 code unit
 	if (text.length * 3 <= SHARED_IN_BUF_SIZE) {
 		const { written } = sharedTextEncoder.encodeInto(text, sharedInBuf);
-		return { buf: sharedInBuf, len: written, ptrVal: sharedInPtr };
+		return written === 0
+			? EMPTY_ENCODED_ARG
+			: { buf: sharedInBuf, len: written, ptrVal: sharedInPtr };
 	}
 	const buf = Buffer.from(text, "utf-8");
-	return { buf, len: buf.byteLength, ptrVal: ptr(buf) };
+	return buf.byteLength === 0
+		? EMPTY_ENCODED_ARG
+		: { buf, len: buf.byteLength, ptrVal: ptr(buf) };
 }
 
-function getModelBuffer(model: string): Buffer {
-	if (model === DEFAULT_MODEL_NAME) return DEFAULT_MODEL_BUF;
-	if (model === lastModelName) return lastModelBuf;
+function encodeAuxInput(text: string): EncodedFfiArg {
+	if (!text) return EMPTY_ENCODED_ARG;
+	if (text.length * 3 <= SHARED_AUX_IN_BUF_SIZE) {
+		const { written } = sharedTextEncoder.encodeInto(text, sharedAuxInBuf);
+		return written === 0
+			? EMPTY_ENCODED_ARG
+			: { buf: sharedAuxInBuf, len: written, ptrVal: sharedAuxInPtr };
+	}
+	const buf = Buffer.from(text, "utf-8");
+	return buf.byteLength === 0
+		? EMPTY_ENCODED_ARG
+		: { buf, len: buf.byteLength, ptrVal: ptr(buf) };
+}
+
+function getModelArg(model: string): { readonly buf: Buffer; readonly ptrVal: ReturnType<typeof ptr> } {
+	if (model === DEFAULT_MODEL_NAME) return { buf: DEFAULT_MODEL_BUF, ptrVal: DEFAULT_MODEL_PTR };
+	if (model === lastModelName) return { buf: lastModelBuf, ptrVal: lastModelPtr };
 	lastModelName = model;
 	lastModelBuf = Buffer.from(model, "utf-8");
-	return lastModelBuf;
+	lastModelPtr = ptr(lastModelBuf);
+	return { buf: lastModelBuf, ptrVal: lastModelPtr };
 }
 
-function mayContainSecretToken(text: string): boolean {
-	return (
-		text.includes(":") ||
-		text.includes("=") ||
-		text.includes("sk-") ||
-		text.includes("ghp_") ||
-		text.includes("github_pat_") ||
-		text.includes("gho_") ||
-		text.includes("ghu_") ||
-		text.includes("ghs_") ||
-		text.includes("ghr_") ||
-		text.includes("AIza") ||
-		text.includes("tvly-") ||
-		text.includes("hf_") ||
-		text.includes("gsk_") ||
-		text.includes("PRIVATE KEY")
-	);
+const ENV_KEY_PREFILTER_RE =
+	/(?:TELEGRAM_(?:BOT_TOKEN|API_HASH|API_ID|2FA_PASSWORD|SECRET_TOKEN)|GH_TOKEN|GITHUB_(?:TOKEN|PERSONAL_ACCESS_TOKEN)|BOT_TOKEN|AI_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|TAVILY_API_KEY|VIRUSTOTAL_API_KEY|SEARCH_PRIMARY_BEARER|BACKUP_ENCRYPTION_KEY|YOUTUBE_COOKIES_BASE64|DATABASE_URL|WEBUI_PASSWORD)\s*=/i;
+
+/** Checks if text has 7+ consecutive ASCII digits immediately before ':' with >=34 trailing chars. */
+export function hasBotTokenColon(text: string): boolean {
+	const maxIdx = text.length - 35;
+	if (maxIdx < 7) return false;
+	let idx = text.indexOf(":", 7);
+	while (idx !== -1 && idx <= maxIdx) {
+		let digits = 0;
+		for (let i = idx - 1; i >= idx - 7; i--) {
+			const c = text.charCodeAt(i);
+			if (c >= 48 && c <= 57) {
+				digits++;
+			} else {
+				break;
+			}
+		}
+		if (digits === 7) return true;
+		idx = text.indexOf(":", idx + 1);
+	}
+	return false;
+}
+
+/** Fast zero-false-negative prefilter before running Rust FFI or JS secret regexes. */
+export function mayContainSecretToken(text: string): boolean {
+	if (text.length < 15) return false;
+	if (text.includes("_")) {
+		if (
+			text.includes("ghp_") ||
+			text.includes("github_pat_") ||
+			text.includes("hf_") ||
+			text.includes("gsk_") ||
+			text.includes("gho_") ||
+			text.includes("ghu_") ||
+			text.includes("ghs_") ||
+			text.includes("ghr_")
+		) {
+			return true;
+		}
+		if (text.includes("=") && ENV_KEY_PREFILTER_RE.test(text)) {
+			return true;
+		}
+	}
+	if (text.includes("-")) {
+		if (text.includes("sk-") || text.includes("tvly-") || text.includes("PRIVATE KEY")) {
+			return true;
+		}
+	}
+	if (text.length >= 42 && text.includes(":") && hasBotTokenColon(text)) {
+		return true;
+	}
+	if (text.length >= 34 && text.includes("AIza")) {
+		return true;
+	}
+	return false;
 }
 
 function resolveNativeLibPath(): string | null {
@@ -366,7 +445,7 @@ function readScratchBuffer(resPtr: unknown): Buffer | null {
 }
 
 function decodeScratchUtf8(resPtr: unknown, len: number): string {
-	return Buffer.from(toArrayBuffer(resPtr as number, 0, len)).toString("utf-8");
+	return sharedTextDecoder.decode(toArrayBuffer(resPtr as number, 0, len));
 }
 
 function readScratchStringOrUnchanged(resPtr: unknown, original: string): string {
@@ -389,40 +468,42 @@ function readScratchJson<T>(resPtr: unknown, fallback: T): T {
 	return len === 0 ? fallback : (JSON.parse(decodeScratchUtf8(resPtr, len)) as T);
 }
 
-function encodeArgSafe(text: string): {
-	ptrVal: ReturnType<typeof ptr>;
-	len: number;
-	_keepAlive: Uint8Array;
-} {
-	if (!text) return { ptrVal: EMPTY_SENTINEL_PTR, len: 0, _keepAlive: EMPTY_SENTINEL_BUF };
-	const { buf, len, ptrVal } = encodeInput(text);
-	return len === 0 || buf.byteLength === 0
-		? { ptrVal: EMPTY_SENTINEL_PTR, len: 0, _keepAlive: EMPTY_SENTINEL_BUF }
-		: { ptrVal, len, _keepAlive: buf };
+function encodeArgSafe(text: string): EncodedFfiArg {
+	return encodeInput(text);
 }
 
-function encodeMultiArg(text: string): { buf: Uint8Array; len: number } {
-	if (!text) return { buf: EMPTY_SENTINEL_BUF, len: 0 };
+function encodeMultiArg(text: string): EncodedFfiArg {
+	if (!text) return EMPTY_ENCODED_ARG;
 	const buf = Buffer.from(text, "utf-8");
-	return buf.byteLength > 0 ? { buf, len: buf.byteLength } : { buf: EMPTY_SENTINEL_BUF, len: 0 };
+	return buf.byteLength > 0
+		? { buf, len: buf.byteLength, ptrVal: ptr(buf) }
+		: EMPTY_ENCODED_ARG;
 }
+
+type UnifiedSymbols = UnifiedCoreFfi["symbols"];
 
 function callUnaryScratch<R>(
-	fnSelector: (
-		s: UnifiedCoreFfi["symbols"],
-	) => ((p: ReturnType<typeof ptr>, l: number, o: ReturnType<typeof ptr>) => unknown) | undefined,
+	symbolName: {
+		[K in keyof UnifiedSymbols]: UnifiedSymbols[K] extends (
+			p: ReturnType<typeof ptr>,
+			l: number,
+			o: ReturnType<typeof ptr>,
+		) => unknown
+			? K
+			: never;
+	}[keyof UnifiedSymbols],
 	input: string,
 	decode: (resPtr: unknown) => R,
 	fallback: R,
 ): R {
 	const ffi = loadUnifiedFfi();
-	const fn = ffi?.symbols ? fnSelector(ffi.symbols) : undefined;
+	const fn = ffi?.symbols?.[symbolName];
 	if (typeof fn !== "function") return fallback;
 	try {
-		const { ptrVal, len, _keepAlive } = encodeArgSafe(input);
+		const { ptrVal, len, buf } = encodeArgSafe(input);
 		sharedOutLenBuf[0] = 0n;
 		const resPtr = fn(ptrVal, len, sharedOutLenPtr);
-		keepAlive(_keepAlive, sharedOutLenBuf);
+		keepAlive(buf, sharedOutLenBuf);
 		return decode(resPtr);
 	} catch {
 		return fallback;
@@ -430,24 +511,29 @@ function callUnaryScratch<R>(
 }
 
 function callFlaggedScratch<R>(
-	fnSelector: (
-		s: UnifiedCoreFfi["symbols"],
-	) =>
-		| ((p: ReturnType<typeof ptr>, l: number, f: number, o: ReturnType<typeof ptr>) => unknown)
-		| undefined,
+	symbolName: {
+		[K in keyof UnifiedSymbols]: UnifiedSymbols[K] extends (
+			p: ReturnType<typeof ptr>,
+			l: number,
+			f: number,
+			o: ReturnType<typeof ptr>,
+		) => unknown
+			? K
+			: never;
+	}[keyof UnifiedSymbols],
 	input: string,
 	flag: number,
 	decode: (resPtr: unknown) => R,
 	fallback: R,
 ): R {
 	const ffi = loadUnifiedFfi();
-	const fn = ffi?.symbols ? fnSelector(ffi.symbols) : undefined;
+	const fn = ffi?.symbols?.[symbolName];
 	if (typeof fn !== "function") return fallback;
 	try {
-		const { ptrVal, len, _keepAlive } = encodeArgSafe(input);
+		const { ptrVal, len, buf } = encodeArgSafe(input);
 		sharedOutLenBuf[0] = 0n;
 		const resPtr = fn(ptrVal, len, flag, sharedOutLenPtr);
-		keepAlive(_keepAlive, sharedOutLenBuf);
+		keepAlive(buf, sharedOutLenBuf);
 		return decode(resPtr);
 	} catch {
 		return fallback;
@@ -455,19 +541,24 @@ function callFlaggedScratch<R>(
 }
 
 function callBoolFfi(
-	fnSelector: (
-		s: UnifiedCoreFfi["symbols"],
-	) => ((p: ReturnType<typeof ptr>, l: number) => number) | undefined,
+	symbolName: {
+		[K in keyof UnifiedSymbols]: UnifiedSymbols[K] extends (
+			p: ReturnType<typeof ptr>,
+			l: number,
+		) => number
+			? K
+			: never;
+	}[keyof UnifiedSymbols],
 	input: string,
 ): boolean {
 	if (!input) return false;
 	const ffi = loadUnifiedFfi();
-	const fn = ffi?.symbols ? fnSelector(ffi.symbols) : undefined;
+	const fn = ffi?.symbols?.[symbolName];
 	if (typeof fn !== "function") return false;
 	try {
-		const { ptrVal, len, _keepAlive } = encodeArgSafe(input);
+		const { ptrVal, len, buf } = encodeArgSafe(input);
 		const res = fn(ptrVal, len) !== 0;
-		keepAlive(_keepAlive);
+		keepAlive(buf);
 		return res;
 	} catch {
 		return false;
@@ -552,15 +643,15 @@ export function fastCountTokens(text: string, model = "gpt-4o"): number {
 	const ffi = loadUnifiedFfi();
 	if (ffi && typeof ffi.symbols.fast_count_tokens === "function") {
 		try {
-			const modelBuf = getModelBuffer(model || DEFAULT_MODEL_NAME);
-			const { buf: textBuf, len: textLen } = encodeInput(text);
-			if (modelBuf.byteLength === 0 || textLen === 0 || textBuf.byteLength === 0) {
+			const { buf: modelBuf, ptrVal: modelPtr } = getModelArg(model || DEFAULT_MODEL_NAME);
+			const { buf: textBuf, len: textLen, ptrVal: textPtr } = encodeInput(text);
+			if (modelBuf.byteLength === 0 || textLen === 0) {
 				return 0;
 			}
 			const count = ffi.symbols.fast_count_tokens(
-				ptr(modelBuf),
+				modelPtr,
 				modelBuf.byteLength,
-				ptr(textBuf),
+				textPtr,
 				textLen,
 			);
 			keepAlive(modelBuf, textBuf);
@@ -583,7 +674,7 @@ export function reclaimPageCacheNative(): Record<string, unknown> {
 	if (ffi && typeof ffi.symbols.fast_reclaim_page_cache === "function") {
 		try {
 			sharedOutLenBuf[0] = 0n;
-			const resPtr = ffi.symbols.fast_reclaim_page_cache(ptr(sharedOutLenBuf));
+			const resPtr = ffi.symbols.fast_reclaim_page_cache(sharedOutLenPtr);
 			keepAlive(sharedOutLenBuf);
 			const parsed = readScratchJson<Record<string, unknown> | null>(resPtr, null);
 			if (parsed) return parsed;
@@ -603,7 +694,7 @@ export function fastResizeImage(input: Buffer, maxDim = 1024, quality = 80): Buf
 			input.byteLength,
 			maxDim,
 			quality,
-			ptr(sharedOutLenBuf),
+			sharedOutLenPtr,
 		);
 		keepAlive(input, sharedOutLenBuf);
 		return readScratchBuffer(resPtr);
@@ -651,7 +742,7 @@ export function fastImageToSticker(input: Buffer, padToSquare = false): Buffer |
 			ptr(input),
 			input.byteLength,
 			padToSquare ? 1 : 0,
-			ptr(sharedOutLenBuf),
+			sharedOutLenPtr,
 		);
 		keepAlive(input, sharedOutLenBuf);
 		return readScratchBuffer(resPtr);
@@ -708,7 +799,7 @@ export function fastImagesToGif(images: Buffer[], frameDelayMs = 800, maxDim = 5
 			encoded.packed.byteLength,
 			frameDelayMs,
 			maxDim,
-			ptr(sharedOutLenBuf),
+			sharedOutLenPtr,
 		);
 		keepAlive(encoded.packed, sharedOutLenBuf);
 		return readScratchBuffer(resPtr);
@@ -736,7 +827,7 @@ export function fastCollageToGif(
 			frameDelayMs,
 			ptr(layoutBuf),
 			layoutBuf.byteLength,
-			ptr(sharedOutLenBuf),
+			sharedOutLenPtr,
 		);
 		keepAlive(encoded.packed, layoutBuf, sharedOutLenBuf);
 		return readScratchBuffer(resPtr);
@@ -747,54 +838,63 @@ export function fastCollageToGif(
 
 export function fastEditGifJson(specJson: string): string | null {
 	if (!specJson) return null;
-	return callUnaryScratch((s) => s.fast_edit_gif_json, specJson, readScratchOptionalString, null);
+	return callUnaryScratch("fast_edit_gif_json", specJson, readScratchOptionalString, null);
 }
 
 // ============================================================================
 // Telegram Formatter Pipeline FFI (Rust-Only Native Engine)
 // ============================================================================
 
-const callFormatterUnaryString = (
-	fnSelector: (
-		s: UnifiedCoreFfi["symbols"],
-	) => ((p: ReturnType<typeof ptr>, l: number, o: ReturnType<typeof ptr>) => unknown) | undefined,
+type UnaryStringSymbol = {
+	[K in keyof UnifiedSymbols]: UnifiedSymbols[K] extends (
+		p: ReturnType<typeof ptr>,
+		l: number,
+		o: ReturnType<typeof ptr>,
+	) => unknown
+		? K
+		: never;
+}[keyof UnifiedSymbols];
+
+function callFormatterUnaryString(
+	symbolName: UnaryStringSymbol,
 	input: string,
 	fallback = input || "",
-): string =>
-	callUnaryScratch(fnSelector, input, (r) => readScratchStringOrUnchanged(r, input), fallback);
+): string {
+	const ffi = loadUnifiedFfi();
+	const fn = ffi?.symbols?.[symbolName];
+	if (typeof fn !== "function") return fallback;
+	try {
+		const { ptrVal, len, buf } = encodeArgSafe(input);
+		sharedOutLenBuf[0] = 0n;
+		const resPtr = fn(ptrVal, len, sharedOutLenPtr);
+		keepAlive(buf, sharedOutLenBuf);
+		return readScratchStringOrUnchanged(resPtr, input);
+	} catch {
+		return fallback;
+	}
+}
 
 function callSmartMarkdownNative(
-	selector: (
-		s: UnifiedCoreFfi["symbols"],
-	) =>
-		| ((
-				ip: ReturnType<typeof ptr>,
-				il: number,
-				f: number,
-				op: ReturnType<typeof ptr>,
-				ol: number,
-				out: ReturnType<typeof ptr>,
-		  ) => unknown)
-		| undefined,
+	symbolName: "fast_format_smart_telegram_rich_markdown" | "fast_format_smart_telegram_message",
 	md: string,
 	isFa: boolean,
 	optionsJson: string | undefined,
 	fallback: string,
 ): string {
 	const ffi = loadUnifiedFfi();
-	const fn = ffi?.symbols ? selector(ffi.symbols) : undefined;
+	const fn = ffi?.symbols?.[symbolName];
 	if (typeof fn !== "function") return fallback;
 	try {
-		const inArg = encodeMultiArg(md);
-		const optsArg = encodeMultiArg(optionsJson ?? "");
+		const inArg = encodeInput(md);
+		const optsArg = encodeAuxInput(optionsJson ?? "");
 		sharedOutLenBuf[0] = 0n;
 		const resPtr = fn(
-			ptr(inArg.buf),
+			inArg.ptrVal,
 			inArg.len,
 			isFa ? 1 : 0,
-			ptr(optsArg.buf),
+			optsArg.ptrVal,
 			optsArg.len,
-			ptr(sharedOutLenBuf),
+			sharedOutLenPtr,
 		);
 		keepAlive(inArg.buf, optsArg.buf, sharedOutLenBuf);
 		return readScratchStringOrUnchanged(resPtr, md);
@@ -805,7 +905,7 @@ function callSmartMarkdownNative(
 
 export function mdToTelegramHtmlNative(md: string, isFa: boolean): string {
 	return callFlaggedScratch(
-		(s) => s.fast_md_to_telegram_html,
+		"fast_md_to_telegram_html",
 		md,
 		isFa ? 1 : 0,
 		(r) => readScratchStringOrUnchanged(r, md),
@@ -819,7 +919,7 @@ export function formatSmartTelegramRichMarkdownNative(
 	optionsJson?: string,
 ): string {
 	return callSmartMarkdownNative(
-		(s) => s.fast_format_smart_telegram_rich_markdown,
+		"fast_format_smart_telegram_rich_markdown",
 		md,
 		isFa,
 		optionsJson,
@@ -833,7 +933,7 @@ export function formatSmartTelegramMessageNative(
 	optionsJson?: string,
 ): string {
 	return callSmartMarkdownNative(
-		(s) => s.fast_format_smart_telegram_message,
+		"fast_format_smart_telegram_message",
 		md,
 		isFa,
 		optionsJson,
@@ -843,7 +943,7 @@ export function formatSmartTelegramMessageNative(
 
 export function splitTelegramHtmlNative(html: string, maxLen: number): string[] {
 	return callFlaggedScratch(
-		(s) => s.fast_split_telegram_html,
+		"fast_split_telegram_html",
 		html,
 		Math.max(1, Math.floor(maxLen)),
 		(r) => readScratchJson<string[]>(r, []),
@@ -853,7 +953,7 @@ export function splitTelegramHtmlNative(html: string, maxLen: number): string[] 
 
 export function splitMessageNative(text: string): string[] {
 	return callUnaryScratch(
-		(s) => s.fast_split_message,
+		"fast_split_message",
 		text,
 		(r) => readScratchJson<string[]>(r, []),
 		text ? [text] : [],
@@ -861,13 +961,16 @@ export function splitMessageNative(text: string): string[] {
 }
 
 export function sanitizeMarkdownLinksNative(markdown: string): string {
-	return callFormatterUnaryString((s) => s.fast_sanitize_markdown_links, markdown);
+	if (!markdown) return "";
+	return callFormatterUnaryString("fast_sanitize_markdown_links", markdown);
 }
 
 const MD_LINK_URL_STRIP_RE = /(!?\[([^\]]+)\]\(([^)]+)\))/g;
 const TG_TIME_MD_RE = /!\[[^\]]*\]\(tg:\/\/time\?[^)\s]+\)/g;
 const STRIP_TG_BTN_ROW_RE = /<tg-button-row\b[^>]*>[\s\S]*?<\/tg-button-row>/gi;
 const STRIP_TG_BTN_RE = /<tg-button(?:\s[^>]*)?>[\s\S]*?<\/tg-button>/gi;
+const HAS_TG_BTN_CI_RE = /<tg-button/i;
+const HAS_TG_BTN_ROW_CI_RE = /<tg-button-row/i;
 
 export function stripMarkdownLinkUrlsNative(markdown: string): string {
 	if (!markdown || !markdown.includes("](")) return markdown || "";
@@ -883,10 +986,10 @@ export function stripMarkdownLinkUrlsNative(markdown: string): string {
 	const fn = ffi?.symbols?.fast_strip_markdown_link_urls;
 	if (typeof fn === "function") {
 		try {
-			const { ptrVal, len, _keepAlive } = encodeArgSafe(input);
+			const { ptrVal, len, buf } = encodeArgSafe(input);
 			sharedOutLenBuf[0] = 0n;
 			const resPtr = fn(ptrVal, len, sharedOutLenPtr);
-			keepAlive(_keepAlive, sharedOutLenBuf);
+			keepAlive(buf, sharedOutLenBuf);
 			out = readScratchStringOrUnchanged(resPtr, input);
 		} catch {}
 	}
@@ -902,16 +1005,14 @@ export function stripMarkdownLinkUrlsNative(markdown: string): string {
 }
 
 export function sanitizeNativeCopyButtonsNative(text: string): string {
-	return callFormatterUnaryString((s) => s.fast_sanitize_native_copy_buttons, text);
+	if (!text || !text.includes("<") || (!text.includes("<tg-button") && !HAS_TG_BTN_CI_RE.test(text))) {
+		return text || "";
+	}
+	return callFormatterUnaryString("fast_sanitize_native_copy_buttons", text);
 }
 
 export function sanitizeButtonUrlNative(rawUrl: string): string | null {
-	return callUnaryScratch(
-		(s) => s.fast_sanitize_button_url,
-		rawUrl,
-		readScratchOptionalString,
-		null,
-	);
+	return callUnaryScratch("fast_sanitize_button_url", rawUrl, readScratchOptionalString, null);
 }
 
 export function detectCodeLanguageNative(
@@ -922,16 +1023,16 @@ export function detectCodeLanguageNative(
 	const ffi = loadUnifiedFfi();
 	if (ffi && typeof ffi.symbols.fast_detect_code_language === "function") {
 		try {
-			const c = encodeMultiArg(code);
-			const l = encodeMultiArg(declaredLang ?? "");
+			const c = encodeInput(code);
+			const l = encodeAuxInput(declaredLang ?? "");
 			sharedOutLenBuf[0] = 0n;
 			const resPtr = ffi.symbols.fast_detect_code_language(
-				ptr(c.buf),
+				c.ptrVal,
 				c.len,
-				ptr(l.buf),
+				l.ptrVal,
 				l.len,
 				isFa ? 1 : 0,
-				ptr(sharedOutLenBuf),
+				sharedOutLenPtr,
 			);
 			keepAlive(c.buf, l.buf, sharedOutLenBuf);
 			return readScratchJson<Record<string, unknown>>(resPtr, {});
@@ -954,8 +1055,11 @@ export function detectCodeLanguageNative(
 }
 
 export function injectRichCodeCopyButtonsNative(markdown: string, isFa: boolean): string {
+	if (!markdown || (!markdown.includes("```") && !markdown.includes("~~~"))) {
+		return markdown || "";
+	}
 	return callFlaggedScratch(
-		(s) => s.fast_inject_rich_code_copy_buttons,
+		"fast_inject_rich_code_copy_buttons",
 		markdown,
 		isFa ? 1 : 0,
 		(r) => readScratchStringOrUnchanged(r, markdown),
@@ -968,7 +1072,7 @@ export function extractRichButtonsNative(
 	isFa: boolean,
 ): { cleanedText: string; inlineKeyboard: Array<Array<Record<string, unknown>>> } {
 	return callFlaggedScratch(
-		(s) => s.fast_extract_rich_buttons,
+		"fast_extract_rich_buttons",
 		text,
 		isFa ? 1 : 0,
 		(r) => readScratchJson(r, { cleanedText: text, inlineKeyboard: [] }),
@@ -978,7 +1082,7 @@ export function extractRichButtonsNative(
 
 export function enforceRtlPersianLinesNative(text: string, isFa: boolean): string {
 	return callFlaggedScratch(
-		(s) => s.fast_enforce_rtl_persian_lines,
+		"fast_enforce_rtl_persian_lines",
 		text,
 		isFa ? 1 : 0,
 		(r) => readScratchStringOrUnchanged(r, text),
@@ -987,19 +1091,19 @@ export function enforceRtlPersianLinesNative(text: string, isFa: boolean): strin
 }
 
 export function scrubLeakedInternalsNative(text: string): string {
-	return callFormatterUnaryString((s) => s.fast_scrub_leaked_internals, text);
+	return callFormatterUnaryString("fast_scrub_leaked_internals", text);
 }
 
 export function stripSpeakerPrefixesNative(text: string): string {
-	return callFormatterUnaryString((s) => s.fast_strip_speaker_prefixes, text);
+	return callFormatterUnaryString("fast_strip_speaker_prefixes", text);
 }
 
 export function isValidPublicHttpHostnameNative(hostname: string): boolean {
-	return callBoolFfi((s) => s.fast_is_valid_public_http_hostname, hostname);
+	return callBoolFfi("fast_is_valid_public_http_hostname", hostname);
 }
 
 export function isLikelyImageUrlNative(url: string): boolean {
-	if (callBoolFfi((s) => s.fast_is_likely_image_url, url)) return true;
+	if (callBoolFfi("fast_is_likely_image_url", url)) return true;
 	return (
 		!isNativeFfiAvailable() &&
 		/\.(?:jpe?g|png|webp|gif|bmp|svg|ico)(?:[?#].*)?$/i.test((url || "").trim())
@@ -1007,19 +1111,25 @@ export function isLikelyImageUrlNative(url: string): boolean {
 }
 
 export function sanitizeUrlNative(rawUrl: string): string | null {
-	return callUnaryScratch((s) => s.fast_sanitize_url, rawUrl, readScratchOptionalString, null);
+	return callUnaryScratch("fast_sanitize_url", rawUrl, readScratchOptionalString, null);
 }
 
 export function stripRichButtonsNative(markdown: string): string {
-	if (!markdown || !markdown.includes("<tg-button")) return markdown || "";
+	if (
+		!markdown ||
+		!markdown.includes("<") ||
+		(!markdown.includes("<tg-button") && !HAS_TG_BTN_CI_RE.test(markdown))
+	) {
+		return markdown || "";
+	}
 	const ffi = loadUnifiedFfi();
 	const fn = ffi?.symbols?.fast_strip_rich_buttons;
 	if (typeof fn === "function") {
 		try {
-			const { ptrVal, len, _keepAlive } = encodeArgSafe(markdown);
+			const { ptrVal, len, buf } = encodeArgSafe(markdown);
 			sharedOutLenBuf[0] = 0n;
 			const resPtr = fn(ptrVal, len, sharedOutLenPtr);
-			keepAlive(_keepAlive, sharedOutLenBuf);
+			keepAlive(buf, sharedOutLenBuf);
 			return readScratchStringOrUnchanged(resPtr, markdown);
 		} catch {}
 	}
@@ -1032,10 +1142,10 @@ export function formatAsExpandableQuoteNative(html: string): string {
 	const fn = ffi?.symbols?.fast_format_as_expandable_quote;
 	if (typeof fn === "function") {
 		try {
-			const { ptrVal, len, _keepAlive } = encodeArgSafe(html);
+			const { ptrVal, len, buf } = encodeArgSafe(html);
 			sharedOutLenBuf[0] = 0n;
 			const resPtr = fn(ptrVal, len, sharedOutLenPtr);
-			keepAlive(_keepAlive, sharedOutLenBuf);
+			keepAlive(buf, sharedOutLenBuf);
 			return readScratchStringOrUnchanged(resPtr, html);
 		} catch {}
 	}
@@ -1050,10 +1160,10 @@ export function formatConditionalExpandableQuoteNative(html: string, minLength: 
 	const fn = ffi?.symbols?.fast_format_conditional_expandable_quote;
 	if (typeof fn === "function") {
 		try {
-			const { ptrVal, len, _keepAlive } = encodeArgSafe(html);
+			const { ptrVal, len, buf } = encodeArgSafe(html);
 			sharedOutLenBuf[0] = 0n;
 			const resPtr = fn(ptrVal, len, min, sharedOutLenPtr);
-			keepAlive(_keepAlive, sharedOutLenBuf);
+			keepAlive(buf, sharedOutLenBuf);
 			return readScratchStringOrUnchanged(resPtr, html);
 		} catch {}
 	}
@@ -1061,15 +1171,15 @@ export function formatConditionalExpandableQuoteNative(html: string, minLength: 
 }
 
 export function preserveRichMarkdownLineBreaksNative(markdown: string): string {
-	return callFormatterUnaryString((s) => s.fast_preserve_rich_markdown_line_breaks, markdown);
+	return callFormatterUnaryString("fast_preserve_rich_markdown_line_breaks", markdown);
 }
 
 export function isStandaloneShellCommandNative(text: string): boolean {
-	return callBoolFfi((s) => s.fast_is_standalone_shell_command, text);
+	return callBoolFfi("fast_is_standalone_shell_command", text);
 }
 
 export function stripShellPromptsNative(code: string): string {
-	return callFormatterUnaryString((s) => s.fast_strip_shell_prompts, code);
+	return callFormatterUnaryString("fast_strip_shell_prompts", code);
 }
 
 export function extractCodeAndCommandCopyItemsNative(
@@ -1077,7 +1187,7 @@ export function extractCodeAndCommandCopyItemsNative(
 	isFa: boolean,
 ): Array<Record<string, unknown>> {
 	return callFlaggedScratch(
-		(s) => s.fast_extract_code_and_command_copy_items,
+		"fast_extract_code_and_command_copy_items",
 		markdown,
 		isFa ? 1 : 0,
 		(r) => readScratchJson<Array<Record<string, unknown>>>(r, []),
@@ -1113,9 +1223,9 @@ export function parsePersianNumberNative(str: string): number | null {
 	const ffi = loadUnifiedFfi();
 	if (!ffi || typeof ffi.symbols.fast_parse_persian_number !== "function") return null;
 	try {
-		const { ptrVal, len, _keepAlive } = encodeArgSafe(str);
+		const { ptrVal, len, buf } = encodeArgSafe(str);
 		const val = ffi.symbols.fast_parse_persian_number(ptrVal, len);
-		keepAlive(_keepAlive);
+		keepAlive(buf);
 		return Number.isFinite(val) ? val : null;
 	} catch {
 		return null;
@@ -1129,15 +1239,15 @@ export function resolveAssetItemNative(
 	const ffi = loadUnifiedFfi();
 	if (!ffi || typeof ffi.symbols.fast_resolve_asset_item !== "function") return null;
 	try {
-		const a = encodeMultiArg(assetPart);
-		const u = encodeMultiArg(unit ?? "");
+		const a = encodeInput(assetPart);
+		const u = encodeAuxInput(unit ?? "");
 		sharedOutLenBuf[0] = 0n;
 		const resPtr = ffi.symbols.fast_resolve_asset_item(
-			ptr(a.buf),
+			a.ptrVal,
 			a.len,
-			ptr(u.buf),
+			u.ptrVal,
 			u.len,
-			ptr(sharedOutLenBuf),
+			sharedOutLenPtr,
 		);
 		keepAlive(a.buf, u.buf, sharedOutLenBuf);
 		return !resPtr || sharedOutLenBuf[0] === 0n
@@ -1153,7 +1263,7 @@ export function tryExtractQuantityAndAssetNative(
 ): NativeInstantTriggerMatch | null {
 	if (!cleanText) return null;
 	return callUnaryScratch(
-		(s) => s.fast_try_extract_quantity_and_asset,
+		"fast_try_extract_quantity_and_asset",
 		cleanText,
 		(r) =>
 			!r || sharedOutLenBuf[0] === 0n
@@ -1166,7 +1276,7 @@ export function tryExtractQuantityAndAssetNative(
 export function matchInstantPriceTriggerNative(rawText: string): NativeInstantTriggerMatch {
 	if (!rawText) return { matched: false };
 	return callUnaryScratch(
-		(s) => s.fast_match_instant_price_trigger,
+		"fast_match_instant_price_trigger",
 		rawText,
 		(r) =>
 			!r || sharedOutLenBuf[0] === 0n
@@ -1245,9 +1355,9 @@ export function fastParseDurationMsNative(input: string): number | null | undefi
 	const ffi = loadUnifiedFfi();
 	if (!ffi) return undefined;
 	try {
-		const { ptrVal, len, _keepAlive } = encodeArgSafe(input);
+		const { ptrVal, len, buf } = encodeArgSafe(input);
 		const raw = ffi.symbols.fast_parse_duration_ms(ptrVal, len);
-		keepAlive(_keepAlive);
+		keepAlive(buf);
 		const num = Number(raw);
 		return num > 0 ? num : null;
 	} catch {
@@ -1265,13 +1375,13 @@ export function fastNextCronOccurrenceNative(
 		return ffi ? { status: "none" } : { status: "unavailable" };
 	}
 	try {
-		const exprArg = encodeMultiArg(expr);
-		const tzArg = encodeMultiArg(tz);
+		const exprArg = encodeInput(expr);
+		const tzArg = encodeAuxInput(tz);
 		const raw = ffi.symbols.fast_next_cron_occurrence(
-			ptr(exprArg.buf),
+			exprArg.ptrVal,
 			exprArg.len,
 			Math.trunc(fromTimeMs),
-			ptr(tzArg.buf),
+			tzArg.ptrVal,
 			tzArg.len,
 		);
 		keepAlive(exprArg.buf, tzArg.buf);
@@ -1293,15 +1403,15 @@ export function fastComputeNextRunNative(
 	}
 	try {
 		const kindArg = encodeMultiArg(kind);
-		const exprArg = encodeMultiArg(expr);
-		const tzArg = encodeMultiArg(tz);
+		const exprArg = encodeInput(expr);
+		const tzArg = encodeAuxInput(tz);
 		const raw = ffi.symbols.fast_compute_next_run(
-			ptr(kindArg.buf),
+			kindArg.ptrVal,
 			kindArg.len,
-			ptr(exprArg.buf),
+			exprArg.ptrVal,
 			exprArg.len,
 			Math.trunc(fromTimeMs),
-			ptr(tzArg.buf),
+			tzArg.ptrVal,
 			tzArg.len,
 		);
 		keepAlive(kindArg.buf, exprArg.buf, tzArg.buf);
@@ -1319,16 +1429,16 @@ export function fastParseScheduleDescriptorNative(
 	const ffi = loadUnifiedFfi();
 	if (!ffi || !Number.isFinite(nowMs)) return null;
 	try {
-		const schedArg = encodeMultiArg(schedule);
-		const tzArg = encodeMultiArg(tz);
+		const schedArg = encodeInput(schedule);
+		const tzArg = encodeAuxInput(tz);
 		sharedOutLenBuf[0] = 0n;
 		const resPtr = ffi.symbols.fast_parse_schedule_descriptor(
-			ptr(schedArg.buf),
+			schedArg.ptrVal,
 			schedArg.len,
 			Math.trunc(nowMs),
-			ptr(tzArg.buf),
+			tzArg.ptrVal,
 			tzArg.len,
-			ptr(sharedOutLenBuf),
+			sharedOutLenPtr,
 		);
 		keepAlive(schedArg.buf, tzArg.buf, sharedOutLenBuf);
 		return readScratchJson<CronScheduleOutcomeNative | null>(resPtr, null);
@@ -1341,10 +1451,10 @@ export function fastParseCronFieldsNative(expr: string): CronFieldsNative | null
 	const ffi = loadUnifiedFfi();
 	if (!ffi) return undefined;
 	try {
-		const { ptrVal, len, _keepAlive } = encodeArgSafe(expr);
+		const { ptrVal, len, buf } = encodeArgSafe(expr);
 		sharedOutLenBuf[0] = 0n;
-		const resPtr = ffi.symbols.fast_parse_cron_fields(ptrVal, len, ptr(sharedOutLenBuf));
-		keepAlive(_keepAlive, sharedOutLenBuf);
+		const resPtr = ffi.symbols.fast_parse_cron_fields(ptrVal, len, sharedOutLenPtr);
+		keepAlive(buf, sharedOutLenBuf);
 		return readScratchJson<CronFieldsNative | null>(resPtr, null);
 	} catch {
 		return undefined;
@@ -1352,12 +1462,12 @@ export function fastParseCronFieldsNative(expr: string): CronFieldsNative | null
 }
 
 export function containsSystemPromptLeakNative(text: string): boolean {
-	return callBoolFfi((s) => s.fast_contains_system_prompt_leak, text);
+	return callBoolFfi("fast_contains_system_prompt_leak", text);
 }
 
 export function renderModernStatusCardNative(itemsJson: string, isFa: boolean): string {
 	return callFlaggedScratch(
-		(s) => s.fast_render_modern_status_card,
+		"fast_render_modern_status_card",
 		itemsJson,
 		isFa ? 1 : 0,
 		(r) => readScratchStringOrUnchanged(r, ""),
@@ -1367,7 +1477,7 @@ export function renderModernStatusCardNative(itemsJson: string, isFa: boolean): 
 
 export function renderCompactKeyValueNative(pairsJson: string): string {
 	return callUnaryScratch(
-		(s) => s.fast_render_compact_key_value,
+		"fast_render_compact_key_value",
 		pairsJson,
 		(r) => readScratchStringOrUnchanged(r, ""),
 		"",
@@ -1375,29 +1485,19 @@ export function renderCompactKeyValueNative(pairsJson: string): string {
 }
 
 function callTimedItemsNative(
-	selector: (
-		s: UnifiedCoreFfi["symbols"],
-	) =>
-		| ((
-				p: ReturnType<typeof ptr>,
-				l: number,
-				f: number,
-				now: number,
-				o: ReturnType<typeof ptr>,
-		  ) => unknown)
-		| undefined,
+	symbolName: "fast_render_tool_status_table" | "fast_render_grouped_tool_status_markdown",
 	itemsJson: string,
 	isFa: boolean,
 	nowMs: number,
 ): string {
 	const ffi = loadUnifiedFfi();
-	const fn = ffi?.symbols ? selector(ffi.symbols) : undefined;
+	const fn = ffi?.symbols?.[symbolName];
 	if (typeof fn !== "function") return "";
 	try {
-		const { ptrVal, len, _keepAlive } = encodeArgSafe(itemsJson);
+		const { ptrVal, len, buf } = encodeArgSafe(itemsJson);
 		sharedOutLenBuf[0] = 0n;
-		const resPtr = fn(ptrVal, len, isFa ? 1 : 0, nowMs, ptr(sharedOutLenBuf));
-		keepAlive(_keepAlive, sharedOutLenBuf);
+		const resPtr = fn(ptrVal, len, isFa ? 1 : 0, nowMs, sharedOutLenPtr);
+		keepAlive(buf, sharedOutLenBuf);
 		return readScratchStringOrUnchanged(resPtr, "");
 	} catch {
 		return "";
@@ -1405,29 +1505,17 @@ function callTimedItemsNative(
 }
 
 function callElapsedItemsNative(
-	selector: (
-		s: UnifiedCoreFfi["symbols"],
-	) =>
-		| ((
-				p: ReturnType<typeof ptr>,
-				l: number,
-				f: number,
-				hasEl: number,
-				el: number,
-				now: number,
-				o: ReturnType<typeof ptr>,
-		  ) => unknown)
-		| undefined,
+	symbolName: "fast_render_single_line_tool_markdown" | "fast_render_mira_thinking_text",
 	itemsJson: string,
 	isFa: boolean,
 	elapsedSec: number | undefined,
 	nowMs: number,
 ): string {
 	const ffi = loadUnifiedFfi();
-	const fn = ffi?.symbols ? selector(ffi.symbols) : undefined;
+	const fn = ffi?.symbols?.[symbolName];
 	if (typeof fn !== "function") return "";
 	try {
-		const { ptrVal, len, _keepAlive } = encodeArgSafe(itemsJson);
+		const { ptrVal, len, buf } = encodeArgSafe(itemsJson);
 		sharedOutLenBuf[0] = 0n;
 		const resPtr = fn(
 			ptrVal,
@@ -1436,9 +1524,9 @@ function callElapsedItemsNative(
 			elapsedSec !== undefined ? 1 : 0,
 			elapsedSec ?? 0,
 			nowMs,
-			ptr(sharedOutLenBuf),
+			sharedOutLenPtr,
 		);
-		keepAlive(_keepAlive, sharedOutLenBuf);
+		keepAlive(buf, sharedOutLenBuf);
 		return readScratchStringOrUnchanged(resPtr, "");
 	} catch {
 		return "";
@@ -1450,7 +1538,7 @@ export function renderToolStatusTableNative(
 	isFa: boolean,
 	nowMs = Date.now(),
 ): string {
-	return callTimedItemsNative((s) => s.fast_render_tool_status_table, itemsJson, isFa, nowMs);
+	return callTimedItemsNative("fast_render_tool_status_table", itemsJson, isFa, nowMs);
 }
 
 export function renderSingleLineToolMarkdownNative(
@@ -1460,7 +1548,7 @@ export function renderSingleLineToolMarkdownNative(
 	nowMs = Date.now(),
 ): string {
 	return callElapsedItemsNative(
-		(s) => s.fast_render_single_line_tool_markdown,
+		"fast_render_single_line_tool_markdown",
 		itemsJson,
 		isFa,
 		elapsedSec,
@@ -1475,7 +1563,7 @@ export function renderMiraThinkingTextNative(
 	nowMs = Date.now(),
 ): string {
 	return callElapsedItemsNative(
-		(s) => s.fast_render_mira_thinking_text,
+		"fast_render_mira_thinking_text",
 		itemsJson,
 		isFa,
 		elapsedSec,
@@ -1507,7 +1595,7 @@ const DEFAULT_NATIVE_PHASE_SPEC: NativePhaseSpec = {
 
 export function resolvePhaseSpecNative(itemJson: string, isFa: boolean): NativePhaseSpec {
 	return callFlaggedScratch(
-		(s) => s.fast_resolve_phase_spec,
+		"fast_resolve_phase_spec",
 		itemJson,
 		isFa ? 1 : 0,
 		(r) => readScratchJson<NativePhaseSpec>(r, DEFAULT_NATIVE_PHASE_SPEC),
@@ -1520,12 +1608,7 @@ export function renderGroupedToolStatusMarkdownNative(
 	isFa: boolean,
 	nowMs = Date.now(),
 ): string {
-	return callTimedItemsNative(
-		(s) => s.fast_render_grouped_tool_status_markdown,
-		itemsJson,
-		isFa,
-		nowMs,
-	);
+	return callTimedItemsNative("fast_render_grouped_tool_status_markdown", itemsJson, isFa, nowMs);
 }
 
 // ============================================================================
@@ -1559,12 +1642,12 @@ export function countPdfPagesNative(buf: Uint8Array): number | null {
 }
 
 export function musicNormalizeNative(text: string): string {
-	return callFormatterUnaryString((s) => s.fast_music_normalize, text);
+	return callFormatterUnaryString("fast_music_normalize", text);
 }
 
 export function musicMatchJsonNative<T>(req: Record<string, unknown>): T | null {
 	return callUnaryScratch(
-		(s) => s.fast_music_match_json,
+		"fast_music_match_json",
 		JSON.stringify(req),
 		(r) => readScratchJson<T | null>(r, null),
 		null,
@@ -1584,7 +1667,7 @@ export interface NativeMediaProbeInfo {
 export function probeMediaPathNative(filePath: string): NativeMediaProbeInfo | null {
 	if (!filePath) return null;
 	return callUnaryScratch(
-		(s) => s.fast_probe_media_path,
+		"fast_probe_media_path",
 		filePath,
 		(r) => readScratchJson<NativeMediaProbeInfo | null>(r, null),
 		null,
@@ -1592,21 +1675,29 @@ export function probeMediaPathNative(filePath: string): NativeMediaProbeInfo | n
 }
 
 export function sanitizeUnclosedRichTagsNative(markdown: string): string {
-	return callFormatterUnaryString((s) => s.fast_sanitize_unclosed_rich_tags, markdown);
+	if (!markdown || !markdown.includes("<")) return markdown || "";
+	return callFormatterUnaryString("fast_sanitize_unclosed_rich_tags", markdown);
 }
 
 export function enforceMaxButtonsPerRowNative(markdown: string): string {
-	return callFormatterUnaryString((s) => s.fast_enforce_max_buttons_per_row, markdown);
+	if (
+		!markdown ||
+		!markdown.includes("<") ||
+		(!markdown.includes("<tg-button-row") && !HAS_TG_BTN_ROW_CI_RE.test(markdown))
+	) {
+		return markdown || "";
+	}
+	return callFormatterUnaryString("fast_enforce_max_buttons_per_row", markdown);
 }
 
 export function sanitizeUserEnvelopeNative(text: string): string {
 	if (!text) return "";
-	return callFormatterUnaryString((s) => s.fast_sanitize_user_envelope, text).trim();
+	return callFormatterUnaryString("fast_sanitize_user_envelope", text).trim();
 }
 
 export function codeGraphJsonNative<T>(req: Record<string, unknown>): T | null {
 	return callUnaryScratch(
-		(s) => s.fast_code_graph_json,
+		"fast_code_graph_json",
 		JSON.stringify(req),
 		(r) => readScratchJson<T | null>(r, null),
 		null,
@@ -1627,7 +1718,7 @@ export interface ParsedTelegramQuote {
 export function extractQuoteFromMessageNative(message: unknown): ParsedTelegramQuote | null {
 	if (!message || typeof message !== "object") return null;
 	return callUnaryScratch(
-		(s) => s.fast_extract_quote_from_message,
+		"fast_extract_quote_from_message",
 		JSON.stringify(message),
 		(r) => readScratchJson<ParsedTelegramQuote | null>(r, null),
 		null,

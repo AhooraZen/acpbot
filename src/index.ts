@@ -6,10 +6,14 @@ import { BOT_MENU_COMMANDS } from "./handlers/commands";
 import { SessionStore } from "./store";
 import { isNativeFfiAvailable } from "./utils/native-core";
 
+const SHUTDOWN_TIMEOUT_MS = 4_000;
+
 async function registerBotCommands(bot: ReturnType<typeof createAcpBot>["bot"]): Promise<void> {
 	const commands = BOT_MENU_COMMANDS.map((c) => ({ ...c }));
-	await bot.api.setMyCommands(commands);
-	await bot.api.setMyCommands(commands, { scope: { type: "all_private_chats" } });
+	await Promise.all([
+		bot.api.setMyCommands(commands),
+		bot.api.setMyCommands(commands, { scope: { type: "all_private_chats" } }),
+	]);
 }
 
 async function main(): Promise<void> {
@@ -30,14 +34,14 @@ async function main(): Promise<void> {
 
 	const { bot, mcpBridge, albums } = createAcpBot(config, store, acp);
 
-	await registerBotCommands(bot).catch((err) => {
+	// Cache bot.botInfo via single getMe() so run(bot) skips duplicate init and group middleware has botInfo immediately.
+	await bot.init();
+	const me = bot.botInfo;
+
+	// Sync Telegram slash command menu asynchronously so polling starts without extra API round-trips.
+	void registerBotCommands(bot).catch((err) => {
 		console.warn("[acpbot] setMyCommands failed:", err);
 	});
-
-	const me = await bot.api.getMe();
-	console.log(
-		`[acpbot] started @${me.username} | mcp=127.0.0.1:${mcpBridge.port} | native=${nativeOk} | users=${config.allowedUserIds.size} | cwd=${config.defaultCwd}`,
-	);
 
 	const runner = run(bot, {
 		runner: {
@@ -47,20 +51,39 @@ async function main(): Promise<void> {
 		},
 	});
 
+	console.log(
+		`[acpbot] started @${me.username} | mcp=127.0.0.1:${mcpBridge.port} | native=${nativeOk} | users=${config.allowedUserIds.size} | cwd=${config.defaultCwd}`,
+	);
+
 	let shuttingDown = false;
 	const shutdown = async (signal: string) => {
-		if (shuttingDown) return;
+		if (shuttingDown) {
+			process.exit(1);
+		}
 		shuttingDown = true;
 		console.log(`[acpbot] shutting down (${signal})...`);
+
 		albums.clear();
-		try {
-			if (runner.isRunning()) {
-				await runner.stop();
-			}
-		} catch {}
 		mcpBridge.stop();
-		await acp.shutdown().catch(() => {});
-		store.close();
+
+		// Stop runner polling and shut down ACP concurrently (avoids deadlock if an in-flight turn awaits ACP).
+		const stopRunner = runner.isRunning() ? runner.stop().catch(() => {}) : Promise.resolve();
+		const stopAcp = acp.shutdown().catch(() => {});
+
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<void>((resolve) => {
+			timer = setTimeout(resolve, SHUTDOWN_TIMEOUT_MS);
+			timer.unref();
+		});
+
+		try {
+			await Promise.race([Promise.allSettled([stopRunner, stopAcp]), timeout]);
+		} finally {
+			if (timer) clearTimeout(timer);
+			try {
+				store.close();
+			} catch {}
+		}
 		process.exit(0);
 	};
 

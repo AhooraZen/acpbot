@@ -37,8 +37,8 @@ export function setBounded<K = unknown, V = unknown>(
 }
 
 // Drop entries older than ttlMs (requires {timestamp} values); returns count removed.
-export function evictExpired<V extends { timestamp: number }>(
-	map: Map<unknown, V>,
+export function evictExpired<K, V extends { timestamp: number }>(
+	map: Map<K, V>,
 	ttlMs: number,
 ): number {
 	const now = Date.now();
@@ -52,7 +52,7 @@ export function evictExpired<V extends { timestamp: number }>(
 	return removed;
 }
 
-const mapLastEvictedAt = new WeakMap<Map<unknown, any>, number>();
+const mapLastEvictedAt = new WeakMap<object, number>();
 
 /**
  * Drop entries older than ttlMs, but only if at least minIntervalMs has passed
@@ -60,18 +60,18 @@ const mapLastEvictedAt = new WeakMap<Map<unknown, any>, number>();
  * Defaults minIntervalMs to 5000 (5s).
  * Accepts optional custom lastEvictMap (defaults to internal WeakMap).
  */
-export function evictExpiredThrottled<V extends { timestamp: number }>(
-	map: Map<unknown, V>,
+export function evictExpiredThrottled<K, V extends { timestamp: number }>(
+	map: Map<K, V>,
 	ttlMs: number,
 	minIntervalMs = 5000,
-	lastEvictMap: WeakMap<Map<unknown, any>, number> = mapLastEvictedAt,
+	lastEvictMap: WeakMap<object, number> = mapLastEvictedAt,
 ): number {
 	const now = Date.now();
-	const last = lastEvictMap.get(map as Map<unknown, any>) ?? 0;
+	const last = lastEvictMap.get(map) ?? 0;
 	if (now - last < minIntervalMs) {
 		return 0;
 	}
-	lastEvictMap.set(map as Map<unknown, any>, now);
+	lastEvictMap.set(map, now);
 	return evictExpired(map, ttlMs);
 }
 

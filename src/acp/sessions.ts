@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AcpSessionSummary } from "./types";
@@ -10,10 +11,42 @@ interface LocalConversationRow {
 	last_modified_time: string;
 }
 
+interface LocalDbCacheEntry {
+	readonly signature: string;
+	readonly sessions: readonly AcpSessionSummary[];
+}
+
+const MAX_LOCAL_DB_CACHE_ENTRIES = 8;
+const localDbCache = new Map<string, LocalDbCacheEntry>();
+
 export function resolveAppDataDir(explicitDir?: string): string {
 	if (explicitDir !== undefined) return explicitDir;
 	const envDir = process.env.AGY_APP_DATA_DIR?.trim();
 	return envDir || join(homedir(), ".gemini/antigravity-cli");
+}
+
+function decodeFileUri(uri: string): string {
+	// Fast path for standard local POSIX URIs: file:///path/to/dir (no query/hash)
+	if (
+		uri.startsWith("file:///") &&
+		uri.indexOf("?", 8) === -1 &&
+		uri.indexOf("#", 8) === -1
+	) {
+		const rawPath = uri.slice(7);
+		if (rawPath.indexOf("%") === -1) return rawPath;
+		try {
+			return decodeURIComponent(rawPath);
+		} catch {
+			return uri;
+		}
+	}
+	try {
+		const pathname = decodeURIComponent(new URL(uri).pathname);
+		if (pathname) return pathname;
+	} catch {
+		return uri;
+	}
+	return "";
 }
 
 export function normalizeWorkspaceUri(rawUris: string): string {
@@ -26,17 +59,14 @@ export function normalizeWorkspaceUri(rawUris: string): string {
 		return "";
 	}
 	if (!Array.isArray(parsed)) return "";
-	for (const entry of parsed) {
+	for (let i = 0; i < parsed.length; i++) {
+		const entry: unknown = parsed[i];
 		if (typeof entry !== "string") continue;
 		const val = entry.trim();
 		if (!val) continue;
 		if (val.startsWith("file://")) {
-			try {
-				const pathname = decodeURIComponent(new URL(val).pathname);
-				if (pathname) return pathname;
-			} catch {
-				return val;
-			}
+			const pathname = decodeFileUri(val);
+			if (pathname) return pathname;
 		} else {
 			return val;
 		}
@@ -45,25 +75,76 @@ export function normalizeWorkspaceUri(rawUris: string): string {
 }
 
 const SQLITE_TIMESTAMP_SPACE_RE = /^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})/;
-const SUB_MS_FRACTION_RE = /(\.\d{3})\d+/;
 
 export function normalizeModifiedTime(rawTime: string): string | undefined {
 	const trimmed = rawTime.trim();
-	if (!trimmed || trimmed.startsWith("0001-01-01")) return undefined;
-	let iso = trimmed.replace(SQLITE_TIMESTAMP_SPACE_RE, "$1T$2");
-	iso = iso.replace(SUB_MS_FRACTION_RE, "$1");
+	if (!trimmed || (trimmed.charCodeAt(0) === 48 && trimmed.startsWith("0001-01-01"))) {
+		return undefined;
+	}
+	let iso = trimmed;
+	if (iso.length >= 19 && iso.charCodeAt(10) === 32) {
+		if (
+			iso.charCodeAt(4) === 45 &&
+			iso.charCodeAt(7) === 45 &&
+			iso.charCodeAt(11) !== 32 &&
+			iso.charCodeAt(13) === 58 &&
+			iso.charCodeAt(16) === 58
+		) {
+			iso = `${iso.slice(0, 10)}T${iso.slice(11)}`;
+		} else {
+			iso = iso.replace(SQLITE_TIMESTAMP_SPACE_RE, "$1T$2");
+		}
+	}
+	const dot = iso.indexOf(".", 18);
+	if (dot !== -1) {
+		let digitEnd = dot + 1;
+		while (digitEnd < iso.length) {
+			const code = iso.charCodeAt(digitEnd);
+			if (code < 48 || code > 57) break;
+			digitEnd++;
+		}
+		if (digitEnd - dot > 4) {
+			iso = `${iso.slice(0, dot + 4)}${iso.slice(digitEnd)}`;
+		}
+	}
 	const ms = Date.parse(iso);
 	return Number.isFinite(ms) ? iso : undefined;
 }
 
 export function parseUpdatedAtMs(iso?: string): number {
-	if (!iso || iso.startsWith("0001-01-01")) return 0;
+	if (!iso || (iso.charCodeAt(0) === 48 && iso.startsWith("0001-01-01"))) return 0;
 	const ms = Date.parse(iso);
 	return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
+function getDbStatSignature(dbPath: string): string | null {
+	try {
+		const main = statSync(dbPath, { bigint: true });
+		let walSig = "";
+		try {
+			const wal = statSync(`${dbPath}-wal`, { bigint: true });
+			walSig = `${wal.ino}:${wal.size}:${wal.mtimeNs}:${wal.ctimeNs}`;
+		} catch {
+			// No WAL file present
+		}
+		return `${main.ino}:${main.size}:${main.mtimeNs}:${main.ctimeNs}|${walSig}`;
+	} catch {
+		return null;
+	}
+}
+
 export function readLocalConversationsDb(dbPath: string): AcpSessionSummary[] {
 	if (!dbPath) return [];
+	const signature = getDbStatSignature(dbPath);
+	if (!signature) {
+		localDbCache.delete(dbPath);
+		return [];
+	}
+	const cached = localDbCache.get(dbPath);
+	if (cached && cached.signature === signature) {
+		return cached.sessions.slice();
+	}
+
 	let db: Database | null = null;
 	try {
 		db = new Database(dbPath, { readonly: true });
@@ -76,8 +157,9 @@ export function readLocalConversationsDb(dbPath: string): AcpSessionSummary[] {
 			.all();
 
 		const sessions: AcpSessionSummary[] = [];
-		for (const row of rows) {
-			if (!row.conversation_id) continue;
+		for (let i = 0; i < rows.length; i++) {
+			const row = rows[i];
+			if (!row || !row.conversation_id) continue;
 			const updatedAt = normalizeModifiedTime(row.last_modified_time ?? "");
 			sessions.push({
 				sessionId: row.conversation_id,
@@ -86,8 +168,17 @@ export function readLocalConversationsDb(dbPath: string): AcpSessionSummary[] {
 				...(updatedAt ? { updatedAt } : {}),
 			});
 		}
-		return sessions;
+
+		if (localDbCache.has(dbPath)) {
+			localDbCache.delete(dbPath);
+		} else if (localDbCache.size >= MAX_LOCAL_DB_CACHE_ENTRIES) {
+			const oldest = localDbCache.keys().next();
+			if (!oldest.done) localDbCache.delete(oldest.value);
+		}
+		localDbCache.set(dbPath, { signature, sessions });
+		return sessions.slice();
 	} catch {
+		localDbCache.delete(dbPath);
 		return [];
 	} finally {
 		try {
@@ -102,26 +193,30 @@ export function mergeSessionsWithLocalDb(
 	acpSessions: readonly AcpSessionSummary[],
 	localSessions: readonly AcpSessionSummary[],
 ): AcpSessionSummary[] {
+	if (acpSessions.length === 0 && localSessions.length === 0) return [];
+
 	const merged = new Map<string, AcpSessionSummary>();
 	for (let i = 0; i < acpSessions.length; i++) {
-		const session = acpSessions[i]!;
-		merged.set(session.sessionId, session);
+		const session = acpSessions[i];
+		if (session) merged.set(session.sessionId, session);
 	}
 	for (let i = 0; i < localSessions.length; i++) {
-		const session = localSessions[i]!;
-		if (!merged.has(session.sessionId)) {
+		const session = localSessions[i];
+		if (session && !merged.has(session.sessionId)) {
 			merged.set(session.sessionId, session);
 		}
 	}
 	// Precompute epoch ms once (Schwartzian transform) instead of Date.parse inside comparator
-	const keyed: Array<{ session: AcpSessionSummary; ms: number }> = [];
+	const keyed = new Array<{ session: AcpSessionSummary; ms: number }>(merged.size);
+	let idx = 0;
 	for (const session of merged.values()) {
-		keyed.push({ session, ms: parseUpdatedAtMs(session.updatedAt) });
+		keyed[idx++] = { session, ms: parseUpdatedAtMs(session.updatedAt) };
 	}
 	keyed.sort((a, b) => b.ms - a.ms);
 	const out = new Array<AcpSessionSummary>(keyed.length);
 	for (let i = 0; i < keyed.length; i++) {
-		out[i] = keyed[i]!.session;
+		const item = keyed[i];
+		if (item) out[i] = item.session;
 	}
 	return out;
 }

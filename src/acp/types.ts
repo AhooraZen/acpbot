@@ -256,6 +256,107 @@ export const JsonRpcEnvelopeSchema = z.object({
 		})
 		.optional(),
 });
+export type JsonRpcEnvelope = z.infer<typeof JsonRpcEnvelopeSchema>;
+export type AcpTextContent = z.infer<typeof AcpTextContentSchema>;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isAcpTextContent(value: unknown): value is AcpTextContent {
+	if (!isPlainRecord(value)) return false;
+	if (typeof value.type !== "string") return false;
+	if (value.text !== undefined && typeof value.text !== "string") return false;
+	return true;
+}
+
+/**
+ * Fast boundary validator for inbound JSON-RPC 2.0 envelopes.
+ * Enforces the exact same contract as `JsonRpcEnvelopeSchema` without Zod object allocation overhead.
+ */
+export function parseJsonRpcEnvelopeFast(raw: unknown): JsonRpcEnvelope | null {
+	if (!isPlainRecord(raw)) return null;
+
+	const jsonrpc = raw.jsonrpc;
+	if (jsonrpc !== undefined && jsonrpc !== "2.0") return null;
+
+	const id = raw.id;
+	if (id !== undefined && typeof id !== "number" && typeof id !== "string") return null;
+
+	const method = raw.method;
+	if (method !== undefined && typeof method !== "string") return null;
+
+	const rawError = raw.error;
+	let error: JsonRpcEnvelope["error"];
+	if (rawError !== undefined) {
+		if (!isPlainRecord(rawError)) return null;
+		if (typeof rawError.code !== "number" || typeof rawError.message !== "string") return null;
+		error =
+			rawError.data !== undefined
+				? { code: rawError.code, message: rawError.message, data: rawError.data }
+				: { code: rawError.code, message: rawError.message };
+	}
+
+	return {
+		jsonrpc,
+		id,
+		method,
+		params: raw.params,
+		result: raw.result,
+		error,
+	};
+}
+
+/**
+ * Fast boundary parser for `session/update` notifications.
+ * Uses strict manual guards for hot streaming chunk events (95%+ of traffic) and delegates
+ * rarer structured updates to `AcpSessionUpdateSchema` once (eliminating double Zod parsing).
+ */
+export function parseSessionUpdateNotificationFast(
+	params: unknown,
+): { readonly sessionId: string; readonly update: AcpSessionUpdate } | null {
+	if (!isPlainRecord(params)) return null;
+	const sessionId = params.sessionId;
+	if (typeof sessionId !== "string") return null;
+
+	const rawUpdate = params.update;
+	if (!isPlainRecord(rawUpdate)) return null;
+	const kind = rawUpdate.sessionUpdate;
+	if (typeof kind !== "string") return null;
+
+	if (kind === "agent_message_chunk") {
+		if (!isAcpTextContent(rawUpdate.content)) return null;
+		const messageId = rawUpdate.messageId;
+		if (messageId !== undefined && typeof messageId !== "string") return null;
+		return {
+			sessionId,
+			update:
+				messageId !== undefined
+					? { sessionUpdate: "agent_message_chunk", content: rawUpdate.content, messageId }
+					: { sessionUpdate: "agent_message_chunk", content: rawUpdate.content },
+		};
+	}
+
+	if (kind === "agent_thought_chunk" || kind === "user_message_chunk") {
+		if (!isAcpTextContent(rawUpdate.content)) return null;
+		return {
+			sessionId,
+			update: { sessionUpdate: kind, content: rawUpdate.content },
+		};
+	}
+
+	if (kind === "usage_update") {
+		if (typeof rawUpdate.used !== "number" || typeof rawUpdate.size !== "number") return null;
+		return {
+			sessionId,
+			update: { sessionUpdate: "usage_update", used: rawUpdate.used, size: rawUpdate.size },
+		};
+	}
+
+	const parsed = AcpSessionUpdateSchema.safeParse(rawUpdate);
+	if (!parsed.success) return null;
+	return { sessionId, update: parsed.data };
+}
 
 export interface AcpSessionCache {
 	sessionId: string;

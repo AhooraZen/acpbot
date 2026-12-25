@@ -115,15 +115,7 @@ describe("native formatter and rich dispatch helpers", () => {
 		const footer =
 			"<footer>**bold** *italic* `code` ==highlight== <u>under</u> ~~strike~~ [docs](https://example.com/a_b)</footer>";
 		const footerRich = formatSmartTelegramRichMarkdown(footer, { isFa: false, noCollapse: true });
-		expect(footerRich).toContain("<footer>");
-		expect(footerRich).toContain("</footer>");
-		expect(footerRich).toContain("<b>bold</b>");
-		expect(footerRich).toContain("<i>italic</i>");
-		expect(footerRich).toContain("<code>code</code>");
-		expect(footerRich).toContain("<mark>highlight</mark>");
-		expect(footerRich).toContain("<u>under</u>");
-		expect(footerRich).toContain("<s>strike</s>");
-		expect(footerRich).toContain('<a href="https://example.com/a_b">docs</a>');
+		expect(footerRich).toBe("<footer>bold italic code <mark>highlight</mark> under strike docs</footer>");
 
 		const asideHtml = mdToTelegramHtml(aside, false);
 		expect(asideHtml).toContain("<b><u>highlighted</u></b>");

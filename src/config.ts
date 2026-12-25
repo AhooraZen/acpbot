@@ -1,4 +1,4 @@
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 
@@ -55,7 +55,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 	new URL(apiRoot);
 
 	const defaultCwd = resolve(parsed.DEFAULT_CWD || "/home/ahoura/Projects");
-	if (!existsSync(defaultCwd) || !statSync(defaultCwd).isDirectory()) {
+	if (!statSync(defaultCwd, { throwIfNoEntry: false })?.isDirectory()) {
 		throw new Error(`DEFAULT_CWD is not an existing directory: ${defaultCwd}`);
 	}
 

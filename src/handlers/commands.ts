@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { readdir, realpath, stat } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import type { Bot, Context } from "grammy";
 import type { Message } from "grammy/types";
@@ -17,6 +17,7 @@ import { sendRichMessage } from "../telegram/utils/rich-dispatch";
 import { expandHome, sendLocalFileToTelegram } from "../telegram/utils/send-file";
 import { cleanErrorMessage } from "../utils/secret-redactor";
 import {
+	type ActiveSessionHandle,
 	applyPersistedSettings,
 	applyThoughtLevelWithFallback,
 	type BotDeps,
@@ -42,6 +43,7 @@ export const BOT_MENU_COMMANDS = [
 	{ command: "compact", description: "Compact session context" },
 	{ command: "env", description: "MCP servers, plugins & runtime env" },
 	{ command: "commands", description: "List Antigravity slash commands & skills" },
+	{ command: "steer", description: "Redirect active turn mid-flight" },
 	{ command: "stop", description: "Cancel active turn" },
 ] as const;
 
@@ -66,6 +68,8 @@ export const BUILTIN_BOT_COMMANDS = new Set<string>([
 	"compact",
 	"env",
 	"commands",
+	"steer",
+	"s",
 	"stop",
 ]);
 
@@ -94,16 +98,19 @@ function getCommandArgs(ctx: Context): string {
 	return spaceIdx === -1 ? "" : raw.slice(spaceIdx + 1).trim();
 }
 
-function resolveExistingDirectory(rawPath: string, baseCwd: string): string | null {
+async function resolveExistingDirectory(rawPath: string, baseCwd: string): Promise<string | null> {
 	const trimmed = expandHome(rawPath.trim());
 	if (!trimmed) return null;
 	const target = resolve(baseCwd, trimmed);
-	if (!existsSync(target)) return null;
 	try {
-		return statSync(target).isDirectory() ? target : null;
+		return (await stat(target)).isDirectory() ? target : null;
 	} catch {
 		return null;
 	}
+}
+
+function sanitizeFooterText(text: string): string {
+	return text.replace(/[<>]/g, "").replace(/[\r\n]+/g, " ").trim();
 }
 
 function formatDurationUptime(ms: number): string {
@@ -145,24 +152,23 @@ function formatBytesHuman(bytes: number): string {
 	return `${bytes}B`;
 }
 
-function resolveAllowedDirectory(
+async function resolveAllowedDirectory(
 	rawPath: string,
 	cwd: string,
 	allowedRoots: readonly string[],
-): string | null {
+): Promise<string | null> {
 	const candidate = resolve(cwd, expandHome(rawPath.trim()) || ".");
-	if (!existsSync(candidate)) return null;
 	try {
-		const realTarget = realpathSync(candidate);
-		if (!statSync(realTarget).isDirectory()) return null;
-		const inBounds = allowedRoots.some((root) => {
-			try {
-				const realRoot = realpathSync(root);
-				return realTarget === realRoot || realTarget.startsWith(`${realRoot}${sep}`);
-			} catch {
-				return false;
-			}
-		});
+		const realTarget = await realpath(candidate);
+		if (!(await stat(realTarget)).isDirectory()) return null;
+		const resolvedRoots = await Promise.all(
+			allowedRoots.map((root) => realpath(root).catch(() => null)),
+		);
+		const inBounds = resolvedRoots.some(
+			(realRoot) =>
+				realRoot !== null &&
+				(realTarget === realRoot || realTarget.startsWith(`${realRoot}${sep}`)),
+		);
 		return inBounds ? realTarget : null;
 	} catch {
 		return null;
@@ -238,7 +244,7 @@ async function buildDashboardView(
 		? [
 				[
 					"Turn",
-					`● Running (${formatDurationUptime(Date.now() - activeTurn.startedAt)})${activeTurn.statusNote ? ` — ${escapeCell(activeTurn.statusNote)}` : ""}`,
+					`● Running since <tg-time unix="${Math.floor(activeTurn.startedAt / 1000)}" format="r">${formatDurationUptime(Date.now() - activeTurn.startedAt)}</tg-time>${activeTurn.statusNote ? ` — ${escapeCell(activeTurn.statusNote)}` : ""}`,
 				],
 			]
 		: [];
@@ -278,7 +284,7 @@ async function buildDashboardView(
 		[
 			{ text: "Usage", data: "menu:usage" },
 			{ text: "Compact", data: "menu:compact" },
-			{ text: "Sessions", data: "sess:page:0" },
+			{ text: "Sessions", data: "menu:sessions" },
 			{ text: "New Session", data: "sess:new", style: "success" },
 		],
 		[
@@ -301,8 +307,8 @@ async function buildDashboardView(
 	];
 
 	const footerText = rec.sessionId
-		? `Antigravity ACP · Shared CLI session (agy -r ${rec.sessionId.slice(0, 8)})`
-		: "Antigravity ACP · CLI-shared sessions";
+		? `Antigravity ACP · CLI resume ==agy -r ${sanitizeFooterText(rec.sessionId.slice(0, 8))}==`
+		: "Antigravity ACP · ==CLI-shared sessions==";
 
 	const md = [
 		`## Antigravity ACP${tier}`,
@@ -310,16 +316,21 @@ async function buildDashboardView(
 		table,
 		...(extraSection ? ["", extraSection] : []),
 		"",
-		`<footer>${escapeHtml(footerText)}</footer>`,
+		`<footer>${footerText}</footer>`,
 		"",
 		renderButtonRows(buttons),
 	].join("\n");
 	return { md };
 }
 
-async function buildModelView(deps: BotDeps, chatId: number, threadId?: number) {
+async function buildModelView(
+	deps: BotDeps,
+	chatId: number,
+	threadId?: number,
+	existingSession?: ActiveSessionHandle,
+) {
 	const key = chatKey(chatId, threadId);
-	const session = await ensureChatSession(deps, chatId, threadId);
+	const session = existingSession ?? (await ensureChatSession(deps, chatId, threadId));
 	const cache = deps.acp.getSessionCache(session.sessionId);
 	const modelOpt = cache?.configOptions.find((o) => o.id === "model");
 	const options =
@@ -368,7 +379,7 @@ async function buildModelView(deps: BotDeps, chatId: number, threadId?: number) 
 				return {
 					text: active ? `✓ ${opt.name}` : opt.name,
 					data: `model:effort:${opt.value}`,
-					...(active ? { style: "primary" as const } : {}),
+					...(active ? { style: "success" as const } : {}),
 				};
 			}),
 		);
@@ -388,13 +399,20 @@ async function buildModelView(deps: BotDeps, chatId: number, threadId?: number) 
 		`| **Model** | \`${escapeCell(modelLabel)}\` |`,
 		`| **Effort** | \`${escapeCell(effortLabel)}\` |`,
 		"",
+		"<footer>Changes apply immediately · ==persisted per chat==</footer>",
+		"",
 		renderButtonRows(rows),
 	].join("\n");
 	return { md };
 }
 
-async function buildEffortView(deps: BotDeps, chatId: number, threadId?: number) {
-	const session = await ensureChatSession(deps, chatId, threadId);
+async function buildEffortView(
+	deps: BotDeps,
+	chatId: number,
+	threadId?: number,
+	existingSession?: ActiveSessionHandle,
+) {
+	const session = existingSession ?? (await ensureChatSession(deps, chatId, threadId));
 	const cache = deps.acp.getSessionCache(session.sessionId);
 	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
 	const options = effortOpt?.options ?? [
@@ -404,6 +422,7 @@ async function buildEffortView(deps: BotDeps, chatId: number, threadId?: number)
 		{ value: "xhigh", name: "Extra" },
 	];
 	const current = effortOpt?.currentValue ?? session.record.thoughtLevel ?? "high";
+	const currentLabel = options.find((o) => o.value === current)?.name ?? current;
 	const row: RichBtnSpec[] = options.map((opt) => ({
 		text: opt.value === current ? `✓ ${opt.name}` : opt.name,
 		data: `effort:set:${opt.value}`,
@@ -412,15 +431,24 @@ async function buildEffortView(deps: BotDeps, chatId: number, threadId?: number)
 	const md = [
 		"### Thinking Effort",
 		"",
-		`**Active:** \`${escapeCell(current)}\``,
+		"| Setting | Active |",
+		"|:--------|:-------|",
+		`| **Effort** | **${escapeCell(currentLabel)}** (\`${escapeCell(current)}\`) |`,
+		"",
+		"<footer>Higher effort deepens reasoning · ==persisted per chat==</footer>",
 		"",
 		renderButtonRows([row, [{ text: "← Back", data: "menu:status" }]]),
 	].join("\n");
 	return { md };
 }
 
-async function buildModeView(deps: BotDeps, chatId: number, threadId?: number) {
-	const session = await ensureChatSession(deps, chatId, threadId);
+async function buildModeView(
+	deps: BotDeps,
+	chatId: number,
+	threadId?: number,
+	existingSession?: ActiveSessionHandle,
+) {
+	const session = existingSession ?? (await ensureChatSession(deps, chatId, threadId));
 	const cache = deps.acp.getSessionCache(session.sessionId);
 	const modes = cache?.modes?.availableModes ?? [
 		{ id: "default", name: "Default", description: "Ask before edits and commands." },
@@ -429,13 +457,16 @@ async function buildModeView(deps: BotDeps, chatId: number, threadId?: number) {
 		{ id: "plan", name: "Plan", description: "Plan before executing." },
 	];
 	const current = cache?.modes?.currentModeId ?? "default";
-	const rows: RichBtnSpec[][] = modes.map((m) => [
-		{
-			text: m.id === current ? `✓ ${m.name}` : m.name,
-			data: `mode:set:${m.id}`,
-			...(m.id === current ? { style: "primary" as const } : {}),
-		},
-	]);
+	const rows: RichBtnSpec[][] = [];
+	for (let i = 0; i < modes.length; i += 2) {
+		rows.push(
+			modes.slice(i, i + 2).map((m) => ({
+				text: m.id === current ? `✓ ${m.name}` : m.name,
+				data: `mode:set:${m.id}`,
+				...(m.id === current ? { style: "primary" as const } : {}),
+			})),
+		);
+	}
 	rows.push([{ text: "← Back", data: "menu:status" }]);
 
 	const table = [
@@ -449,6 +480,8 @@ async function buildModeView(deps: BotDeps, chatId: number, threadId?: number) {
 		`**Active:** \`${escapeCell(current)}\``,
 		"",
 		table,
+		"",
+		"<footer>Controls workspace edit and command approvals</footer>",
 		"",
 		renderButtonRows(rows),
 	].join("\n");
@@ -464,12 +497,14 @@ async function buildUsageView(deps: BotDeps, forceRefresh = false) {
 
 	const rows: string[] = [];
 	const detailNotes: string[] = [];
+	let lowestPct = 100;
 	for (const group of data.groups) {
 		if (group.description) {
 			detailNotes.push(`- **${escapeCell(group.name)}**: ${group.description}`);
 		}
 		group.buckets.forEach((b, idx) => {
 			const pct = Math.max(0, Math.min(100, Math.round(b.remaining_fraction * 100)));
+			if (pct < lowestPct) lowestPct = pct;
 			const bar = renderProgressBar(b.remaining_fraction, 8);
 			const pctBadge = pct <= 0 ? "==0%==" : pct < 20 ? `**${pct}%** ⚠\uFE0E` : `**${pct}%**`;
 			const poolCell = idx === 0 ? `**${escapeCell(group.name)}**` : "↳";
@@ -488,10 +523,17 @@ async function buildUsageView(deps: BotDeps, forceRefresh = false) {
 			? ["| Pool | Window | Remaining | Reset |", "|:-----|:------:|:----------|:------|", ...rows].join("\n")
 			: "_No quota buckets returned._";
 
+	const warningAside =
+		rows.length > 0 && lowestPct <= 0
+			? "<aside>⚠\uFE0E One or more quota pools are exhausted — switch model or wait for the reset window.</aside>"
+			: rows.length > 0 && lowestPct < 20
+				? "<aside>⚠\uFE0E Low remaining quota on at least one pool.</aside>"
+				: "";
+
 	const detailsBlock =
 		detailNotes.length > 0
 			? [
-					"<details><summary>Models per pool &amp; quota notes</summary>",
+					"<details><summary>Models per pool & quota notes</summary>",
 					"",
 					...(data.description ? [data.description, ""] : []),
 					...detailNotes,
@@ -511,11 +553,12 @@ async function buildUsageView(deps: BotDeps, forceRefresh = false) {
 
 	const md = [
 		"## Quota & Usage Limits",
+		...(warningAside ? ["", warningAside] : []),
 		"",
 		table,
 		...(detailsBlock ? ["", detailsBlock] : []),
 		"",
-		"<footer>Google Antigravity Quota · 5-hour &amp; weekly pools</footer>",
+		"<footer>Google Antigravity Quota · ==5-hour== and ==weekly== pools</footer>",
 		"",
 		buttons,
 	].join("\n");
@@ -538,7 +581,7 @@ async function buildEnvView(deps: BotDeps, chatId: number, threadId?: number, fo
 		["ACP", deps.acp.pid ? `PID \`${deps.acp.pid}\` (${formatDurationUptime(deps.acp.uptimeMs)})` : "standby"],
 		["Workspace", `\`${escapeCell(rec.cwd)}\``],
 		["Permissions", deps.config.acpSkipPermissions ? "skip-permissions" : "interactive"],
-		["Sandbox", deps.config.acpSandbox ? "enabled" : "disabled"],
+		["Sandbox", deps.config.acpSandbox ? "✓ enabled" : "✗ disabled"],
 		["Proxy", deps.config.acpProxyUrl ? `\`${escapeCell(deps.config.acpProxyUrl)}\`` : "direct"],
 	];
 	const runtimeTable = [
@@ -548,9 +591,9 @@ async function buildEnvView(deps: BotDeps, chatId: number, threadId?: number, fo
 	].join("\n");
 
 	const mcpRows = [
-		`| **telegram** *(built-in)* | \`http\` | active (127.0.0.1:${deps.mcpBridge.port}) |`,
+		`| **telegram** *(built-in)* | \`http\` | ✓ active (127.0.0.1:${deps.mcpBridge.port}) |`,
 		...envInfo.mcpServers.map(
-			(m) => `| \`${escapeCell(m.name)}\` | \`${escapeCell(m.type)}\` | ${m.status === "enabled" ? "enabled" : "disabled"} |`,
+			(m) => `| \`${escapeCell(m.name)}\` | \`${escapeCell(m.type)}\` | ${m.status === "enabled" ? "✓ enabled" : "✗ disabled"} |`,
 		),
 	];
 	const mcpTable = [
@@ -568,7 +611,7 @@ async function buildEnvView(deps: BotDeps, chatId: number, threadId?: number, fo
 					"|:-------|:-------|:-------|",
 					...envInfo.plugins.map((p) => {
 						const skills = (p.skills ?? []).join(", ") || "-";
-						return `| **${escapeCell(p.name)}**${p.version ? ` \`${p.version}\`` : ""} | ${p.enabled ? "enabled" : "disabled"} | ${escapeCell(skills)} |`;
+						return `| **${escapeCell(p.name)}**${p.version ? ` \`${p.version}\`` : ""} | ${p.enabled ? "✓ enabled" : "✗ disabled"} | ${escapeCell(skills)} |`;
 					}),
 					"",
 					"</details>",
@@ -594,6 +637,8 @@ async function buildEnvView(deps: BotDeps, chatId: number, threadId?: number, fo
 		"",
 		pluginSection,
 		"",
+		`<footer>Runtime environment · ==${envInfo.mcpServers.length + 1} MCP servers== · ${envInfo.plugins.length} plugins</footer>`,
+		"",
 		buttons,
 	].join("\n");
 	return { md };
@@ -606,7 +651,9 @@ async function buildCommandsView(deps: BotDeps, chatId: number, threadId: number
 	if (cmds.length === 0) {
 		return {
 			md: [
-				"_No Antigravity slash commands advertised yet._",
+				"### Antigravity Commands & Skills",
+				"",
+				"<aside>ℹ\uFE0E No Antigravity slash commands advertised yet.</aside>",
 				"",
 				renderButtonRows([[{ text: "← Back", data: "menu:status" }]]),
 			].join("\n"),
@@ -632,7 +679,7 @@ async function buildCommandsView(deps: BotDeps, chatId: number, threadId: number
 		"|:--------|:------------|",
 		...rows,
 		"",
-		"<footer>Send any /command directly in chat to run it in Antigravity</footer>",
+		"<footer>Send any ==/command== directly in chat to run in Antigravity</footer>",
 		"",
 		renderButtonRows([navRow]),
 	].join("\n");
@@ -718,6 +765,7 @@ async function buildSessionsView(
 	rows.push(navRow);
 	rows.push([
 		...(currentSid ? [{ text: "Fork Current", data: "sess:fork" }] : []),
+		{ text: "Refresh", data: "menu:sessions" },
 		{ text: "← Back", data: "menu:status" },
 	]);
 
@@ -738,7 +786,7 @@ async function buildSessionsView(
 		"",
 		body,
 		"",
-		"<footer>Shared with Antigravity CLI (agy conversations list) · Tip: /sessions &lt;query&gt;</footer>",
+		"<footer>Shared with Antigravity CLI · Tip: ==/sessions query==</footer>",
 		"",
 		renderButtonRows(rows),
 	].join("\n");
@@ -759,11 +807,96 @@ export async function handleUsageCommand(ctx: Context, deps: BotDeps): Promise<v
 		const view = await buildUsageView(deps);
 		await dispatchRichReply(ctx, view.md, { noCollapse: true });
 	} catch (err) {
-		await dispatchRichReply(ctx, `**Usage lookup failed:** \`${cleanErrorMessage(err)}\``, {
+		await dispatchRichReply(
+			ctx,
+			`### ✗ Usage Lookup Failed\n\n<aside>⚠\uFE0E ${escapeCell(cleanErrorMessage(err))}</aside>`,
+			{
+				noCollapse: true,
+				replyToCaller: true,
+			},
+		);
+	}
+}
+
+const STEER_USAGE_MD = [
+	"### Steer Active Turn",
+	"",
+	"Usage: `/steer <new instruction>` (or `/s <new instruction>`)",
+	"",
+	"<aside>Redirects a running turn in the same session without manually clicking Stop first. If nothing is running, runs immediately.<cite>acpbot</cite></aside>",
+].join("\n");
+
+const STEER_NOTICE_MD = "<aside>Steering active turn…<cite>acpbot</cite></aside>";
+
+function hasDirectMessageMedia(msg: Message): boolean {
+	return Boolean(
+		msg.photo?.length ||
+			msg.document ||
+			msg.audio ||
+			msg.voice ||
+			msg.video ||
+			msg.video_note ||
+			msg.animation ||
+			msg.sticker,
+	);
+}
+
+function getSteerInstruction(ctx: Context): { hasInput: boolean; overrideText: string } {
+	const msg = ctx.message;
+	if (!msg) return { hasInput: false, overrideText: "" };
+	const raw = (msg.text ?? msg.caption ?? "").trim();
+	const spaceIdx = raw.search(/\s/);
+	const instruction = spaceIdx === -1 ? "" : raw.slice(spaceIdx + 1).trim();
+	if (instruction) {
+		return { hasInput: true, overrideText: instruction };
+	}
+	if (hasDirectMessageMedia(msg)) {
+		return { hasInput: true, overrideText: "" };
+	}
+	const reply = msg.reply_to_message;
+	const threadId = getThreadId(ctx);
+	const isForumTopicRoot = Boolean(
+		reply &&
+			(("forum_topic_created" in reply && reply.forum_topic_created) ||
+				(threadId !== undefined && reply.message_id === threadId)),
+	);
+	if (reply && !isForumTopicRoot && (reply.text || reply.caption || hasDirectMessageMedia(reply))) {
+		return { hasInput: true, overrideText: "" };
+	}
+	return { hasInput: false, overrideText: "" };
+}
+
+/** Handle `/steer <instruction>` (`/s`) immediately outside sequentialize. */
+export async function handleSteerCommand(ctx: Context, deps: BotDeps): Promise<void> {
+	const chatId = ctx.chat?.id;
+	if (!chatId) return;
+	const { hasInput, overrideText } = getSteerInstruction(ctx);
+	if (!hasInput) {
+		await dispatchRichReply(ctx, STEER_USAGE_MD, {
 			noCollapse: true,
 			replyToCaller: true,
 		});
+		return;
 	}
+
+	const threadId = getThreadId(ctx);
+	const userId = ctx.from?.id;
+	const key = chatKey(chatId, threadId);
+	const active = getActiveTurn(chatId, userId);
+	const aborted = abortActiveTurn(chatId, "user_steer", userId);
+	if (aborted || active) {
+		const rec = deps.store.getChatSession(key);
+		if (rec?.sessionId) {
+			deps.acp.cancel(rec.sessionId);
+			deps.permissions.cancelForSession(rec.sessionId);
+		}
+		await dispatchRichReply(ctx, STEER_NOTICE_MD, {
+			noCollapse: true,
+			replyToCaller: true,
+		}).catch(() => {});
+	}
+
+	await runTurn(ctx, deps, { overrideText });
 }
 
 /** Handle `/stop` cancellation immediately outside sequentialize. */
@@ -784,7 +917,10 @@ export async function handleStopCommand(ctx: Context, deps: BotDeps): Promise<vo
 	await cleanupTurnArtifacts(ctx.api as never, chatId, userId);
 
 	if (!aborted && !active) {
-		await dispatchRichReply(ctx, "Nothing running.", { noCollapse: true, replyToCaller: true });
+		await dispatchRichReply(ctx, "<aside>ℹ\uFE0E Nothing is currently running.</aside>", {
+			noCollapse: true,
+			replyToCaller: true,
+		});
 	}
 }
 
@@ -792,9 +928,9 @@ function buildStartView(): { md: string } {
 	const md = [
 		"## Antigravity ACP",
 		"",
-		"Telegram bridge for Antigravity sessions with live draft streaming, native Rich Messages, and interactive approvals.",
+		"<aside>Telegram bridge for Antigravity with live draft streaming, native Rich Messages, and interactive approvals.</aside>",
 		"",
-		"<details open><summary>Commands &amp; Capabilities</summary>",
+		"<details open><summary>Commands & Capabilities</summary>",
 		"",
 		"- `/status` — live session, model, effort & 512k context usage",
 		"- `/compact` — compact active session context",
@@ -806,16 +942,19 @@ function buildStartView(): { md: string } {
 		"- `/cwd [path]` (`cd`) · `/add_dir <path>` · `/dirs [clear]` — workspace dirs",
 		"- `/ls [subpath]` · `/send <path> [caption]` — browse & send local files",
 		"- `/env` · `/commands` — MCPs, plugins & Antigravity slash commands",
+		"- `/steer <msg>` (`/s`) — redirect active turn immediately",
 		"- `/stop` — cancel active turn",
 		"- Send photos, voice, audio, video, docs, or albums directly; any other `/slash` forwards to Antigravity.",
 		"",
 		"</details>",
 		"",
+		"<footer>Send any prompt or file · ==/status== for live dashboard</footer>",
+		"",
 		renderButtonRows([
 			[
 				{ text: "Status", data: "menu:status", style: "primary" },
 				{ text: "Usage", data: "menu:usage" },
-				{ text: "Sessions", data: "sess:page:0" },
+				{ text: "Sessions", data: "menu:sessions" },
 			],
 			[
 				{ text: "Model", data: "menu:model" },
@@ -834,10 +973,14 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 	const userId = ctx.from?.id;
 
 	if (getActiveTurn(chatId, userId)) {
-		await dispatchRichReply(ctx, "A turn is currently running. Wait for it to finish or send `/stop` first.", {
-			noCollapse: true,
-			replyToCaller: true,
-		});
+		await dispatchRichReply(
+			ctx,
+			"<aside>⚠\uFE0E A turn is currently running. Wait for it to finish or send /stop first.</aside>",
+			{
+				noCollapse: true,
+				replyToCaller: true,
+			},
+		);
 		return;
 	}
 
@@ -890,10 +1033,14 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 		if (statusMsgId) {
 			await ctx.api.deleteMessage(chatId, statusMsgId).catch(() => {});
 		}
-		await dispatchRichReply(ctx, `**Compact failed:** \`${cleanErrorMessage(err)}\``, {
-			noCollapse: true,
-			replyToCaller: true,
-		});
+		await dispatchRichReply(
+			ctx,
+			`### ✗ Compact Failed\n\n<aside>⚠\uFE0E ${escapeCell(cleanErrorMessage(err))}</aside>`,
+			{
+				noCollapse: true,
+				replyToCaller: true,
+			},
+		);
 		return;
 	} finally {
 		unsubscribe();
@@ -911,22 +1058,21 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 	const shrunk = Boolean(beforeCtx && afterCtx && afterCtx.used < beforeCtx.used);
 	const rows: string[] = [];
 	if (beforeCtx) rows.push(`| **Before** | ${beforeCtx.ratioText} (${beforeCtx.pctText}) |`);
+	let takeawayAside = "";
 	if (shrunk && beforeCtx && afterCtx) {
 		const saved = beforeCtx.used - afterCtx.used;
 		rows.push(`| **After** | ${afterCtx.ratioText} (${afterCtx.pctText}) |`);
 		rows.push(`| **Saved** | ${formatTokenCount(saved)} tok |`);
+		takeawayAside = `<aside>✓ Freed **${formatTokenCount(saved)}** tokens — context now at ${afterCtx.pctText}.</aside>`;
 	} else if (beforeCtx) {
 		rows.push("| **After** | _syncs on next turn_ |");
+		takeawayAside =
+			"<aside>ℹ\uFE0E Post-compaction context size updates automatically on the next turn.</aside>";
 	} else if (afterCtx) {
 		rows.push(`| **After** | ${afterCtx.ratioText} (${afterCtx.pctText}) |`);
 	} else if (promptUsageTotal > 0) {
 		rows.push(`| **Reported** | ${formatTokenCount(promptUsageTotal)} tok |`);
 	}
-
-	const note =
-		beforeCtx && !shrunk
-			? "_Note: Antigravity emits the new post-compaction context size on the next turn (the update during `/compact` includes the summarization pass itself)._"
-			: "";
 
 	const body =
 		rows.length > 0
@@ -934,11 +1080,13 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 			: "_Context compaction completed. Live context count will sync on the next turn._";
 
 	const md = [
-		"### Context Compacted",
+		"### ✓ Context Compacted",
+		...(takeawayAside ? ["", takeawayAside] : []),
 		"",
 		body,
-		...(note ? ["", note] : []),
 		...(meaningfulReply ? ["", meaningfulReply] : []),
+		"",
+		`<footer>Session ==${sanitizeFooterText(session.sessionId.slice(0, 8))}== · Context compacted</footer>`,
 		"",
 		renderButtonRows([
 			[
@@ -983,9 +1131,13 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 		const arg = getCommandArgs(ctx);
 		let nextCwd = rec.cwd;
 		if (arg) {
-			const resolved = resolveExistingDirectory(arg, rec.cwd);
+			const resolved = await resolveExistingDirectory(arg, rec.cwd);
 			if (!resolved) {
-				await dispatchRichReply(ctx, `**Invalid directory:** \`${arg}\``, { noCollapse: true });
+				await dispatchRichReply(
+					ctx,
+					`<aside>⚠\uFE0E Invalid directory: \`${escapeCell(arg)}\`</aside>`,
+					{ noCollapse: true, replyToCaller: true },
+				);
 				return;
 			}
 			nextCwd = resolved;
@@ -1000,11 +1152,26 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 			cwd: nextCwd,
 			additionalDirs: rec.additionalDirs,
 		});
-		await dispatchRichReply(
-			ctx,
-			`### New Session Started\n- **ID:** \`${handle.sessionId}\`\n- **CWD:** \`${nextCwd}\``,
-			{ noCollapse: true },
-		);
+		sessionPageCache.delete(key);
+		const md = [
+			"### ✓ New Session Started",
+			"",
+			"| Field | Value |",
+			"|:------|:------|",
+			`| **Session** | \`${escapeCell(handle.sessionId)}\` |`,
+			`| **Workspace** | \`${escapeCell(nextCwd)}\` |`,
+			"",
+			"<footer>Persisted model and effort applied · ready for prompts</footer>",
+			"",
+			renderButtonRows([
+				[
+					{ text: "Status", data: "menu:status", style: "primary" },
+					{ text: "Model", data: "menu:model" },
+					{ text: "Sessions", data: "menu:sessions" },
+				],
+			]),
+		].join("\n");
+		await dispatchRichReply(ctx, md, { noCollapse: true });
 	});
 
 	bot.command(["cwd", "cd"], async (ctx) => {
@@ -1014,12 +1181,30 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 		const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
 		const arg = getCommandArgs(ctx);
 		if (!arg) {
-			await dispatchRichReply(ctx, `**Current workspace:** \`${rec.cwd}\``, { noCollapse: true });
+			const md = [
+				"### Workspace",
+				"",
+				"| Field | Value |",
+				"|:------|:------|",
+				`| **Primary** | \`${escapeCell(rec.cwd)}\` |`,
+				...(rec.additionalDirs.length > 0
+					? [`| **Extra dirs** | ${rec.additionalDirs.map((d) => `\`${escapeCell(d)}\``).join(", ")} |`]
+					: []),
+				"",
+				"<footer>Use ==/cwd path== to switch workspace</footer>",
+				"",
+				renderButtonRows([[{ text: "Status", data: "menu:status", style: "primary" }]]),
+			].join("\n");
+			await dispatchRichReply(ctx, md, { noCollapse: true });
 			return;
 		}
-		const resolved = resolveExistingDirectory(arg, rec.cwd);
+		const resolved = await resolveExistingDirectory(arg, rec.cwd);
 		if (!resolved) {
-			await dispatchRichReply(ctx, `**Directory does not exist:** \`${arg}\``, { noCollapse: true });
+			await dispatchRichReply(
+				ctx,
+				`<aside>⚠\uFE0E Directory does not exist: \`${escapeCell(arg)}\`</aside>`,
+				{ noCollapse: true, replyToCaller: true },
+			);
 			return;
 		}
 		if (rec.sessionId) {
@@ -1033,11 +1218,25 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 			cwd: resolved,
 			additionalDirs: rec.additionalDirs,
 		});
-		await dispatchRichReply(
-			ctx,
-			`### Workspace Updated\n- **CWD:** \`${resolved}\`\n- **Session:** \`${handle.sessionId.slice(0, 8)}\``,
-			{ noCollapse: true },
-		);
+		sessionPageCache.delete(key);
+		const md = [
+			"### ✓ Workspace Updated",
+			"",
+			"| Field | Value |",
+			"|:------|:------|",
+			`| **Workspace** | \`${escapeCell(resolved)}\` |`,
+			`| **Session** | \`${escapeCell(handle.sessionId.slice(0, 8))}\` |`,
+			"",
+			"<footer>Fresh session started in updated workspace</footer>",
+			"",
+			renderButtonRows([
+				[
+					{ text: "Status", data: "menu:status", style: "primary" },
+					{ text: "Model", data: "menu:model" },
+				],
+			]),
+		].join("\n");
+		await dispatchRichReply(ctx, md, { noCollapse: true });
 	});
 
 	bot.command("add_dir", async (ctx) => {
@@ -1050,15 +1249,19 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 			await dispatchRichReply(ctx, "Usage: `/add_dir <path>`", { noCollapse: true });
 			return;
 		}
-		const resolved = resolveExistingDirectory(arg, rec.cwd);
+		const resolved = await resolveExistingDirectory(arg, rec.cwd);
 		if (!resolved) {
-			await dispatchRichReply(ctx, `**Directory does not exist:** \`${arg}\``, { noCollapse: true });
+			await dispatchRichReply(
+				ctx,
+				`<aside>⚠\uFE0E Directory does not exist: \`${escapeCell(arg)}\`</aside>`,
+				{ noCollapse: true, replyToCaller: true },
+			);
 			return;
 		}
 		const dirs = deps.store.addAdditionalDir(key, deps.config.defaultCwd, resolved);
 		await dispatchRichReply(
 			ctx,
-			`Added \`${resolved}\`. Extra directories (${dirs.length}) will apply on next \`/new\` session:\n${dirs.map((d) => `- \`${d}\``).join("\n")}`,
+			`### ✓ Directory Added\n\nAdded \`${escapeCell(resolved)}\`. Extra directories (${dirs.length}) apply on next \`/new\`:\n${dirs.map((d) => `- \`${escapeCell(d)}\``).join("\n")}`,
 			{ noCollapse: true },
 		);
 	});
@@ -1070,15 +1273,17 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 		const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
 		if (getCommandArgs(ctx).toLowerCase() === "clear") {
 			deps.store.clearAdditionalDirs(key);
-			await dispatchRichReply(ctx, "Cleared extra workspace directories.", { noCollapse: true });
+			await dispatchRichReply(ctx, "<aside>✓ Cleared extra workspace directories.</aside>", {
+				noCollapse: true,
+			});
 			return;
 		}
 		const list = rec.additionalDirs.length
-			? rec.additionalDirs.map((d) => `- \`${d}\``).join("\n")
+			? rec.additionalDirs.map((d) => `- \`${escapeCell(d)}\``).join("\n")
 			: "_None_";
 		await dispatchRichReply(
 			ctx,
-			`### Workspace Directories\n- **Primary:** \`${rec.cwd}\`\n\n**Additional:**\n${list}`,
+			`### Workspace Directories\n- **Primary:** \`${escapeCell(rec.cwd)}\`\n\n**Additional:**\n${list}`,
 			{ noCollapse: true },
 		);
 	});
@@ -1098,11 +1303,26 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 		});
 		const updatedRec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
 		await applyPersistedSettings(deps.acp, forked.sessionId, updatedRec);
-		await dispatchRichReply(
-			ctx,
-			`### Session Forked\n- **From:** \`${current.sessionId.slice(0, 8)}\`\n- **New:** \`${forked.sessionId.slice(0, 8)}\``,
-			{ noCollapse: true },
-		);
+		sessionPageCache.delete(key);
+		const md = [
+			"### ✓ Session Forked",
+			"",
+			"| Field | Value |",
+			"|:------|:------|",
+			`| **From** | \`${escapeCell(current.sessionId.slice(0, 8))}\` |`,
+			`| **New** | \`${escapeCell(forked.sessionId.slice(0, 8))}\` |`,
+			`| **Workspace** | \`${escapeCell(current.cwd)}\` |`,
+			"",
+			"<footer>Persisted model and effort carried over</footer>",
+			"",
+			renderButtonRows([
+				[
+					{ text: "Status", data: "menu:status", style: "primary" },
+					{ text: "Sessions", data: "menu:sessions" },
+				],
+			]),
+		].join("\n");
+		await dispatchRichReply(ctx, md, { noCollapse: true });
 	});
 
 	bot.command("ls", async (ctx) => {
@@ -1110,32 +1330,33 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 		const threadId = getThreadId(ctx);
 		const rec = deps.store.getOrCreateChatSession(chatKey(chatId, threadId), deps.config.defaultCwd);
 		const arg = getCommandArgs(ctx);
-		const targetDir = resolveAllowedDirectory(arg, rec.cwd, [rec.cwd, ...rec.additionalDirs]);
+		const targetDir = await resolveAllowedDirectory(arg, rec.cwd, [rec.cwd, ...rec.additionalDirs]);
 		if (!targetDir) {
 			await dispatchRichReply(
 				ctx,
-				`**Invalid or out-of-workspace directory:** \`${escapeCell(arg || ".")}\``,
+				`<aside>⚠\uFE0E Invalid or out-of-workspace directory: \`${escapeCell(arg || ".")}\`</aside>`,
 				{ noCollapse: true, replyToCaller: true },
 			);
 			return;
 		}
-		const entries = readdirSync(targetDir, { withFileTypes: true })
-			.sort((a, b) => {
-				if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
-				return a.name.localeCompare(b.name);
-			});
+		const entries = (await readdir(targetDir, { withFileTypes: true })).sort((a, b) => {
+			if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+			return a.name.localeCompare(b.name);
+		});
 		const maxShown = 50;
 		const shown = entries.slice(0, maxShown);
-		const rows = shown.map((entry) => {
-			if (entry.isDirectory()) {
-				return `| 📁 \`${escapeCell(entry.name)}/\` | dir |`;
-			}
-			let sizeText = "-";
-			try {
-				sizeText = formatBytesHuman(statSync(join(targetDir, entry.name)).size);
-			} catch {}
-			return `| 📄 \`${escapeCell(entry.name)}\` | ${sizeText} |`;
-		});
+		const rows = await Promise.all(
+			shown.map(async (entry) => {
+				if (entry.isDirectory()) {
+					return `| ▸ \`${escapeCell(entry.name)}/\` | dir |`;
+				}
+				let sizeText = "-";
+				try {
+					sizeText = formatBytesHuman((await stat(join(targetDir, entry.name))).size);
+				} catch {}
+				return `| · \`${escapeCell(entry.name)}\` | ${sizeText} |`;
+			}),
+		);
 		const rel = relative(rec.cwd, targetDir);
 		const headerPath = rel && !rel.startsWith("..") ? rel : targetDir;
 		const table =
@@ -1144,8 +1365,8 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				: "_Empty directory._";
 		const overflowNote =
 			entries.length > maxShown
-				? `\n<footer>Showing ${maxShown} of ${entries.length} entries · Use /send &lt;path&gt; to download</footer>`
-				: `\n<footer>${entries.length} entries · Use /send &lt;path&gt; to download</footer>`;
+				? `\n\n<footer>Showing ${maxShown} of ${entries.length} entries · Tip: ==/send path==</footer>`
+				: `\n\n<footer>${entries.length} entries · Tip: ==/send path==</footer>`;
 		await dispatchRichReply(
 			ctx,
 			`### Files: \`${escapeCell(headerPath || ".")}\`\n\n${table}${overflowNote}`,
@@ -1174,9 +1395,11 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 		const sessions = await deps.acp.listSessions();
 		const match = sessions.find((s) => s.sessionId.startsWith(prefix));
 		if (!match) {
-			await dispatchRichReply(ctx, `No session found starting with \`${prefix}\`.`, {
-				noCollapse: true,
-			});
+			await dispatchRichReply(
+				ctx,
+				`<aside>⚠\uFE0E No session found starting with \`${escapeCell(prefix)}\`.</aside>`,
+				{ noCollapse: true },
+			);
 			return;
 		}
 		const threadId = getThreadId(ctx);
@@ -1188,11 +1411,23 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 			cwd: match.cwd,
 			title: match.title ?? null,
 		});
-		await dispatchRichReply(
-			ctx,
-			`### Session Resumed\n- **ID:** \`${match.sessionId}\`\n- **Title:** ${match.title ?? "Untitled"}\n- **CWD:** \`${match.cwd}\``,
-			{ noCollapse: true },
-		);
+		const md = [
+			"### ✓ Session Resumed",
+			"",
+			"| Field | Value |",
+			"|:------|:------|",
+			`| **Session** | \`${escapeCell(match.sessionId)}\` |`,
+			`| **Title** | ${escapeCell(match.title ?? "Untitled")} |`,
+			`| **Workspace** | \`${escapeCell(match.cwd)}\` |`,
+			"",
+			renderButtonRows([
+				[
+					{ text: "Status", data: "menu:status", style: "primary" },
+					{ text: "Model", data: "menu:model" },
+				],
+			]),
+		].join("\n");
+		await dispatchRichReply(ctx, md, { noCollapse: true });
 	});
 
 	bot.command("send", async (ctx) => {
@@ -1218,10 +1453,14 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				apiRoot: deps.config.telegramApiRoot,
 			});
 		} catch (err) {
-			await dispatchRichReply(ctx, `**Send failed:** \`${cleanErrorMessage(err)}\``, {
-				noCollapse: true,
-				replyToCaller: true,
-			});
+			await dispatchRichReply(
+				ctx,
+				`### ✗ Send Failed\n\n<aside>⚠\uFE0E ${escapeCell(cleanErrorMessage(err))}</aside>`,
+				{
+					noCollapse: true,
+					replyToCaller: true,
+				},
+			);
 		}
 	});
 
@@ -1268,57 +1507,65 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				if (handled) return;
 			}
 			if (data === "menu:status") {
-				await ctx.answerCallbackQuery().catch(() => {});
+				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const dash = await buildDashboardView(deps, chatId, threadId, undefined, ctx.from?.id);
-				await dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true });
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true })]);
 				return;
 			}
 			if (data === "menu:usage") {
-				await ctx.answerCallbackQuery().catch(() => {});
+				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildUsageView(deps, true);
-				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
 				return;
 			}
 			if (data === "menu:compact") {
-				await ctx.answerCallbackQuery({ text: "Compacting context..." }).catch(() => {});
-				await handleCompactCommand(ctx, deps);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: "Compacting context..." }).catch(() => {}),
+					handleCompactCommand(ctx, deps),
+				]);
 				return;
 			}
 			if (data === "menu:env") {
-				await ctx.answerCallbackQuery().catch(() => {});
+				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildEnvView(deps, chatId, threadId, true);
-				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
 				return;
 			}
 			if (data === "menu:commands") {
-				await ctx.answerCallbackQuery().catch(() => {});
+				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildCommandsView(deps, chatId, threadId, 0);
-				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
 				return;
 			}
 			if (data.startsWith("cmds:page:")) {
 				const page = Number.parseInt(data.slice("cmds:page:".length), 10) || 0;
-				await ctx.answerCallbackQuery().catch(() => {});
+				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildCommandsView(deps, chatId, threadId, page);
-				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
 				return;
 			}
 			if (data === "menu:model") {
-				await ctx.answerCallbackQuery().catch(() => {});
+				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildModelView(deps, chatId, threadId);
-				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
 				return;
 			}
 			if (data === "menu:effort") {
-				await ctx.answerCallbackQuery().catch(() => {});
+				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildEffortView(deps, chatId, threadId);
-				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
 				return;
 			}
 			if (data === "menu:mode") {
-				await ctx.answerCallbackQuery().catch(() => {});
+				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildModeView(deps, chatId, threadId);
-				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "menu:sessions") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildSessionsView(deps, chatId, threadId, 0, undefined, false);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
 				return;
 			}
 			if (data.startsWith("model:set:") || data.startsWith("model:seti:")) {
@@ -1348,9 +1595,11 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				if (savedEffort) {
 					await applyThoughtLevelWithFallback(deps.acp, session.sessionId, savedEffort);
 				}
-				await ctx.answerCallbackQuery({ text: `Model: ${modelVal}` }).catch(() => {});
-				const view = await buildModelView(deps, chatId, threadId);
-				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				const view = await buildModelView(deps, chatId, threadId, session);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: `Model: ${modelVal}` }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true }),
+				]);
 				return;
 			}
 			if (data.startsWith("model:effort:")) {
@@ -1358,9 +1607,11 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				const session = await ensureChatSession(deps, chatId, threadId);
 				await deps.acp.setConfigOption(session.sessionId, "thought_level", level);
 				deps.store.updateSettings(key, deps.config.defaultCwd, { thoughtLevel: level });
-				await ctx.answerCallbackQuery({ text: `Effort: ${level}` }).catch(() => {});
-				const view = await buildModelView(deps, chatId, threadId);
-				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				const view = await buildModelView(deps, chatId, threadId, session);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: `Effort: ${level}` }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true }),
+				]);
 				return;
 			}
 			if (data.startsWith("effort:set:")) {
@@ -1368,9 +1619,11 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				const session = await ensureChatSession(deps, chatId, threadId);
 				await deps.acp.setConfigOption(session.sessionId, "thought_level", level);
 				deps.store.updateSettings(key, deps.config.defaultCwd, { thoughtLevel: level });
-				await ctx.answerCallbackQuery({ text: `Effort: ${level}` }).catch(() => {});
-				const view = await buildEffortView(deps, chatId, threadId);
-				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				const view = await buildEffortView(deps, chatId, threadId, session);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: `Effort: ${level}` }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true }),
+				]);
 				return;
 			}
 			if (data.startsWith("mode:set:")) {
@@ -1378,9 +1631,11 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				const session = await ensureChatSession(deps, chatId, threadId);
 				await deps.acp.setMode(session.sessionId, modeId);
 				deps.store.updateSettings(key, deps.config.defaultCwd, { modeId });
-				await ctx.answerCallbackQuery({ text: `Mode: ${modeId}` }).catch(() => {});
-				const view = await buildModeView(deps, chatId, threadId);
-				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				const view = await buildModeView(deps, chatId, threadId, session);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: `Mode: ${modeId}` }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true }),
+				]);
 				return;
 			}
 			if (data === "sess:new") {
@@ -1395,9 +1650,12 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 					cwd: rec.cwd,
 					additionalDirs: rec.additionalDirs,
 				});
-				await ctx.answerCallbackQuery({ text: "Started new session" }).catch(() => {});
-				const dash = await buildDashboardView(deps, chatId, threadId);
-				await dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true });
+				sessionPageCache.delete(key);
+				const dash = await buildDashboardView(deps, chatId, threadId, undefined, ctx.from?.id);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: "Started new session" }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true }),
+				]);
 				return;
 			}
 			if (data === "sess:fork") {
@@ -1412,17 +1670,20 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				});
 				const updatedRec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
 				await applyPersistedSettings(deps.acp, forked.sessionId, updatedRec);
-				await ctx.answerCallbackQuery({ text: `Forked: ${forked.sessionId.slice(0, 8)}` }).catch(() => {});
-				const dash = await buildDashboardView(deps, chatId, threadId);
-				await dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true });
+				sessionPageCache.delete(key);
+				const dash = await buildDashboardView(deps, chatId, threadId, undefined, ctx.from?.id);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: `Forked: ${forked.sessionId.slice(0, 8)}` }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true }),
+				]);
 				return;
 			}
 			if (data.startsWith("sess:page:")) {
 				const page = Number.parseInt(data.slice("sess:page:".length), 10) || 0;
 				const cachedFilter = sessionPageCache.get(key)?.filterQuery;
-				await ctx.answerCallbackQuery().catch(() => {});
-				const view = await buildSessionsView(deps, chatId, threadId, page, cachedFilter, page > 0);
-				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildSessionsView(deps, chatId, threadId, page, cachedFilter, true);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
 				return;
 			}
 			if (data.startsWith("sess:resume:") || data.startsWith("sess:rtok:")) {
@@ -1459,9 +1720,11 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 					cwd: target.cwd,
 					title: target.title ?? null,
 				});
-				await ctx.answerCallbackQuery({ text: "Session resumed" }).catch(() => {});
-				const dash = await buildDashboardView(deps, chatId, threadId);
-				await dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true });
+				const dash = await buildDashboardView(deps, chatId, threadId, undefined, ctx.from?.id);
+				await Promise.all([
+					ctx.answerCallbackQuery({ text: "Session resumed" }).catch(() => {}),
+					dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true }),
+				]);
 				return;
 			}
 			await ctx.answerCallbackQuery().catch(() => {});

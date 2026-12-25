@@ -23,9 +23,18 @@ interface PendingPermission {
 
 const PERMISSION_TTL_MS = 5 * 60_000;
 
+function sanitizeFooterText(text: string): string {
+	return text.replace(/[<>]/g, "").replace(/[\r\n]+/g, " ").trim();
+}
+
+function isDenyOption(opt: AcpPermissionOption): boolean {
+	const kind = (opt.kind ?? opt.optionId).toLowerCase();
+	return kind.includes("reject") || kind.includes("deny") || kind.includes("cancel");
+}
+
 function buttonStyleForOption(opt: AcpPermissionOption): "primary" | "success" | "danger" | undefined {
 	const kind = (opt.kind ?? opt.optionId).toLowerCase();
-	if (kind.includes("reject") || kind.includes("deny") || kind.includes("cancel")) return "danger";
+	if (isDenyOption(opt)) return "danger";
 	if (kind.includes("always")) return "success";
 	if (kind.includes("allow") || kind.includes("once")) return "primary";
 	return undefined;
@@ -84,27 +93,45 @@ export class PermissionBroker {
 		const token = randomBytes(5).toString("hex");
 		const toolTitle = redactSensitiveSecrets(
 			req.toolCall?.title || req.toolCall?.name || req.toolCall?.kind || "Tool execution",
-		).replace(/\|/g, "\\|");
-		const kindTag = (req.toolCall?.kind || "tool").replace(/\|/g, "\\|");
+		)
+			.replace(/\|/g, "\\|")
+			.replace(/[\r\n]+/g, " ")
+			.trim();
+		const kindTag = (req.toolCall?.kind || "tool").replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ").trim();
 		const argsPreview = formatArgsPreview(req.toolCall?.rawInput ?? req.toolCall?.args);
+		const expiresUnix = Math.floor((Date.now() + PERMISSION_TTL_MS) / 1000);
+
+		const argsBlock = !argsPreview
+			? ""
+			: argsPreview.length > 400 || argsPreview.split("\n").length > 8
+				? `<details><summary>Tool arguments</summary>\n\n\`\`\`json\n${argsPreview}\n\`\`\`\n\n</details>`
+				: `\`\`\`json\n${argsPreview}\n\`\`\``;
 
 		const summaryMarkdown = [
-			`### Permission Required`,
+			"### ⚠\uFE0E Permission Required",
 			"",
-			`| Tool | Kind |`,
-			`|:-----|:-----|`,
-			`| **${toolTitle}** | \`${kindTag}\` |`,
-			argsPreview ? `\n\`\`\`json\n${argsPreview}\n\`\`\`` : "",
-		]
-			.filter(Boolean)
-			.join("\n");
+			"| Field | Value |",
+			"|:------|:------|",
+			`| **Tool** | **${toolTitle}** |`,
+			`| **Kind** | \`${kindTag}\` |`,
+			`| **Expires** | <tg-time unix="${expiresUnix}" format="r">in 5m</tg-time> |`,
+			...(argsBlock ? ["", argsBlock] : []),
+		].join("\n");
 
 		const rows: string[] = [];
 		let currentRow: string[] = [];
+		let usedPrimary = false;
 		for (let i = 0; i < req.options.length; i++) {
 			const opt = req.options[i];
 			if (!opt) continue;
-			const style = buttonStyleForOption(opt);
+			let style = buttonStyleForOption(opt);
+			if (style === "primary") {
+				if (usedPrimary) {
+					style = undefined;
+				} else {
+					usedPrimary = true;
+				}
+			}
 			const styleAttr = style ? ` style="${style}"` : "";
 			currentRow.push(
 				`<tg-button type="callback_data"${styleAttr} data="perm:${token}:${i}">${escapeHtml(opt.name)}</tg-button>`,
@@ -118,7 +145,13 @@ export class PermissionBroker {
 			rows.push(`<tg-button-row>${currentRow.join("")}</tg-button-row>`);
 		}
 
-		const promptMarkdown = `${summaryMarkdown}\n\n${rows.join("\n")}`;
+		const promptMarkdown = [
+			summaryMarkdown,
+			"",
+			"<footer>Tap an action below · expires in ==5 min==</footer>",
+			"",
+			rows.join("\n"),
+		].join("\n");
 
 		let sentMsgId: number | undefined;
 		try {
@@ -136,6 +169,7 @@ export class PermissionBroker {
 		const timer = setTimeout(() => {
 			void this.expirePermission(token);
 		}, PERMISSION_TTL_MS);
+		timer.unref?.();
 
 		this.pending.set(token, {
 			token,
@@ -188,14 +222,20 @@ export class PermissionBroker {
 			optionId: chosen.optionId,
 		});
 
-		await ctx.answerCallbackQuery({ text: chosen.name }).catch(() => {});
+		const decisionMark = isDenyOption(chosen) ? "✗" : "✓";
+		const ack = ctx.answerCallbackQuery({ text: chosen.name }).catch(() => {});
 		if (entry.messageId) {
-			const updated = `${entry.summaryMarkdown}\n\n<footer>Decision: ${escapeHtml(chosen.name)}</footer>`;
-			await editRichMessage(this.api, entry.target.chatId, entry.messageId, updated, {
-				threadId: entry.target.threadId,
-				noCollapse: true,
-				other: { reply_markup: { inline_keyboard: [] } },
-			}).catch(() => {});
+			const updated = `${entry.summaryMarkdown}\n\n<footer>${decisionMark} Decision: ==${sanitizeFooterText(chosen.name)}==</footer>`;
+			await Promise.all([
+				ack,
+				editRichMessage(this.api, entry.target.chatId, entry.messageId, updated, {
+					threadId: entry.target.threadId,
+					noCollapse: true,
+					other: { reply_markup: { inline_keyboard: [] } },
+				}).catch(() => {}),
+			]);
+		} else {
+			await ack;
 		}
 		return true;
 	}
@@ -207,7 +247,7 @@ export class PermissionBroker {
 			this.pending.delete(token);
 			this.acp.respondPermission(entry.req.rpcId, { outcome: "cancelled" });
 			if (entry.messageId) {
-				const updated = `${entry.summaryMarkdown}\n\n<footer>Decision: Cancelled</footer>`;
+				const updated = `${entry.summaryMarkdown}\n\n<footer>✗ Decision: ==Cancelled==</footer>`;
 				void editRichMessage(this.api, entry.target.chatId, entry.messageId, updated, {
 					threadId: entry.target.threadId,
 					noCollapse: true,
@@ -223,7 +263,7 @@ export class PermissionBroker {
 		this.pending.delete(token);
 		this.acp.respondPermission(entry.req.rpcId, { outcome: "cancelled" });
 		if (entry.messageId) {
-			const updated = `${entry.summaryMarkdown}\n\n<footer>Decision: Timed out (cancelled)</footer>`;
+			const updated = `${entry.summaryMarkdown}\n\n<footer>⚠\uFE0E Decision: ==Timed out (cancelled)==</footer>`;
 			await editRichMessage(this.api, entry.target.chatId, entry.messageId, updated, {
 				threadId: entry.target.threadId,
 				noCollapse: true,

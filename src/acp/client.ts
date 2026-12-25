@@ -24,9 +24,8 @@ import {
 	type AcpSessionSummary,
 	AcpSessionSummarySchema,
 	type AcpSessionUpdate,
-	AcpSessionUpdateNotificationSchema,
-	AcpSessionUpdateSchema,
-	JsonRpcEnvelopeSchema,
+	parseJsonRpcEnvelopeFast,
+	parseSessionUpdateNotificationFast,
 } from "./types";
 
 export interface AcpClientOptions {
@@ -58,6 +57,7 @@ const SetConfigResultSchema = z.object({
 });
 
 const DEFAULT_CANCEL_GRACE_MS = 1_500;
+const LIST_SESSIONS_CACHE_TTL_MS = 8_000;
 
 /** Persistent JSON-RPC 2.0 client over `agy acp --stdio`. */
 export class AcpClient {
@@ -68,6 +68,12 @@ export class AcpClient {
 	private startedAt = 0;
 	private nextRpcId = 1;
 	private closing = false;
+	private listSessionsVersion = 0;
+	private listSessionsCache: {
+		readonly sessions: readonly AcpSessionSummary[];
+		readonly expiresAt: number;
+	} | null = null;
+	private listSessionsInFlight: Promise<readonly AcpSessionSummary[]> | null = null;
 
 	private readonly pending = new Map<number | string, PendingRpc>();
 	private readonly attachedSessions = new Set<string>();
@@ -177,11 +183,18 @@ export class AcpClient {
 		return parsed;
 	}
 
+	private invalidateSessionListCache(): void {
+		this.listSessionsVersion++;
+		this.listSessionsCache = null;
+	}
+
 	private handleProcessExit(code: number): void {
 		this.proc = null;
 		this.initializedInfo = null;
 		this.attachedSessions.clear();
 		this.startedAt = 0;
+		this.invalidateSessionListCache();
+		this.listSessionsInFlight = null;
 		const reason = this.closing
 			? new Error("ACP client shut down")
 			: new Error(`ACP process exited unexpectedly (code ${code})`);
@@ -195,30 +208,60 @@ export class AcpClient {
 		}
 	}
 
+	private dispatchRawLine(rawLine: string): void {
+		if (rawLine.length === 0) return;
+		if (rawLine.charCodeAt(0) === 123) {
+			this.handleInboundLine(rawLine);
+			return;
+		}
+		const trimmed = rawLine.trim();
+		if (trimmed.length > 0) {
+			this.handleInboundLine(trimmed);
+		}
+	}
+
 	private async readStdoutLoop(proc: Subprocess<"pipe", "pipe", "pipe">): Promise<void> {
 		const reader = proc.stdout.getReader();
 		const decoder = new TextDecoder();
-		let buffer = "";
+		let pending = "";
 		try {
 			while (true) {
 				const { done, value } = await reader.read();
 				if (done) break;
-				buffer += decoder.decode(value, { stream: true });
-				let start = 0;
-				let nl = buffer.indexOf("\n", start);
-				if (nl === -1) continue;
-				while (nl !== -1) {
-					const line = buffer.slice(start, nl).trim();
-					start = nl + 1;
-					if (line) {
-						this.handleInboundLine(line);
-					}
-					nl = buffer.indexOf("\n", start);
+				const chunk = decoder.decode(value, { stream: true });
+				if (chunk.length === 0) continue;
+				let nl = chunk.indexOf("\n");
+				if (nl === -1) {
+					pending += chunk;
+					continue;
 				}
-				buffer = start === buffer.length ? "" : buffer.slice(start);
+				let start = 0;
+				if (pending.length > 0) {
+					const end = nl > 0 && chunk.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+					const firstLine = end > 0 ? pending + chunk.slice(0, end) : pending;
+					pending = "";
+					this.dispatchRawLine(firstLine);
+					start = nl + 1;
+					nl = chunk.indexOf("\n", start);
+				}
+				while (nl !== -1) {
+					if (nl > start) {
+						const end = chunk.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+						if (end > start) {
+							this.dispatchRawLine(chunk.slice(start, end));
+						}
+					}
+					start = nl + 1;
+					nl = chunk.indexOf("\n", start);
+				}
+				if (start < chunk.length) {
+					pending = chunk.slice(start);
+				}
 			}
-			const tail = buffer.trim();
-			if (tail) this.handleInboundLine(tail);
+			const tail = pending + decoder.decode();
+			if (tail.length > 0) {
+				this.dispatchRawLine(tail);
+			}
 		} catch (err) {
 			if (!this.closing) {
 				console.error("[acp] stdout read error:", err);
@@ -231,23 +274,38 @@ export class AcpClient {
 	private async readStderrLoop(proc: Subprocess<"pipe", "pipe", "pipe">): Promise<void> {
 		const reader = proc.stderr.getReader();
 		const decoder = new TextDecoder();
-		let buffer = "";
+		let pending = "";
 		try {
 			while (true) {
 				const { done, value } = await reader.read();
 				if (done) break;
-				buffer += decoder.decode(value, { stream: true });
+				const chunk = decoder.decode(value, { stream: true });
+				if (chunk.length === 0) continue;
+				let nl = chunk.indexOf("\n");
+				if (nl === -1) {
+					pending += chunk;
+					continue;
+				}
 				let start = 0;
-				let nl = buffer.indexOf("\n", start);
-				if (nl === -1) continue;
+				if (pending.length > 0) {
+					const firstLine = (pending + chunk.slice(0, nl)).trim();
+					pending = "";
+					if (firstLine) console.warn(`[agy-acp] ${firstLine}`);
+					start = nl + 1;
+					nl = chunk.indexOf("\n", start);
+				}
 				while (nl !== -1) {
-					const line = buffer.slice(start, nl).trim();
+					const line = chunk.slice(start, nl).trim();
 					start = nl + 1;
 					if (line) console.warn(`[agy-acp] ${line}`);
-					nl = buffer.indexOf("\n", start);
+					nl = chunk.indexOf("\n", start);
 				}
-				buffer = start === buffer.length ? "" : buffer.slice(start);
+				if (start < chunk.length) {
+					pending = chunk.slice(start);
+				}
 			}
+			const tail = (pending + decoder.decode()).trim();
+			if (tail) console.warn(`[agy-acp] ${tail}`);
 		} catch {
 			// Ignore stderr close errors
 		} finally {
@@ -263,35 +321,34 @@ export class AcpClient {
 			console.warn("[acp] Non-JSON stdout line:", line.slice(0, 200));
 			return;
 		}
-		const envRes = JsonRpcEnvelopeSchema.safeParse(rawJson);
-		if (!envRes.success) return;
-		const msg = envRes.data;
+		const msg = parseJsonRpcEnvelopeFast(rawJson);
+		if (!msg) return;
 
-		// 1. Server -> client JSON-RPC request (has both method and id)
-		if (msg.method !== undefined && msg.id !== undefined) {
-			this.handleServerRequest(msg.id, msg.method, msg.params);
-			return;
-		}
-
-		// 2. JSON-RPC response to our outbound request
-		if (msg.id !== undefined) {
-			const pending = this.pending.get(msg.id);
-			if (!pending) return;
-			if (pending.timer) clearTimeout(pending.timer);
-			this.pending.delete(msg.id);
-			if (msg.error) {
-				pending.reject(new Error(`ACP ${pending.method} error (${msg.error.code}): ${msg.error.message}`));
-			} else {
-				pending.resolve(msg.result);
+		// 1. Hot path: session/update notification (method without id)
+		if (msg.id === undefined) {
+			if (msg.method === "session/update") {
+				const parsed = parseSessionUpdateNotificationFast(msg.params);
+				if (!parsed) return;
+				this.handleSessionUpdate(parsed.sessionId, parsed.update);
 			}
 			return;
 		}
 
-		// 3. Notification (method without id)
-		if (msg.method === "session/update") {
-			const parsed = AcpSessionUpdateNotificationSchema.safeParse(msg.params);
-			if (!parsed.success) return;
-			this.handleSessionUpdate(parsed.data.sessionId, parsed.data.update);
+		// 2. Server -> client JSON-RPC request (has both method and id)
+		if (msg.method !== undefined) {
+			this.handleServerRequest(msg.id, msg.method, msg.params);
+			return;
+		}
+
+		// 3. JSON-RPC response to our outbound request
+		const pending = this.pending.get(msg.id);
+		if (!pending) return;
+		if (pending.timer) clearTimeout(pending.timer);
+		this.pending.delete(msg.id);
+		if (msg.error) {
+			pending.reject(new Error(`ACP ${pending.method} error (${msg.error.code}): ${msg.error.message}`));
+		} else {
+			pending.resolve(msg.result);
 		}
 	}
 
@@ -324,32 +381,29 @@ export class AcpClient {
 		this.sendJsonRpcError(rpcId, -32601, `Unsupported client method: ${method}`);
 	}
 
-	private handleSessionUpdate(
-		sessionId: string,
-		rawUpdate: AcpSessionUpdate | { sessionUpdate: string; [k: string]: unknown },
-	): void {
-		const cache = this.ensureSessionCache(sessionId);
-		const parsed = AcpSessionUpdateSchema.safeParse(rawUpdate);
-		if (!parsed.success) return;
-		const update = parsed.data;
-
+	private handleSessionUpdate(sessionId: string, update: AcpSessionUpdate): void {
 		switch (update.sessionUpdate) {
 			case "available_commands_update":
-				cache.availableCommands = update.availableCommands;
+				this.ensureSessionCache(sessionId).availableCommands = update.availableCommands;
 				break;
 			case "usage_update":
-				cache.usage = { used: update.used, size: update.size };
+				this.ensureSessionCache(sessionId).usage = { used: update.used, size: update.size };
 				break;
 			case "session_info_update":
-				if (update.title !== undefined) cache.title = update.title;
+				if (update.title !== undefined) {
+					this.ensureSessionCache(sessionId).title = update.title;
+					this.invalidateSessionListCache();
+				}
 				break;
-			case "current_mode_update":
+			case "current_mode_update": {
+				const cache = this.ensureSessionCache(sessionId);
 				if (cache.modes) {
 					cache.modes = { ...cache.modes, currentModeId: update.currentModeId };
 				}
 				break;
+			}
 			case "config_option_update":
-				cache.configOptions = update.configOptions;
+				this.ensureSessionCache(sessionId).configOptions = update.configOptions;
 				break;
 			default:
 				break;
@@ -446,6 +500,7 @@ export class AcpClient {
 		});
 		const state = AcpSessionStateSchema.parse(res);
 		this.cacheSessionState(state);
+		this.invalidateSessionListCache();
 		return state;
 	}
 
@@ -491,7 +546,39 @@ export class AcpClient {
 		return state;
 	}
 
-	async listSessions(): Promise<readonly AcpSessionSummary[]> {
+	async listSessions(options?: { readonly forceRefresh?: boolean }): Promise<readonly AcpSessionSummary[]> {
+		const now = Date.now();
+		if (!options?.forceRefresh) {
+			if (this.listSessionsCache && this.listSessionsCache.expiresAt > now) {
+				return this.listSessionsCache.sessions;
+			}
+			if (this.listSessionsInFlight) {
+				return this.listSessionsInFlight;
+			}
+		}
+
+		const version = this.listSessionsVersion;
+		const promise = this.fetchAllSessions()
+			.then((sessions) => {
+				if (this.listSessionsVersion === version) {
+					this.listSessionsCache = {
+						sessions,
+						expiresAt: Date.now() + LIST_SESSIONS_CACHE_TTL_MS,
+					};
+				}
+				return sessions;
+			})
+			.finally(() => {
+				if (this.listSessionsInFlight === promise) {
+					this.listSessionsInFlight = null;
+				}
+			});
+
+		this.listSessionsInFlight = promise;
+		return promise;
+	}
+
+	private async fetchAllSessions(): Promise<readonly AcpSessionSummary[]> {
 		const MAX_LIST_PAGES = 20;
 		const acpSessions: AcpSessionSummary[] = [];
 		const seenCursors = new Set<string>();
@@ -523,6 +610,7 @@ export class AcpClient {
 		});
 		const state = AcpSessionStateSchema.parse(res);
 		this.cacheSessionState(state);
+		this.invalidateSessionListCache();
 		return state;
 	}
 
@@ -530,6 +618,7 @@ export class AcpClient {
 		if (!this.proc) return;
 		await this.request("session/close", { sessionId });
 		this.attachedSessions.delete(sessionId);
+		this.invalidateSessionListCache();
 	}
 
 	async setMode(sessionId: string, modeId: string): Promise<void> {
@@ -652,5 +741,7 @@ export class AcpClient {
 		this.proc = null;
 		this.initializedInfo = null;
 		this.attachedSessions.clear();
+		this.invalidateSessionListCache();
+		this.listSessionsInFlight = null;
 	}
 }

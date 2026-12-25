@@ -24,7 +24,7 @@ function hasRawRichSend(api: Context["api"] | undefined): boolean {
 function hasRawRichEdit(api: Context["api"] | undefined): boolean {
 	if (!api) return false;
 	const raw = (api as unknown as { raw?: Record<string, unknown> }).raw;
-	return typeof raw?.editMessageText === "function" || typeof raw?.editRichMessage === "function";
+	return typeof raw?.editMessageText === "function";
 }
 
 /**
@@ -54,7 +54,12 @@ export async function dispatchRichReply(
 	}
 
 	const html = formatSmartTelegramMessage(markdown, { isFa, noCollapse });
-	const existingMarkup = opts?.other?.reply_markup;
+	const {
+		text: _ignoredText,
+		rich_message: _ignoredRichMessage,
+		...cleanOther
+	} = opts?.other ?? {};
+	const existingMarkup = cleanOther.reply_markup;
 	const inlineRows = !existingMarkup
 		? extractRichAndCopyButtonsAsInlineKeyboard(markdown, isFa)
 		: [];
@@ -62,8 +67,11 @@ export async function dispatchRichReply(
 	const replyOptions: Record<string, unknown> = {
 		parse_mode: "HTML",
 		link_preview_options: { is_disabled: true },
-		...(replyMsgId ? { reply_parameters: { message_id: replyMsgId } } : {}),
-		...opts?.other,
+		...(threadId !== undefined && threadId > 0 ? { message_thread_id: threadId } : {}),
+		...(replyMsgId !== undefined && replyMsgId > 0
+			? { reply_parameters: { message_id: replyMsgId, allow_sending_without_reply: true } }
+			: {}),
+		...cleanOther,
 		...(inlineRows.length > 0 ? { reply_markup: { inline_keyboard: inlineRows } } : {}),
 	};
 
@@ -102,7 +110,15 @@ export async function dispatchRichEdit(
 	}
 
 	const html = formatSmartTelegramMessage(markdown, { isFa, noCollapse });
-	const existingMarkup = opts?.other?.reply_markup;
+	const {
+		text: _ignoredText,
+		rich_message: _ignoredRichMessage,
+		reply_parameters: _ignoredReplyParams,
+		draft_id: _ignoredDraftId,
+		message_thread_id: _ignoredThreadId,
+		...cleanOther
+	} = opts?.other ?? {};
+	const existingMarkup = cleanOther.reply_markup;
 	const inlineRows = !existingMarkup
 		? extractRichAndCopyButtonsAsInlineKeyboard(markdown, isFa)
 		: [];
@@ -110,7 +126,7 @@ export async function dispatchRichEdit(
 	const editOptions: Record<string, unknown> = {
 		parse_mode: "HTML",
 		link_preview_options: { is_disabled: true },
-		...opts?.other,
+		...cleanOther,
 		...(inlineRows.length > 0 ? { reply_markup: { inline_keyboard: inlineRows } } : {}),
 	};
 

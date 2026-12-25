@@ -4,13 +4,15 @@
  * across both final bot responses and live tool execution status cards.
  */
 
-import { fastRedactSecrets } from "./native-core";
+import { fastRedactSecrets, hasBotTokenColon } from "./native-core";
 
-const TOKEN_PATTERNS: ReadonlyArray<{
+interface TokenRule {
 	readonly hint: string;
 	readonly pattern: RegExp;
 	readonly replacement: string;
-}> = [
+}
+
+const UNDERSCORE_TOKEN_PATTERNS: readonly TokenRule[] = [
 	// GitHub Personal Access Tokens (classic and fine-grained)
 	{
 		hint: "ghp_",
@@ -27,14 +29,12 @@ const TOKEN_PATTERNS: ReadonlyArray<{
 		pattern: /\bgh[ousr]_[A-Za-z0-9]{20,}\b/g,
 		replacement: "[REDACTED_GITHUB_TOKEN]",
 	},
+	// HuggingFace & Groq Tokens
+	{ hint: "hf_", pattern: /\bhf_[A-Za-z0-9]{20,}\b/g, replacement: "[REDACTED_HF_TOKEN]" },
+	{ hint: "gsk_", pattern: /\bgsk_[A-Za-z0-9]{20,}\b/g, replacement: "[REDACTED_GROQ_KEY]" },
+];
 
-	// Telegram Bot API Tokens (<bot_id>:<token>), including inside https://api.telegram.org/bot<id>:<token>/...
-	{
-		hint: ":",
-		pattern: /(?:(?<=bot)|(?<![0-9]))\d{7,12}:[A-Za-z0-9_-]{34,36}(?![A-Za-z0-9_-])/gi,
-		replacement: "[REDACTED_TELEGRAM_BOT_TOKEN]",
-	},
-
+const DASH_TOKEN_PATTERNS: readonly TokenRule[] = [
 	// OpenAI / OpenRouter / Anthropic / AI API Keys
 	{
 		hint: "sk-ant-",
@@ -51,25 +51,20 @@ const TOKEN_PATTERNS: ReadonlyArray<{
 		pattern: /\bsk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
 		replacement: "[REDACTED_AI_API_KEY]",
 	},
-
-	// Google AI / Gemini API Keys
-	{
-		hint: "AIza",
-		pattern: /\bAIza[0-9A-Za-z_-]{30,40}(?![A-Za-z0-9_-])/g,
-		replacement: "[REDACTED_GEMINI_API_KEY]",
-	},
-
 	// Tavily API Keys
 	{
 		hint: "tvly-",
 		pattern: /\btvly-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g,
 		replacement: "[REDACTED_TAVILY_API_KEY]",
 	},
-
-	// HuggingFace & Groq Tokens
-	{ hint: "hf_", pattern: /\bhf_[A-Za-z0-9]{20,}\b/g, replacement: "[REDACTED_HF_TOKEN]" },
-	{ hint: "gsk_", pattern: /\bgsk_[A-Za-z0-9]{20,}\b/g, replacement: "[REDACTED_GROQ_KEY]" },
 ];
+
+// Telegram Bot API Tokens (<bot_id>:<token>), including inside https://api.telegram.org/bot<id>:<token>/...
+const TELEGRAM_BOT_TOKEN_PATTERN =
+	/(?:(?<=bot)|(?<![0-9]))\d{7,12}:[A-Za-z0-9_-]{34,36}(?![A-Za-z0-9_-])/gi;
+
+// Google AI / Gemini API Keys
+const GEMINI_API_KEY_PATTERN = /\bAIza[0-9A-Za-z_-]{30,40}(?![A-Za-z0-9_-])/g;
 
 const PRIVATE_KEY_PATTERNS: ReadonlyArray<{
 	readonly pattern: RegExp;
@@ -127,23 +122,36 @@ interface RuntimeSecretPair {
 	readonly encoded: string | null;
 }
 
-let cachedRuntimeSecrets: readonly RuntimeSecretPair[] | null = null;
+interface RuntimeSecretCache {
+	readonly pairs: readonly RuntimeSecretPair[];
+	readonly minLen: number;
+	readonly hasEncoded: boolean;
+}
 
-function getRuntimeSecrets(): readonly RuntimeSecretPair[] {
+let cachedRuntimeSecrets: RuntimeSecretCache | null = null;
+
+function getRuntimeSecrets(): RuntimeSecretCache {
 	if (cachedRuntimeSecrets !== null) return cachedRuntimeSecrets;
 	const pairs: RuntimeSecretPair[] = [];
+	let minLen = Number.POSITIVE_INFINITY;
+	let hasEncoded = false;
 	for (const envKey of RUNTIME_SECRET_ENV_KEYS) {
 		const rawVal = process.env[envKey];
 		if (!rawVal) continue;
 		const raw = rawVal.trim();
 		if (raw.length < 8 || SAFE_COMMON_VALUES.has(raw.toLowerCase())) continue;
+		if (raw.length < minLen) minLen = raw.length;
 		const encodedCandidate = encodeURIComponent(raw);
 		const encoded =
 			encodedCandidate !== raw && encodedCandidate.length >= 8 ? encodedCandidate : null;
+		if (encoded !== null) {
+			hasEncoded = true;
+			if (encoded.length < minLen) minLen = encoded.length;
+		}
 		pairs.push({ raw, encoded });
 	}
-	cachedRuntimeSecrets = pairs;
-	return pairs;
+	cachedRuntimeSecrets = { pairs, minLen, hasEncoded };
+	return cachedRuntimeSecrets;
 }
 
 /**
@@ -151,15 +159,15 @@ function getRuntimeSecrets(): readonly RuntimeSecretPair[] {
  */
 export function redactRuntimeSecrets(text: string): string {
 	if (!text || typeof text !== "string" || text.length < 8) return text;
-	const runtimeSecrets = getRuntimeSecrets();
-	if (runtimeSecrets.length === 0) return text;
+	const { pairs, minLen, hasEncoded } = getRuntimeSecrets();
+	if (pairs.length === 0 || text.length < minLen) return text;
 	let sanitized = text;
-	const hasPercent = sanitized.includes("%");
-	for (const { raw, encoded } of runtimeSecrets) {
-		if (sanitized.includes(raw)) {
+	const hasPercent = hasEncoded && sanitized.includes("%");
+	for (const { raw, encoded } of pairs) {
+		if (sanitized.length >= raw.length && sanitized.includes(raw)) {
 			sanitized = sanitized.replaceAll(raw, "[REDACTED_RUNTIME_SECRET]");
 		}
-		if (hasPercent && encoded !== null && sanitized.includes(encoded)) {
+		if (hasPercent && encoded !== null && sanitized.length >= encoded.length && sanitized.includes(encoded)) {
 			sanitized = sanitized.replaceAll(encoded, "[REDACTED_RUNTIME_SECRET]");
 		}
 	}
@@ -170,27 +178,43 @@ export function redactRuntimeSecrets(text: string): string {
  * Scan and replace any known sensitive secret token or private key with a safe placeholder.
  */
 export function redactSensitiveSecrets(text: string): string {
-	if (!text || typeof text !== "string") return text;
-	if (text.length < 8) return text;
+	if (!text || typeof text !== "string" || text.length < 8) return text;
 
-	const fastRedacted = fastRedactSecrets(text);
-	let sanitized: string;
-	if (fastRedacted !== null) {
-		sanitized = fastRedacted;
-	} else {
-		sanitized = text;
-		for (const { hint, pattern, replacement } of TOKEN_PATTERNS) {
-			if (sanitized.includes(hint)) {
-				sanitized = sanitized.replace(pattern, replacement);
+	let sanitized = text;
+	if (text.length >= 15) {
+		const fastRedacted = fastRedactSecrets(text);
+		if (fastRedacted !== null) {
+			sanitized = fastRedacted;
+		} else {
+			const hasUnderscore = sanitized.includes("_");
+			if (hasUnderscore) {
+				for (const { hint, pattern, replacement } of UNDERSCORE_TOKEN_PATTERNS) {
+					if (sanitized.includes(hint)) {
+						sanitized = sanitized.replace(pattern, replacement);
+					}
+				}
 			}
-		}
-		if (sanitized.includes("PRIVATE KEY")) {
-			for (const { pattern, replacement } of PRIVATE_KEY_PATTERNS) {
-				sanitized = sanitized.replace(pattern, replacement);
+			if (sanitized.includes("-")) {
+				for (const { hint, pattern, replacement } of DASH_TOKEN_PATTERNS) {
+					if (sanitized.includes(hint)) {
+						sanitized = sanitized.replace(pattern, replacement);
+					}
+				}
+				if (sanitized.includes("PRIVATE KEY")) {
+					for (const { pattern, replacement } of PRIVATE_KEY_PATTERNS) {
+						sanitized = sanitized.replace(pattern, replacement);
+					}
+				}
 			}
-		}
-		if (sanitized.includes("=")) {
-			sanitized = sanitized.replace(ENV_ASSIGNMENT_PATTERN, "[REDACTED_CONFIG_SECRET]");
+			if (sanitized.length >= 42 && hasBotTokenColon(sanitized)) {
+				sanitized = sanitized.replace(TELEGRAM_BOT_TOKEN_PATTERN, "[REDACTED_TELEGRAM_BOT_TOKEN]");
+			}
+			if (sanitized.length >= 34 && sanitized.includes("AIza")) {
+				sanitized = sanitized.replace(GEMINI_API_KEY_PATTERN, "[REDACTED_GEMINI_API_KEY]");
+			}
+			if (hasUnderscore && sanitized.includes("=")) {
+				sanitized = sanitized.replace(ENV_ASSIGNMENT_PATTERN, "[REDACTED_CONFIG_SECRET]");
+			}
 		}
 	}
 

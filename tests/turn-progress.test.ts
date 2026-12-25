@@ -27,7 +27,13 @@ import { type BotDeps, runTurn } from "../src/handlers/turn";
 import type { TelegramMcpBridge } from "../src/mcp/telegram-bridge";
 import { chatKey, SessionStore } from "../src/store";
 import { abortActiveTurn } from "../src/telegram/utils/active-turns";
-import { renderMiraThinkingText } from "../src/telegram/utils/formatter";
+import {
+	formatDurationShort,
+	renderMiraThinkingText,
+	renderSingleLineToolMarkdown,
+	renderToolStatusTable,
+	type ToolPipelineItem,
+} from "../src/telegram/utils/formatter/cards";
 
 const tempDirs: string[] = [];
 const stores: SessionStore[] = [];
@@ -1191,5 +1197,228 @@ describe("Swarm mode, group HTML tool display, background flush, and stop snapsh
 		expect(text).toContain("Tools (1)");
 		expect(text).toContain("3.4k tok");
 		expect(text).toContain("Stopped");
+	});
+});
+
+describe("Bot API 10.4 mobile polish, escaping, leak guards, and hot-renderer performance", () => {
+	test("renderToolStatusTable renders mobile 3-column GFM table with monochrome icons, safe escaping, and row cap", () => {
+		const now = Date.now();
+		const items: ToolPipelineItem[] = [
+			{
+				id: "t1",
+				round: 1,
+				name: "read_file",
+				badge: "read",
+				title: "Read file",
+				preview: "src/<app>|a`b\nline2.ts",
+				status: "done",
+				startTime: now - 400,
+				durationMs: 400,
+			},
+			{
+				id: "t2",
+				round: 2,
+				name: "run_command",
+				badge: "exec",
+				title: "run_command",
+				preview: "run_command",
+				status: "running",
+				startTime: now - 125_000,
+				durationMs: 125_000,
+			},
+			{
+				id: "t3",
+				round: 3,
+				name: "edit_file",
+				badge: "edit",
+				title: "<tg-thinking>draft leak</tg-thinking>ghp_123456789012345678901234567890",
+				preview: "",
+				status: "error",
+				startTime: now - 1500,
+				durationMs: 1500,
+			},
+		];
+
+		const en = renderToolStatusTable(items, false);
+		expect(en).toContain("| Tool | Target | Time |");
+		expect(en).toContain("| ✓ `read_file` | src/&lt;app&gt;\\|a'b line2.ts | 0.4s |");
+		expect(en).toContain("| ▸ `run_command` | — | 2m 5s |");
+		expect(en).toContain("| ✗ `edit_file` | [REDACTED_GITHUB_TOKEN] | 1.5s |");
+		expect(en).not.toContain("<tg-thinking>");
+		expect(en).not.toContain("draft leak");
+		expect(en).not.toContain("ghp_1234567890");
+
+		const fa = renderToolStatusTable(items.slice(0, 1), true);
+		expect(fa).toContain("| ابزار | هدف | زمان |");
+		expect(fa).toContain("۰.۴ ثانیه");
+
+		const many: ToolPipelineItem[] = Array.from({ length: 24 }, (_, i) => ({
+			id: `c-${i}`,
+			round: i + 1,
+			name: "read_file",
+			badge: "read",
+			title: `file-${i}.ts`,
+			preview: `file-${i}.ts`,
+			status: "done",
+			startTime: now - 200,
+			durationMs: 200,
+		}));
+		const capped = renderToolStatusTable(many, false);
+		expect(capped).toContain("file-23.ts");
+		expect(capped).not.toContain("file-0.ts");
+		expect(capped).toContain("\n\n*… 4 earlier*");
+	});
+
+	test("formatDurationShort, renderMiraThinkingText, and renderSingleLineToolMarkdown format durations cleanly", () => {
+		expect(formatDurationShort(0, false)).toBe("0.1s");
+		expect(formatDurationShort(420, false)).toBe("0.4s");
+		expect(formatDurationShort(12_400, false)).toBe("12s");
+		expect(formatDurationShort(120_000, false)).toBe("2m");
+		expect(formatDurationShort(125_000, false)).toBe("2m 5s");
+		expect(formatDurationShort(3_660_000, false)).toBe("1h 1m");
+		expect(formatDurationShort(125_000, true)).toBe("۲ دقیقه ۵ ثانیه");
+		expect(formatDurationShort(Number.NaN, false)).toBe("0.1s");
+
+		expect(renderMiraThinkingText([], false, 75)).toBe("▸ Thinking… 1m 15s");
+		const now = Date.now();
+		const runningTools: ToolPipelineItem[] = [
+			{
+				id: "a",
+				round: 1,
+				name: "read_file",
+				badge: "read",
+				title: "Read config",
+				preview: "src/config.ts",
+				status: "running",
+				startTime: now - 3000,
+			},
+			{
+				id: "b",
+				round: 2,
+				name: "run_command",
+				badge: "exec",
+				title: "Running tests",
+				preview: "bun test",
+				status: "running",
+				startTime: now - 2000,
+			},
+		];
+		const thinking = renderMiraThinkingText(runningTools, false, 9);
+		expect(thinking).toBe("Running tests (bun test) (+1) · 9s");
+
+		const singleLine = renderSingleLineToolMarkdown(runningTools, false, 9);
+		expect(singleLine).toContain("> ▸ `[0/2]` **Running tests** · `bun test` *(+1)* · *9s*");
+	});
+
+	test("escapes markdown/HTML safely, strips <tg-thinking>, enforces plain+highlight footer, and preserves tags under tight maxChars", () => {
+		const stepsMd = renderStepsMarkdown([
+			{ label: "<tg-thinking>secret</tg-thinking>Fix **bold** <aside>", status: "in_progress" },
+			{ label: "Skip ~~strike~~ <details>", status: "failed" },
+		]);
+		expect(stepsMd).not.toContain("<tg-thinking>");
+		expect(stepsMd).not.toContain("secret");
+		expect(stepsMd).toContain("- [ ] **Fix bold &lt;aside&gt;** — *in progress*");
+		expect(stepsMd).toContain("- [ ] ~~Skip strike &lt;details&gt;~~ — **failed**");
+
+		const manySteps = Array.from({ length: 8 }, (_, i) => ({
+			label: `Step ${i + 1}`,
+			status: (i < 6 ? "done" : i === 6 ? "in_progress" : "undone") as NormalizedStepStatus,
+		}));
+		const groupMd = renderGroupProgressRichMarkdown({
+			tools: [
+				{
+					name: "edit_file",
+					preview: "src/a.ts",
+					status: "error",
+					startTime: Date.now() - 800,
+					durationMs: 800,
+				},
+			],
+			steps: manySteps,
+			tasks: [],
+			elapsedMs: 65_000,
+		});
+		expect(groupMd).toContain("*… 3 earlier*");
+		expect(groupMd).toContain("- [x] Step 4");
+		expect(groupMd).toContain("- [ ] **Step 7** — *in progress*");
+		expect(groupMd).toContain("- [ ] Step 8");
+		expect(groupMd).toContain("<footer>0/1 tools (1 failed) · Steps 6/8 · ==1m 5s==</footer>");
+		// Verify footer strictly contains only plain text + ==highlight== (no bold/italic/code/links)
+		const footerMatch = groupMd.match(/<footer>([\s\S]*?)<\/footer>/);
+		expect(footerMatch?.[1]).toBeDefined();
+		expect(footerMatch?.[1]).not.toMatch(/[*_`[\]]/);
+
+		// Tight maxChars must never chop through <aside>, <footer>, or <tg-button-row>
+		const tight = renderGroupProgressRichMarkdown({
+			tools: [
+				{
+					name: "run_command",
+					preview: "bun test",
+					status: "running",
+					startTime: Date.now() - 1000,
+				},
+			],
+			steps: manySteps,
+			tasks: [],
+			elapsedMs: 12_000,
+			maxChars: 240,
+		});
+		expect(tight).toContain("<aside>");
+		expect(tight).toContain("</aside>");
+		expect(tight).toContain("<footer>");
+		expect(tight).toContain("</footer>");
+		expect(tight).toContain("</tg-button-row>");
+	});
+
+	test("blocks swarm board coordination leaks, schedule prompt leaks, and memoizes tracker renders", () => {
+		const tracker = new TurnProgressTracker();
+
+		const boardPost = tracker.ingestToolUpdate({
+			sessionUpdate: "tool_call",
+			toolCallId: "pm-1",
+			name: "post_message",
+			status: "completed",
+			args: { text: "INTERNAL_SWARM_BOARD_SECRET_CHAT" },
+		});
+		const boardRead = tracker.ingestToolUpdate({
+			sessionUpdate: "tool_call",
+			toolCallId: "rb-1",
+			name: "read_board",
+			status: "completed",
+			rawOutput: "INTERNAL_SWARM_BOARD_HISTORY",
+		});
+		const boardWait = tracker.ingestToolUpdate({
+			sessionUpdate: "tool_call",
+			toolCallId: "sw-1",
+			name: "swarm_wait",
+			status: "running",
+		});
+		expect(boardPost.suppressPreview).toBe(true);
+		expect(boardPost.hideFromToolList).toBe(true);
+		expect(boardPost.safePreview).not.toContain("INTERNAL_SWARM_BOARD");
+		expect(boardRead.hideFromToolList).toBe(true);
+		expect(boardWait.hideFromToolList).toBe(true);
+
+		// schedule without cron/duration must not leak Prompt into task name
+		const sched = tracker.ingestToolUpdate({
+			sessionUpdate: "tool_call",
+			toolCallId: "sc-1",
+			name: "schedule",
+			status: "running",
+			args: { Prompt: "SECRET_INTERNAL_SCHEDULE_PROMPT" },
+		});
+		expect(sched.tasksUpdated).toBe(true);
+		expect(tracker.renderTasks()).not.toContain("SECRET_INTERNAL_SCHEDULE_PROMPT");
+
+		// Memoization returns identical output and invalidates cleanly on mutation
+		const tasksSnap1 = tracker.renderTasks();
+		const tasksSnap2 = tracker.renderTasks();
+		expect(tasksSnap1).toBe(tasksSnap2);
+		expect(tasksSnap1).toContain("● Running");
+
+		tracker.finalizeTurn();
+		const tasksSnap3 = tracker.renderTasks();
+		expect(tasksSnap3).toContain("○ Not running");
+		expect(tasksSnap3).not.toBe(tasksSnap1);
 	});
 });

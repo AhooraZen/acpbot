@@ -32,18 +32,54 @@ export interface LiveDraftStreamer {
 	waitForInFlight: () => Promise<void>;
 }
 
+export interface LiveDraftStreamerParams {
+	api: Api;
+	chatId: number;
+	threadId?: number;
+	signal?: AbortSignal;
+	userId?: number;
+	throttleMs?: number;
+	keepAliveMs?: number;
+	isPrivateChat?: boolean;
+}
+
+type DraftMethod = (payload: Record<string, unknown>) => Promise<unknown>;
+
+interface RawDraftApi {
+	readonly sendRichMessageDraft?: DraftMethod;
+	readonly sendMessageDraft?: DraftMethod;
+}
+
 /**
- * Bot API 9.5–10.3 @mira-Style Live Draft & Native <tg-thinking> Streamer (Private Chats Only).
- * - In Private Chats (`chatId > 0`):
- *   - Uses `sendRichMessageDraft` with `<tg-thinking>...</tg-thinking>` (`InputRichBlockThinking`)
- *     and a 1-second live elapsed timer (`1s` -> `2s` -> `3s`) updating in-place on the same `draft_id`.
- *   - Automatically falls back to `sendMessageDraft` if `sendRichMessageDraft` is unavailable.
- * - Never sends `text: ""` on abort (which would trigger Telegram's 30s 'Thinking…' 3-dots lock).
+ * Bot API 9.5–10.4 Live Draft & Native <tg-thinking> Streamer (Private Chats Only).
+ * - Uses `sendRichMessageDraft` with `<tg-thinking>...</tg-thinking>` (`RichBlockThinking`)
+ *   for instant phase/tool/step/swarm feedback, dropping `<tg-thinking>` cleanly on pure text streaming.
+ * - Adaptive flush throttle: snappy first content chunk, smooth flicker-free steady state,
+ *   and automatic `retry_after` backoff + rate-limit floor adaptation.
+ * - Proactive keep-alive before Telegram's 30s draft expiry so long pauses never drop drafts.
+ * - Automatically falls back to `sendMessageDraft` if `sendRichMessageDraft` is unavailable.
+ * - Never sends `text: ""` on abort (which triggers Telegram's 30s 'Thinking…' lock).
  */
 const RETRY_AFTER_TRIGGER_RE = /\b429\b|too many requests|retry after/i;
 const RETRY_AFTER_NUM_RE = /retry after\s+(\d+)/i;
 const UNSUPPORTED_METHOD_RE = /method not found|unknown method|unsupported|sendRichMessageDraft/i;
 const LABEL_CLEAN_RE = /[\r\n`]+/g;
+const MULTI_SPACE_RE = /\s{2,}/g;
+const STEP_COUNT_RE = /\bSteps\b[^(\n]*\(`?(\d+\/\d+)`?\)/i;
+const ACTIVE_STEP_RE = /^- \[ \] \*\*(.+?)\*\* — \*in progress\*/m;
+
+const DEFAULT_THROTTLE_MS = 250;
+const DEFAULT_KEEPALIVE_MS = 22_000;
+const STEADY_THROTTLE_SHORT_MS = 450;
+const STEADY_THROTTLE_MED_MS = 750;
+const STEADY_THROTTLE_LONG_MS = 1000;
+const MAX_RATE_LIMIT_FLOOR_MS = 2000;
+const MIN_TIMER_DELAY_MS = 50;
+const MAX_RICH_DRAFT_CHARS = 16_000;
+const MAX_PLAIN_DRAFT_CHARS = 4000;
+const MAX_HTML_FALLBACK_CHARS = 3800;
+const MAX_PROGRESS_CHARS = 1800;
+const MAX_LIVE_TOOL_ROWS = 6;
 
 let nextDraftIdSeq = Date.now() & 0x0fffffff || 1;
 function allocateDraftId(): number {
@@ -51,78 +87,167 @@ function allocateDraftId(): number {
 	return nextDraftIdSeq;
 }
 
-export function createLiveDraftStreamer(params: {
-	api: Api;
-	chatId: number;
-	threadId?: number;
-	signal?: AbortSignal;
-	userId?: number;
-	throttleMs?: number;
-	isPrivateChat?: boolean;
-}): LiveDraftStreamer {
-	const { api, chatId, threadId, signal, userId, throttleMs = 250 } = params;
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null;
+}
+
+function extractRawDraftApi(api: Api): RawDraftApi | undefined {
+	const raw: unknown = isRecord(api) ? api.raw : undefined;
+	if (!isRecord(raw)) return undefined;
+	const sendRich = raw.sendRichMessageDraft;
+	const sendPlain = raw.sendMessageDraft;
+	return {
+		sendRichMessageDraft:
+			typeof sendRich === "function" ? (sendRich.bind(raw) as DraftMethod) : undefined,
+		sendMessageDraft:
+			typeof sendPlain === "function" ? (sendPlain.bind(raw) as DraftMethod) : undefined,
+	};
+}
+
+function parseRetryAfterMs(err: unknown): number | null {
+	if (isRecord(err) && isRecord(err.parameters)) {
+		const retryAfter = err.parameters.retry_after;
+		if (typeof retryAfter === "number" && retryAfter > 0) {
+			return Math.ceil(retryAfter * 1000);
+		}
+	}
+	const msg = err instanceof Error ? err.message : String(err ?? "");
+	if (RETRY_AFTER_TRIGGER_RE.test(msg)) {
+		const m = msg.match(RETRY_AFTER_NUM_RE);
+		const secs = m ? Number(m[1]) : 3;
+		return Math.max(1, Number.isFinite(secs) ? secs : 3) * 1000;
+	}
+	return null;
+}
+
+function isUnsupportedMethodError(err: unknown): boolean {
+	if (isRecord(err) && err.error_code === 404) return true;
+	const msg = err instanceof Error ? err.message : String(err ?? "");
+	return UNSUPPORTED_METHOD_RE.test(msg);
+}
+
+function formatElapsedCompact(sec: number): string {
+	const s = Math.max(1, Math.floor(sec));
+	if (s < 60) return `${s}s`;
+	const m = Math.floor(s / 60);
+	const rem = s % 60;
+	if (m < 60) return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+	const h = Math.floor(m / 60);
+	return `${h}h ${m % 60}m`;
+}
+
+function sanitizeInlineLabel(raw: string, maxLen = 72): string {
+	const cleaned = redactSensitiveSecrets(raw)
+		.replace(LABEL_CLEAN_RE, " ")
+		.replace(MULTI_SPACE_RE, " ")
+		.trim();
+	if (cleaned.length <= maxLen) return cleaned;
+	return `${cleaned.slice(0, adjustSurrogateBoundary(cleaned, maxLen - 1))}…`;
+}
+
+function clipSurrogateSafe(text: string, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	let clipped = text.slice(0, adjustSurrogateBoundary(text, maxChars));
+	if (clipped.length === maxChars && (clipped.charCodeAt(maxChars - 1) & 0xfc00) === 0xd800) {
+		clipped = clipped.slice(0, maxChars - 1);
+	}
+	return clipped;
+}
+
+function clipLinesToBudget(text: string, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	const lines = text.split("\n");
+	const kept: string[] = [];
+	let len = 0;
+	for (const line of lines) {
+		const nextLen = kept.length === 0 ? line.length : len + 1 + line.length;
+		if (nextLen > maxChars - 3) break;
+		kept.push(line);
+		len = nextLen;
+	}
+	if (kept.length === 0) {
+		const first = lines[0] ?? text;
+		return `${repairUnclosedMarkdown(clipSurrogateSafe(first, maxChars - 3))}...`;
+	}
+	return `${kept.join("\n")}\n…`;
+}
+
+function extractStepHint(stepsMarkdown: string): string {
+	if (!stepsMarkdown) return "";
+	const countMatch = stepsMarkdown.match(STEP_COUNT_RE);
+	const activeMatch = stepsMarkdown.match(ACTIVE_STEP_RE);
+	const count = countMatch?.[1] ?? "";
+	const activeLabel = activeMatch?.[1] ? sanitizeInlineLabel(activeMatch[1], 44) : "";
+	if (count && activeLabel) return `${count} · ${activeLabel}`;
+	if (activeLabel) return activeLabel;
+	if (count) return count;
+	return "";
+}
+
+export function createLiveDraftStreamer(params: LiveDraftStreamerParams): LiveDraftStreamer {
+	const {
+		api,
+		chatId,
+		threadId,
+		signal,
+		userId,
+		throttleMs = DEFAULT_THROTTLE_MS,
+		keepAliveMs = DEFAULT_KEEPALIVE_MS,
+	} = params;
+	const baseThrottleMs = Math.max(0, throttleMs);
+	const effectiveKeepAliveMs = keepAliveMs > 0 ? Math.max(50, keepAliveMs) : 0;
 	const isPrivateChat = params.isPrivateChat ?? chatId > 0;
 	const draftId = allocateDraftId();
-	if (isPrivateChat) {
+
+	let stopped = Boolean(signal?.aborted);
+	if (isPrivateChat && !stopped) {
 		registerTurnDraftId(chatId, draftId, userId, threadId);
 	}
+
+	const rawApi = extractRawDraftApi(api);
+	let richDraftSupported = isPrivateChat && typeof rawApi?.sendRichMessageDraft === "function";
+	let plainDraftSupported = isPrivateChat && typeof rawApi?.sendMessageDraft === "function";
 
 	let latestText = "";
 	let lastSentAt = 0;
 	let timer: ReturnType<typeof setTimeout> | null = null;
 	let thinkingInterval: ReturnType<typeof setInterval> | null = null;
+	let thinkingIntervalMs = 0;
+	let keepAliveTimer: ReturnType<typeof setTimeout> | null = null;
+
 	let inFlight = false;
 	let inFlightPromise: Promise<unknown> | null = null;
 	let pendingFlushDraftText: string | null = null;
+	let pendingThinkingFlush = false;
+	let pendingForceKeepAlive = false;
+
 	let backoffUntil = 0;
-	let stopped = false;
+	let rateLimitFloorMs = 0;
+	let textFrameCount = 0;
+	let hasDispatchedDraft = false;
+	let lastDispatchedKey = "";
+	let lastDraftHadThinkingHeader = false;
 
-	const parseRetryAfterMs = (err: unknown): number | null => {
-		const paramsRetry = (err as { parameters?: { retry_after?: number } })?.parameters?.retry_after;
-		if (typeof paramsRetry === "number" && paramsRetry > 0) {
-			return paramsRetry * 1000;
-		}
-		const msg = err instanceof Error ? err.message : String(err ?? "");
-		if (RETRY_AFTER_TRIGGER_RE.test(msg)) {
-			const m = msg.match(RETRY_AFTER_NUM_RE);
-			return (m ? Number(m[1]) : 3) * 1000;
-		}
-		return null;
-	};
+	// Stream text transform cache (avoids re-redacting/re-repairing unchanged text on timer ticks)
+	let cachedRawText = "";
+	let cachedRichLimit = 0;
+	let cachedTrimmedText = "";
+	let cachedSafeStreamMd = "";
 
-	const schedulePendingFlush = (canStop: boolean) => {
-		if (pendingFlushDraftText === null || stopped || signal?.aborted || timer) return;
-		const now = Date.now();
-		const waitMs = Math.max(backoffUntil - now, throttleMs - (now - lastSentAt), 50);
-		timer = setTimeout(() => {
-			timer = null;
-			if (stopped || signal?.aborted) return;
-			const next = pendingFlushDraftText;
-			pendingFlushDraftText = null;
-			if (next !== null) {
-				void flushDraft(next, canStop);
-			}
-		}, waitMs);
-		timer.unref?.();
-	};
-
-	const rawApi = (
-		api as unknown as {
-			raw?: Record<string, (payload: Record<string, unknown>) => Promise<unknown>>;
-		}
-	)?.raw;
-
-	let richDraftSupported = isPrivateChat && typeof rawApi?.sendRichMessageDraft === "function";
-	let plainDraftSupported = isPrivateChat && typeof rawApi?.sendMessageDraft === "function";
-
+	// Thinking / progress state
 	let thinkingActive = false;
 	let phaseStartedAt = Date.now();
 	let currentPipelineItems: ToolPipelineItem[] = [];
+	let currentHasRunningTool = false;
 	let currentStepsMarkdown = "";
+	let currentStepHint = "";
 	let currentTasksMarkdown = "";
 	let cachedProgressSteps = "";
 	let cachedProgressTasks = "";
 	let cachedProgressSection = "";
+	let cachedStaticToolsRef: ToolPipelineItem[] | null = null;
+	let cachedStaticToolsIsFa = false;
+	let cachedStaticToolsMd = "";
 	let currentHasRunningTasks = false;
 	let currentActiveTaskLabel = "";
 	let currentSwarmTitle = "";
@@ -130,84 +255,246 @@ export function createLiveDraftStreamer(params: {
 	let customThinkingLabel: string | null = null;
 	let lastThinkingHeader = "";
 
-	const formatElapsedCompact = (sec: number): string => {
-		const s = Math.max(1, Math.floor(sec));
-		if (s < 60) return `${s}s`;
-		const m = Math.floor(s / 60);
-		const rem = s % 60;
-		if (m < 60) return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
-		const h = Math.floor(m / 60);
-		return `${h}h ${m % 60}m`;
+	const clearPendingTimer = () => {
+		if (timer !== null) {
+			clearTimeout(timer);
+			timer = null;
+		}
 	};
 
 	const stopThinkingInterval = () => {
-		if (thinkingInterval) {
+		if (thinkingInterval !== null) {
 			clearInterval(thinkingInterval);
 			thinkingInterval = null;
+			thinkingIntervalMs = 0;
 		}
+	};
+
+	const clearKeepAliveTimer = () => {
+		if (keepAliveTimer !== null) {
+			clearTimeout(keepAliveTimer);
+			keepAliveTimer = null;
+		}
+	};
+
+	const onSignalAbort = () => {
+		teardown();
+	};
+
+	if (signal && !stopped) {
+		signal.addEventListener("abort", onSignalAbort, { once: true });
+	}
+
+	const teardown = () => {
+		stopped = true;
+		stopThinkingInterval();
+		clearPendingTimer();
+		clearKeepAliveTimer();
+		pendingFlushDraftText = null;
+		pendingThinkingFlush = false;
+		pendingForceKeepAlive = false;
+		if (signal) {
+			signal.removeEventListener("abort", onSignalAbort);
+		}
+	};
+
+	const applyRateLimitBackoff = (retryMs: number) => {
+		backoffUntil = Math.max(backoffUntil, Date.now() + retryMs);
+		if (baseThrottleMs > 0) {
+			const nextFloor = rateLimitFloorMs > 0 ? Math.round(rateLimitFloorMs * 1.5) : 1000;
+			rateLimitFloorMs = Math.min(MAX_RATE_LIMIT_FLOOR_MS, Math.max(baseThrottleMs, nextFloor));
+		}
+	};
+
+	const computeAdaptiveThrottleMs = (textLen: number): number => {
+		if (baseThrottleMs === 0) return 0;
+		if (textFrameCount === 0) return rateLimitFloorMs;
+		let target = baseThrottleMs;
+		if (textFrameCount >= 3) {
+			target =
+				textLen >= 6000
+					? STEADY_THROTTLE_LONG_MS
+					: textLen >= 2000
+						? STEADY_THROTTLE_MED_MS
+						: STEADY_THROTTLE_SHORT_MS;
+		}
+		return Math.max(baseThrottleMs, target, rateLimitFloorMs);
+	};
+
+	const armKeepAliveTimer = () => {
+		clearKeepAliveTimer();
+		if (stopped || signal?.aborted || effectiveKeepAliveMs <= 0 || !hasDispatchedDraft) return;
+		if (!richDraftSupported && !plainDraftSupported) return;
+		keepAliveTimer = setTimeout(() => {
+			keepAliveTimer = null;
+			if (stopped || signal?.aborted || !hasDispatchedDraft) return;
+			const now = Date.now();
+			if (now < backoffUntil) {
+				pendingForceKeepAlive = true;
+				if (latestText.length > 0) {
+					pendingFlushDraftText = latestText;
+				} else {
+					pendingThinkingFlush = true;
+				}
+				schedulePendingFlush(true);
+				return;
+			}
+			if (inFlight) {
+				pendingForceKeepAlive = true;
+				if (latestText.length > 0) {
+					pendingFlushDraftText = latestText;
+				} else {
+					pendingThinkingFlush = true;
+				}
+				return;
+			}
+			if (latestText.length > 0) {
+				void flushDraft(latestText, true, true);
+			} else if (thinkingActive || hasDispatchedDraft) {
+				void flushRichThinkingOnly(true, true);
+			}
+		}, effectiveKeepAliveMs);
+		keepAliveTimer.unref?.();
+	};
+
+	const recordDispatchSuccess = (dispatchKey: string, hadThinkingHeader: boolean, isTextFrame: boolean) => {
+		hasDispatchedDraft = true;
+		lastSentAt = Date.now();
+		lastDispatchedKey = dispatchKey;
+		lastDraftHadThinkingHeader = hadThinkingHeader;
+		pendingForceKeepAlive = false;
+		if (isTextFrame) {
+			textFrameCount += 1;
+		}
+		markTurnDraftSent(chatId, userId);
+		armKeepAliveTimer();
+	};
+
+	const schedulePendingFlush = (canStop: boolean) => {
+		if (stopped || signal?.aborted || timer !== null || inFlight) return;
+		const hasText = pendingFlushDraftText !== null;
+		const hasThinking = pendingThinkingFlush;
+		if (!hasText && !hasThinking) return;
+
+		const now = Date.now();
+		const backoffWait = Math.max(0, backoffUntil - now);
+		const force = pendingForceKeepAlive;
+
+		let waitMs: number;
+		if (hasText) {
+			const nextText = pendingFlushDraftText!;
+			const throttle = force ? 0 : computeAdaptiveThrottleMs(nextText.length);
+			const throttleWait = Math.max(0, throttle - (now - lastSentAt));
+			waitMs = Math.max(backoffWait, throttleWait);
+			if (waitMs > 0 && baseThrottleMs > 0) {
+				waitMs = Math.max(MIN_TIMER_DELAY_MS, waitMs);
+			}
+		} else {
+			waitMs = backoffWait;
+		}
+
+		if (waitMs === 0) {
+			const nextText = pendingFlushDraftText;
+			const runThinking = pendingThinkingFlush;
+			pendingFlushDraftText = null;
+			pendingThinkingFlush = false;
+			pendingForceKeepAlive = false;
+			if (nextText !== null) {
+				void flushDraft(nextText, canStop, force);
+			} else if (runThinking) {
+				void flushRichThinkingOnly(canStop, force);
+			}
+			return;
+		}
+
+		timer = setTimeout(() => {
+			timer = null;
+			if (stopped || signal?.aborted) return;
+			const nextText = pendingFlushDraftText;
+			const runThinking = pendingThinkingFlush;
+			const nextForce = pendingForceKeepAlive;
+			pendingFlushDraftText = null;
+			pendingThinkingFlush = false;
+			pendingForceKeepAlive = false;
+			if (nextText !== null) {
+				void flushDraft(nextText, canStop, nextForce);
+			} else if (runThinking) {
+				void flushRichThinkingOnly(canStop, nextForce);
+			}
+		}, waitMs);
+		timer.unref?.();
 	};
 
 	const computeThinkingLabel = (): string => {
 		const elapsedSec = Math.max(1, Math.floor((Date.now() - phaseStartedAt) / 1000));
 		const elapsedText = formatElapsedCompact(elapsedSec);
 		if (customThinkingLabel) {
-			return `${redactSensitiveSecrets(customThinkingLabel)} · ${elapsedText}`;
+			const cleanCustom = sanitizeInlineLabel(customThinkingLabel, 72);
+			if (cleanCustom) {
+				return `${cleanCustom} · ${elapsedText}`;
+			}
 		}
-		const hasRunningForegroundTool = currentPipelineItems.some((it) => it.status === "running");
-		if (!hasRunningForegroundTool && currentHasRunningTasks) {
+		if (!currentHasRunningTool && currentHasRunningTasks) {
 			const taskPart = currentActiveTaskLabel
-				? redactSensitiveSecrets(currentActiveTaskLabel)
+				? sanitizeInlineLabel(currentActiveTaskLabel, 48)
 				: "subagent";
 			if (currentSwarmTitle) {
-				return `${redactSensitiveSecrets(currentSwarmTitle)} · Waiting on ${taskPart} · ${elapsedText}`;
+				return `${sanitizeInlineLabel(currentSwarmTitle, 40)} · Waiting on ${taskPart} · ${elapsedText}`;
 			}
 			return `Waiting on ${taskPart} · ${elapsedText}`;
 		}
-		return renderMiraThinkingText(currentPipelineItems, currentIsFa, elapsedSec);
-	};
-
-	const isUnsupportedMethodError = (err: unknown): boolean => {
-		const msg = err instanceof Error ? err.message : String(err ?? "");
-		const code = (err as { error_code?: unknown })?.error_code;
-		return code === 404 || UNSUPPORTED_METHOD_RE.test(msg);
+		if (currentPipelineItems.length === 0) {
+			if (currentStepHint) {
+				const prefix = currentIsFa ? "مرحله" : "Step";
+				return `${prefix} ${currentStepHint} · ${elapsedText}`;
+			}
+			if (currentSwarmTitle) {
+				const phase = currentIsFa ? "در حال تفکر" : "Thinking";
+				return `${sanitizeInlineLabel(currentSwarmTitle, 40)} · ${phase} · ${elapsedText}`;
+			}
+			return currentIsFa ? `◈ در حال تفکر… · ${elapsedText}` : `◈ Thinking… · ${elapsedText}`;
+		}
+		const base = renderMiraThinkingText(currentPipelineItems, currentIsFa, elapsedSec);
+		if (currentSwarmTitle && currentHasRunningTool) {
+			return `${sanitizeInlineLabel(currentSwarmTitle, 36)} · ${base}`;
+		}
+		return base;
 	};
 
 	const renderLiveToolListMarkdown = (): string => {
 		const len = currentPipelineItems.length;
 		if (len === 0) return "";
-		const start = Math.max(0, len - 6);
+		if (
+			!currentHasRunningTool &&
+			cachedStaticToolsRef === currentPipelineItems &&
+			cachedStaticToolsIsFa === currentIsFa
+		) {
+			return cachedStaticToolsMd;
+		}
+		const start = Math.max(0, len - MAX_LIVE_TOOL_ROWS);
 		const now = Date.now();
 		const lines: string[] = [];
 		for (let i = start; i < len; i++) {
-			const it = currentPipelineItems[i]!;
-			const icon = it.status === "done" ? "✓" : it.status === "error" ? "✗" : "⏳";
+			const it = currentPipelineItems[i];
+			if (!it) continue;
+			const icon = it.status === "done" ? "✓" : it.status === "error" ? "✗" : "▸";
 			const durMs = it.durationMs ?? Math.max(0, now - it.startTime);
 			const dur = formatDurationShort(durMs, currentIsFa);
-			const label = redactSensitiveSecrets(
-				(it.preview || it.title || it.name).replace(LABEL_CLEAN_RE, " ").trim(),
-			);
-			const clipped = label.length > 56 ? `${label.slice(0, 53)}...` : label;
-			lines.push(`- ${icon} \`${it.name}\` — ${clipped} *(${dur})*`);
+			const safeName = it.name.replace(LABEL_CLEAN_RE, " ").trim() || "tool";
+			const label = sanitizeInlineLabel(it.preview || it.title || safeName, 56);
+			if (label && label !== safeName) {
+				lines.push(`- ${icon} \`${safeName}\` — ${label} *(${dur})*`);
+			} else {
+				lines.push(`- ${icon} \`${safeName}\` *(${dur})*`);
+			}
 		}
-		return lines.join("\n");
-	};
-
-	const clipLinesToBudget = (text: string, maxChars: number): string => {
-		if (text.length <= maxChars) return text;
-		const lines = text.split("\n");
-		const kept: string[] = [];
-		let len = 0;
-		for (const line of lines) {
-			const nextLen = kept.length === 0 ? line.length : len + 1 + line.length;
-			if (nextLen > maxChars - 3) break;
-			kept.push(line);
-			len = nextLen;
+		const rendered = lines.join("\n");
+		if (!currentHasRunningTool) {
+			cachedStaticToolsRef = currentPipelineItems;
+			cachedStaticToolsIsFa = currentIsFa;
+			cachedStaticToolsMd = rendered;
 		}
-		if (kept.length === 0) {
-			const first = lines[0] ?? text;
-			return repairUnclosedMarkdown(first.slice(0, adjustSurrogateBoundary(first, maxChars - 3))) + "...";
-		}
-		return `${kept.join("\n")}\n…`;
+		return rendered;
 	};
 
 	const buildProgressSection = (): string => {
@@ -227,252 +514,347 @@ export function createLiveDraftStreamer(params: {
 			return "";
 		}
 		const redacted = redactSensitiveSecrets(combined);
-		cachedProgressSection = repairUnclosedMarkdown(clipLinesToBudget(redacted, 1800));
+		cachedProgressSection = sanitizeUnclosedRichTags(
+			repairUnclosedMarkdown(clipLinesToBudget(redacted, MAX_PROGRESS_CHARS)),
+		);
 		return cachedProgressSection;
 	};
 
-	const flushRichThinkingOnly = async (canStop = true) => {
-		if (stopped || signal?.aborted || !isPrivateChat || inFlight) return;
-		if (Date.now() < backoffUntil) return;
+	const getPreparedStreamText = (textToSend: string, richLimit: number): {
+		trimmed: string;
+		safeStreamMd: string;
+	} => {
+		if (textToSend === cachedRawText && richLimit === cachedRichLimit) {
+			return { trimmed: cachedTrimmedText, safeStreamMd: cachedSafeStreamMd };
+		}
+		const redacted = redactSensitiveSecrets(textToSend);
+		const trimmed = clipSurrogateSafe(redacted, richLimit);
+		const safeStreamMd = trimmed
+			? sanitizeUnclosedRichTags(repairUnclosedMarkdown(trimmed))
+			: "";
+		cachedRawText = textToSend;
+		cachedRichLimit = richLimit;
+		cachedTrimmedText = trimmed;
+		cachedSafeStreamMd = safeStreamMd;
+		return { trimmed, safeStreamMd };
+	};
+
+	const flushRichThinkingOnly = async (canStop = true, forceKeepAlive = false) => {
+		if (stopped || signal?.aborted || !isPrivateChat) return;
+		if (inFlight) {
+			pendingThinkingFlush = true;
+			if (forceKeepAlive) pendingForceKeepAlive = true;
+			return;
+		}
+		if (Date.now() < backoffUntil) {
+			pendingThinkingFlush = true;
+			if (forceKeepAlive) pendingForceKeepAlive = true;
+			schedulePendingFlush(canStop);
+			return;
+		}
+
 		const label = computeThinkingLabel();
 		lastThinkingHeader = label;
 		const liveTools = renderLiveToolListMarkdown();
 		const progressSection = buildProgressSection();
-		const liveBody = sanitizeUnclosedRichTags(
-			repairUnclosedMarkdown([liveTools, progressSection].filter(Boolean).join("\n\n")),
-		);
+		const liveBody =
+			liveTools && progressSection
+				? `${liveTools}\n\n${progressSection}`
+				: liveTools || progressSection;
 
-		inFlight = true;
-		try {
-			if (richDraftSupported && rawApi?.sendRichMessageDraft) {
-				lastSentAt = Date.now();
-				try {
-					const richMessage: Record<string, unknown> = liveBody
-						? {
-								markdown: `<tg-thinking>${escapeHtml(label)}</tg-thinking>\n\n${liveBody}`,
-								...(currentIsFa ? { is_rtl: true } : {}),
-							}
-						: {
-								html: `<tg-thinking>${escapeHtml(label)}</tg-thinking>`,
-								...(currentIsFa ? { is_rtl: true } : {}),
-							};
-					await (inFlightPromise = rawApi.sendRichMessageDraft({
-						chat_id: chatId,
-						draft_id: draftId,
-						...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-						rich_message: richMessage,
-						can_stop: canStop,
-						keep_on_stop: false,
-					}));
-					markTurnDraftSent(chatId, userId);
+		const escapedLabel = escapeHtml(label);
+		const richMarkdown = liveBody ? `<tg-thinking>${escapedLabel}</tg-thinking>\n\n${liveBody}` : "";
+		const richHtml = `<tg-thinking>${escapedLabel}</tg-thinking>`;
+
+		if (richDraftSupported && rawApi?.sendRichMessageDraft) {
+			const dispatchKey = liveBody
+				? `rm\0${currentIsFa ? 1 : 0}\0${canStop ? 1 : 0}\0${richMarkdown}`
+				: `rh\0${currentIsFa ? 1 : 0}\0${canStop ? 1 : 0}\0${richHtml}`;
+			if (!forceKeepAlive && dispatchKey === lastDispatchedKey) {
+				return;
+			}
+			inFlight = true;
+			let activePromise: Promise<unknown> | null = null;
+			try {
+				const richMessage: Record<string, unknown> = liveBody
+					? { markdown: richMarkdown, ...(currentIsFa ? { is_rtl: true } : {}) }
+					: { html: richHtml, ...(currentIsFa ? { is_rtl: true } : {}) };
+				activePromise = rawApi.sendRichMessageDraft({
+					chat_id: chatId,
+					draft_id: draftId,
+					...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+					rich_message: richMessage,
+					can_stop: canStop,
+					keep_on_stop: false,
+				});
+				inFlightPromise = activePromise;
+				await activePromise;
+				recordDispatchSuccess(dispatchKey, true, false);
+				return;
+			} catch (err) {
+				const retryMs = parseRetryAfterMs(err);
+				if (retryMs !== null) {
+					applyRateLimitBackoff(retryMs);
+					pendingThinkingFlush = true;
 					return;
-				} catch (err) {
-					const retryMs = parseRetryAfterMs(err);
-					if (retryMs !== null) {
-						backoffUntil = Date.now() + retryMs;
+				}
+				if (liveBody && !isUnsupportedMethodError(err)) {
+					const fallbackKey = `rh\0${currentIsFa ? 1 : 0}\0${canStop ? 1 : 0}\0${richHtml}`;
+					try {
+						activePromise = rawApi.sendRichMessageDraft({
+							chat_id: chatId,
+							draft_id: draftId,
+							...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+							rich_message: {
+								html: richHtml,
+								...(currentIsFa ? { is_rtl: true } : {}),
+							},
+							can_stop: canStop,
+							keep_on_stop: false,
+						});
+						inFlightPromise = activePromise;
+						await activePromise;
+						recordDispatchSuccess(fallbackKey, true, false);
 						return;
-					}
-					if (liveBody) {
-						try {
-							await (inFlightPromise = rawApi.sendRichMessageDraft({
-								chat_id: chatId,
-								draft_id: draftId,
-								...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-								rich_message: {
-									html: `<tg-thinking>${escapeHtml(label)}</tg-thinking>`,
-									...(currentIsFa ? { is_rtl: true } : {}),
-								},
-								can_stop: canStop,
-								keep_on_stop: false,
-							}));
-							markTurnDraftSent(chatId, userId);
+					} catch (fallbackErr) {
+						const fbRetryMs = parseRetryAfterMs(fallbackErr);
+						if (fbRetryMs !== null) {
+							applyRateLimitBackoff(fbRetryMs);
+							pendingThinkingFlush = true;
 							return;
-						} catch {}
-					}
-					if (isUnsupportedMethodError(err)) {
-						richDraftSupported = false;
+						}
 					}
 				}
+				if (isUnsupportedMethodError(err)) {
+					richDraftSupported = false;
+				}
+			} finally {
+				if (inFlightPromise === activePromise) {
+					inFlightPromise = null;
+				}
+				inFlight = false;
+				if (!richDraftSupported && plainDraftSupported && !stopped && !signal?.aborted) {
+					pendingThinkingFlush = true;
+				}
+				schedulePendingFlush(canStop);
 			}
+			return;
+		}
 
-			// Fallback when only sendMessageDraft is supported
-			if (plainDraftSupported && rawApi?.sendMessageDraft && !stopped && !signal?.aborted) {
-				lastSentAt = Date.now();
-				const plainProgress = progressSection ? `\n\n${progressSection}` : "";
-				const plainRaw = `✦ ${label}${plainProgress}`;
-				const plainBody =
-					plainRaw.length <= 4000
-						? plainRaw
-						: plainRaw.slice(0, adjustSurrogateBoundary(plainRaw, 3997)) + "...";
-				try {
-					await (inFlightPromise = rawApi.sendMessageDraft({
-						chat_id: chatId,
-						draft_id: draftId,
-						...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-						text: plainBody,
-						can_stop: canStop,
-						keep_on_stop: false,
-					}));
-					markTurnDraftSent(chatId, userId);
-				} catch (err) {
-					const retryMs = parseRetryAfterMs(err);
-					if (retryMs !== null) {
-						backoffUntil = Date.now() + retryMs;
-						return;
-					}
-					plainDraftSupported = false;
-				}
+		// Fallback when only sendMessageDraft is supported
+		if (!plainDraftSupported || !rawApi?.sendMessageDraft || stopped || signal?.aborted) return;
+		const plainProgress = progressSection ? `\n\n${progressSection}` : "";
+		const plainRaw = `✦ ${label}${plainProgress}`;
+		const plainBody =
+			plainRaw.length <= MAX_PLAIN_DRAFT_CHARS
+				? plainRaw
+				: `${clipSurrogateSafe(plainRaw, MAX_PLAIN_DRAFT_CHARS - 3)}...`;
+		const plainKey = `pm\0${canStop ? 1 : 0}\0${plainBody}`;
+		if (!forceKeepAlive && plainKey === lastDispatchedKey) {
+			return;
+		}
+		inFlight = true;
+		let activePromise: Promise<unknown> | null = null;
+		try {
+			activePromise = rawApi.sendMessageDraft({
+				chat_id: chatId,
+				draft_id: draftId,
+				...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+				text: plainBody,
+				can_stop: canStop,
+				keep_on_stop: false,
+			});
+			inFlightPromise = activePromise;
+			await activePromise;
+			recordDispatchSuccess(plainKey, true, false);
+		} catch (err) {
+			const retryMs = parseRetryAfterMs(err);
+			if (retryMs !== null) {
+				applyRateLimitBackoff(retryMs);
+				pendingThinkingFlush = true;
+				return;
 			}
+			plainDraftSupported = false;
 		} finally {
+			if (inFlightPromise === activePromise) {
+				inFlightPromise = null;
+			}
 			inFlight = false;
 			schedulePendingFlush(canStop);
 		}
 	};
 
 	const ensureThinkingTicker = (intervalMs = 2000) => {
-		if (thinkingInterval || stopped || signal?.aborted) return;
+		if (stopped || signal?.aborted) return;
 		if (!richDraftSupported && !plainDraftSupported) return;
+		if (thinkingInterval !== null && thinkingIntervalMs === intervalMs) return;
+		stopThinkingInterval();
+		thinkingIntervalMs = intervalMs;
 		thinkingInterval = setInterval(() => {
 			if (stopped || signal?.aborted || (!thinkingActive && !currentHasRunningTasks)) {
 				stopThinkingInterval();
 				return;
 			}
-			if (latestText) {
+			if (latestText.length > 0) {
 				void flushDraft(latestText, true);
 				return;
 			}
 			void flushRichThinkingOnly(true);
 		}, intervalMs);
+		thinkingInterval.unref?.();
 	};
 
-	const flushDraft = async (textToSend: string, canStop = true) => {
-		if (inFlight && !stopped && !signal?.aborted && isPrivateChat) {
+	const flushDraft = async (textToSend: string, canStop = true, forceKeepAlive = false) => {
+		if (stopped || signal?.aborted || !isPrivateChat) return;
+		if (inFlight) {
 			pendingFlushDraftText = textToSend;
+			if (forceKeepAlive) pendingForceKeepAlive = true;
+			return;
 		}
-		if (stopped || signal?.aborted || !isPrivateChat || inFlight) return;
 		if (Date.now() < backoffUntil) {
 			pendingFlushDraftText = textToSend;
+			if (forceKeepAlive) pendingForceKeepAlive = true;
 			schedulePendingFlush(canStop);
 			return;
 		}
-		const redacted = redactSensitiveSecrets(textToSend);
-		const richLimit = richDraftSupported ? 16_000 : 4000;
-		let trimmed = redacted.slice(0, adjustSurrogateBoundary(redacted, richLimit));
-		if (trimmed.length === richLimit && (trimmed.charCodeAt(richLimit - 1) & 0xfc00) === 0xd800) {
-			trimmed = trimmed.slice(0, richLimit - 1);
-		}
+
+		const richLimit = richDraftSupported ? MAX_RICH_DRAFT_CHARS : MAX_PLAIN_DRAFT_CHARS;
+		const { trimmed, safeStreamMd } = getPreparedStreamText(textToSend, richLimit);
 		if (!trimmed) return; // Never send empty text "" to sendMessageDraft!
 
-		inFlight = true;
-		try {
-			if (richDraftSupported && rawApi?.sendRichMessageDraft) {
-				lastSentAt = Date.now();
-				const progressSection = buildProgressSection();
-				const safeStreamMd = sanitizeUnclosedRichTags(repairUnclosedMarkdown(trimmed));
-				const combinedMd = progressSection
-					? `${safeStreamMd}\n\n${sanitizeUnclosedRichTags(progressSection)}`
-					: safeStreamMd;
-				const hasRunningTools = currentPipelineItems.some((it) => it.status === "running");
-				const header =
-					thinkingActive || hasRunningTools || currentHasRunningTasks
-						? computeThinkingLabel() || lastThinkingHeader
-						: "";
-				const markdownBody = header
-					? `<tg-thinking>${escapeHtml(header)}</tg-thinking>\n\n${combinedMd}`
-					: combinedMd;
-				try {
-					await (inFlightPromise = rawApi.sendRichMessageDraft({
-						chat_id: chatId,
-						draft_id: draftId,
-						...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-						rich_message: {
-							markdown: markdownBody,
-							...(currentIsFa ? { is_rtl: true } : {}),
-						},
-						can_stop: canStop,
-						keep_on_stop: false,
-					}));
-					markTurnDraftSent(chatId, userId);
-					return;
-				} catch (err) {
-					const retryMs = parseRetryAfterMs(err);
-					if (retryMs !== null) {
-						backoffUntil = Date.now() + retryMs;
-						pendingFlushDraftText = textToSend;
-						return;
-					}
-					if (!isUnsupportedMethodError(err)) {
-						// Partial markdown rejected by Telegram parser; fallback cleanly to escaped HTML for this frame
-						const htmlClip = trimmed.slice(0, adjustSurrogateBoundary(trimmed, 3800));
-						const htmlBody = header
-							? `<tg-thinking>${escapeHtml(header)}</tg-thinking>\n\n${escapeHtml(htmlClip)}`
-							: escapeHtml(htmlClip);
-						try {
-							await (inFlightPromise = rawApi.sendRichMessageDraft({
-								chat_id: chatId,
-								draft_id: draftId,
-								...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-								rich_message: {
-									html: htmlBody,
-									...(currentIsFa ? { is_rtl: true } : {}),
-								},
-								can_stop: canStop,
-								keep_on_stop: false,
-							}));
-							markTurnDraftSent(chatId, userId);
-							return;
-						} catch {}
-					} else {
-						richDraftSupported = false;
-					}
-				}
+		if (richDraftSupported && rawApi?.sendRichMessageDraft) {
+			const progressSection = buildProgressSection();
+			const combinedMd = progressSection ? `${safeStreamMd}\n\n${progressSection}` : safeStreamMd;
+			const header =
+				thinkingActive || currentHasRunningTool || currentHasRunningTasks
+					? computeThinkingLabel() || lastThinkingHeader
+					: "";
+			const markdownBody = header
+				? `<tg-thinking>${escapeHtml(header)}</tg-thinking>\n\n${combinedMd}`
+				: combinedMd;
+			const dispatchKey = `rm\0${currentIsFa ? 1 : 0}\0${canStop ? 1 : 0}\0${markdownBody}`;
+			if (!forceKeepAlive && dispatchKey === lastDispatchedKey) {
+				return;
 			}
 
-			if (!plainDraftSupported || !rawApi?.sendMessageDraft || stopped || signal?.aborted) return;
-			const plainTrimmed = trimmed.slice(0, adjustSurrogateBoundary(trimmed, 4000));
-			lastSentAt = Date.now();
+			inFlight = true;
+			let activePromise: Promise<unknown> | null = null;
 			try {
-				await (inFlightPromise = rawApi.sendMessageDraft({
+				activePromise = rawApi.sendRichMessageDraft({
 					chat_id: chatId,
 					draft_id: draftId,
 					...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-					text: plainTrimmed,
+					rich_message: {
+						markdown: markdownBody,
+						...(currentIsFa ? { is_rtl: true } : {}),
+					},
 					can_stop: canStop,
 					keep_on_stop: false,
-				}));
-				markTurnDraftSent(chatId, userId);
+				});
+				inFlightPromise = activePromise;
+				await activePromise;
+				recordDispatchSuccess(dispatchKey, Boolean(header), true);
+				return;
 			} catch (err) {
 				const retryMs = parseRetryAfterMs(err);
 				if (retryMs !== null) {
-					backoffUntil = Date.now() + retryMs;
+					applyRateLimitBackoff(retryMs);
 					pendingFlushDraftText = textToSend;
 					return;
 				}
-				plainDraftSupported = false;
+				if (!isUnsupportedMethodError(err)) {
+					// Partial markdown rejected by Telegram parser; fallback cleanly to escaped HTML for this frame
+					const htmlClip = clipSurrogateSafe(trimmed, MAX_HTML_FALLBACK_CHARS);
+					const htmlBody = header
+						? `<tg-thinking>${escapeHtml(header)}</tg-thinking>\n\n${escapeHtml(htmlClip)}`
+						: escapeHtml(htmlClip);
+					const htmlKey = `rh\0${currentIsFa ? 1 : 0}\0${canStop ? 1 : 0}\0${htmlBody}`;
+					try {
+						activePromise = rawApi.sendRichMessageDraft({
+							chat_id: chatId,
+							draft_id: draftId,
+							...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+							rich_message: {
+								html: htmlBody,
+								...(currentIsFa ? { is_rtl: true } : {}),
+							},
+							can_stop: canStop,
+							keep_on_stop: false,
+						});
+						inFlightPromise = activePromise;
+						await activePromise;
+						recordDispatchSuccess(htmlKey, Boolean(header), true);
+						return;
+					} catch (fallbackErr) {
+						const fbRetryMs = parseRetryAfterMs(fallbackErr);
+						if (fbRetryMs !== null) {
+							applyRateLimitBackoff(fbRetryMs);
+							pendingFlushDraftText = textToSend;
+							return;
+						}
+					}
+				} else {
+					richDraftSupported = false;
+				}
+			} finally {
+				if (inFlightPromise === activePromise) {
+					inFlightPromise = null;
+				}
+				inFlight = false;
+				if (!richDraftSupported && plainDraftSupported && !stopped && !signal?.aborted) {
+					pendingFlushDraftText = textToSend;
+					pendingForceKeepAlive = true;
+				}
+				schedulePendingFlush(canStop);
 			}
+			return;
+		}
+
+		if (!plainDraftSupported || !rawApi?.sendMessageDraft || stopped || signal?.aborted) return;
+		const plainTrimmed = clipSurrogateSafe(trimmed, MAX_PLAIN_DRAFT_CHARS);
+		const plainKey = `pm\0${canStop ? 1 : 0}\0${plainTrimmed}`;
+		if (!forceKeepAlive && plainKey === lastDispatchedKey) {
+			return;
+		}
+		inFlight = true;
+		let activePromise: Promise<unknown> | null = null;
+		try {
+			activePromise = rawApi.sendMessageDraft({
+				chat_id: chatId,
+				draft_id: draftId,
+				...(threadId !== undefined ? { message_thread_id: threadId } : {}),
+				text: plainTrimmed,
+				can_stop: canStop,
+				keep_on_stop: false,
+			});
+			inFlightPromise = activePromise;
+			await activePromise;
+			recordDispatchSuccess(plainKey, false, true);
+		} catch (err) {
+			const retryMs = parseRetryAfterMs(err);
+			if (retryMs !== null) {
+				applyRateLimitBackoff(retryMs);
+				pendingFlushDraftText = textToSend;
+				return;
+			}
+			plainDraftSupported = false;
 		} finally {
+			if (inFlightPromise === activePromise) {
+				inFlightPromise = null;
+			}
 			inFlight = false;
 			schedulePendingFlush(canStop);
 		}
 	};
 
-	if (signal) {
-		signal.addEventListener(
-			"abort",
-			() => {
-				stopped = true;
-				stopThinkingInterval();
-				if (timer) {
-					clearTimeout(timer);
-					timer = null;
-				}
-			},
-			{ once: true },
-		);
-	}
-
-	const releaseDraftLock = () => {
-		pendingFlushDraftText = null;
+	const awaitInFlight = async () => {
+		while (inFlightPromise) {
+			const pending = inFlightPromise;
+			await pending.catch(() => {});
+			if (inFlightPromise === pending) {
+				inFlightPromise = null;
+			}
+		}
 	};
 
 	return {
@@ -485,7 +867,10 @@ export function createLiveDraftStreamer(params: {
 			thinkingActive = true;
 			currentIsFa = isFa;
 			currentPipelineItems = [];
+			currentHasRunningTool = false;
+			cachedStaticToolsRef = null;
 			currentStepsMarkdown = "";
+			currentStepHint = "";
 			currentTasksMarkdown = "";
 			currentHasRunningTasks = false;
 			currentActiveTaskLabel = "";
@@ -493,28 +878,29 @@ export function createLiveDraftStreamer(params: {
 			customThinkingLabel = null;
 			phaseStartedAt = Date.now();
 			void flushRichThinkingOnly(true);
-			ensureThinkingTicker();
+			ensureThinkingTicker(2000);
 		},
 		updateTools: (items: ToolPipelineItem[], isFa = false) => {
 			if (stopped || signal?.aborted || !isPrivateChat) return;
-			if (timer) {
-				clearTimeout(timer);
-				timer = null;
-			}
+			clearPendingTimer();
 			if (!richDraftSupported && !plainDraftSupported) return;
-			const hasRunning = items.some((it) => it.status === "running");
-			thinkingActive = latestText.length === 0 || hasRunning || currentHasRunningTasks;
-			currentIsFa = isFa;
-			currentPipelineItems = items;
-			customThinkingLabel = null;
 			let active: ToolPipelineItem | undefined;
+			let hasRunning = false;
 			for (let i = items.length - 1; i >= 0; i--) {
-				if (items[i]!.status === "running") {
-					active = items[i];
+				const candidate = items[i];
+				if (candidate?.status === "running") {
+					hasRunning = true;
+					active = candidate;
 					break;
 				}
 			}
 			if (!active) active = items[items.length - 1];
+			currentHasRunningTool = hasRunning;
+			thinkingActive = latestText.length === 0 || hasRunning || currentHasRunningTasks;
+			currentIsFa = isFa;
+			currentPipelineItems = items;
+			cachedStaticToolsRef = null;
+			customThinkingLabel = null;
 			if (active?.startTime && !currentHasRunningTasks) {
 				phaseStartedAt = active.startTime;
 			}
@@ -524,20 +910,29 @@ export function createLiveDraftStreamer(params: {
 					ensureThinkingTicker(hasRunning ? 2000 : 5000);
 				} else {
 					stopThinkingInterval();
+					if (lastDraftHadThinkingHeader) {
+						void flushDraft(latestText, true);
+					}
 				}
 				return;
 			}
 			void flushRichThinkingOnly(true);
-			ensureThinkingTicker();
+			ensureThinkingTicker(2000);
 		},
 		updateSteps: (stepsMarkdown: string) => {
 			if (stopped || signal?.aborted || !isPrivateChat) return;
 			if (!richDraftSupported && !plainDraftSupported) return;
 			if (stepsMarkdown === currentStepsMarkdown) return;
 			currentStepsMarkdown = stepsMarkdown;
+			currentStepHint = extractStepHint(stepsMarkdown);
 			if (latestText.length > 0) {
 				void flushDraft(latestText, true);
-			} else if (thinkingActive || currentPipelineItems.length > 0 || currentStepsMarkdown || currentTasksMarkdown) {
+			} else if (
+				thinkingActive ||
+				currentPipelineItems.length > 0 ||
+				currentStepsMarkdown ||
+				currentTasksMarkdown
+			) {
 				void flushRichThinkingOnly(true);
 			}
 		},
@@ -564,99 +959,75 @@ export function createLiveDraftStreamer(params: {
 			if (hasRunningTasks) {
 				thinkingActive = true;
 				ensureThinkingTicker(5000);
-			} else if (latestText.length > 0 && !currentPipelineItems.some((it) => it.status === "running")) {
+			} else if (latestText.length > 0 && !currentHasRunningTool) {
 				thinkingActive = false;
 				stopThinkingInterval();
 			}
 			if (latestText.length > 0) {
 				void flushDraft(latestText, true);
-			} else if (thinkingActive || currentPipelineItems.length > 0 || currentStepsMarkdown || currentTasksMarkdown) {
+			} else if (
+				thinkingActive ||
+				currentPipelineItems.length > 0 ||
+				currentStepsMarkdown ||
+				currentTasksMarkdown
+			) {
 				void flushRichThinkingOnly(true);
 			}
 		},
 		setCustomThinking: (label: string) => {
 			if (stopped || signal?.aborted || !isPrivateChat) return;
-			if (timer) {
-				clearTimeout(timer);
-				timer = null;
-			}
 			if (!richDraftSupported && !plainDraftSupported) return;
+			if (thinkingActive && customThinkingLabel === label && latestText.length === 0) return;
+			clearPendingTimer();
 			thinkingActive = true;
 			customThinkingLabel = label;
 			phaseStartedAt = Date.now();
 			void flushRichThinkingOnly(true);
-			ensureThinkingTicker();
+			ensureThinkingTicker(2000);
 		},
 		pushDelta: (accumulatedText: string) => {
 			if ((!richDraftSupported && !plainDraftSupported) || stopped || signal?.aborted) return;
-			const hasRunning = currentPipelineItems.some((it) => it.status === "running");
-			thinkingActive = hasRunning || currentHasRunningTasks;
-			if (!hasRunning && !currentHasRunningTasks) {
+			if (accumulatedText === latestText && textFrameCount > 0) return;
+			thinkingActive = currentHasRunningTool || currentHasRunningTasks;
+			if (!thinkingActive) {
 				stopThinkingInterval();
 			}
 			latestText = accumulatedText;
+			if (inFlight) {
+				pendingFlushDraftText = accumulatedText;
+				return;
+			}
 			const now = Date.now();
+			const effectiveThrottle = computeAdaptiveThrottleMs(accumulatedText.length);
+			const backoffWait = Math.max(0, backoffUntil - now);
 			const elapsed = now - lastSentAt;
-			if (!inFlight && elapsed >= throttleMs) {
-				if (timer) {
-					clearTimeout(timer);
-					timer = null;
-				}
+			if (backoffWait === 0 && (textFrameCount === 0 || elapsed >= effectiveThrottle)) {
+				clearPendingTimer();
 				void flushDraft(latestText, true);
-			} else if (!timer) {
-				timer = setTimeout(
-					() => {
-						timer = null;
-						if (!stopped && !signal?.aborted && latestText) {
-							void flushDraft(latestText, true);
-						}
-					},
-					Math.max(50, throttleMs - elapsed),
-				);
+				return;
+			}
+			if (timer === null) {
+				const rawWait = Math.max(backoffWait, effectiveThrottle - elapsed);
+				const waitMs = baseThrottleMs === 0 ? backoffWait : Math.max(MIN_TIMER_DELAY_MS, rawWait);
+				timer = setTimeout(() => {
+					timer = null;
+					if (!stopped && !signal?.aborted && latestText) {
+						void flushDraft(latestText, true);
+					}
+				}, waitMs);
+				timer.unref?.();
 			}
 		},
 		clearOnAbort: async () => {
-			stopped = true;
-			stopThinkingInterval();
-			if (timer) {
-				clearTimeout(timer);
-				timer = null;
-			}
-			releaseDraftLock();
-			while (inFlightPromise) {
-				const pending = inFlightPromise;
-				await pending.catch(() => {});
-				if (inFlightPromise === pending) {
-					inFlightPromise = null;
-				}
-			}
+			teardown();
+			await awaitInFlight();
 		},
 		stop: () => {
-			stopped = true;
-			stopThinkingInterval();
-			if (timer) {
-				clearTimeout(timer);
-				timer = null;
-			}
-			releaseDraftLock();
+			teardown();
 		},
 		finalize: () => {
-			stopped = true;
-			stopThinkingInterval();
-			if (timer) {
-				clearTimeout(timer);
-				timer = null;
-			}
-			releaseDraftLock();
+			teardown();
 		},
-		waitForInFlight: async () => {
-			while (inFlightPromise) {
-				const pending = inFlightPromise;
-				await pending.catch(() => {});
-				if (inFlightPromise === pending) {
-					inFlightPromise = null;
-				}
-			}
-		},
+		waitForInFlight: awaitInFlight,
 	};
 }

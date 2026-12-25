@@ -3,22 +3,58 @@ import { htmlToPlainText as dispatchHtmlToPlainText } from "./rich-dispatch";
 
 export type ChatAction = Parameters<Api["sendChatAction"]>[1];
 
+export interface SendChatActionResult {
+	success: boolean;
+	threadRejected: boolean;
+	retryAfterMs?: number;
+	permanentError?: boolean;
+}
+
+const THREAD_RELATED_ERROR_RE =
+	/thread not found|not a forum|topic_id_invalid|topic_deleted|message_thread_id|chat is not a forum/i;
+const RETRY_AFTER_TRIGGER_RE = /\b429\b|too many requests|retry after/i;
+const RETRY_AFTER_NUM_RE = /retry after\s+(\d+)/i;
+const PERMANENT_CHAT_ERROR_RE =
+	/bot was blocked|chat not found|user is deactivated|bot was kicked|group chat was deactivated|chat_write_forbidden/i;
+
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 4200;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null;
+}
+
+function getErrorMessage(err: unknown): string {
+	return typeof err === "string" ? err : err instanceof Error ? err.message : String(err ?? "");
+}
+
+function parseRetryAfterMs(err: unknown): number | undefined {
+	if (isRecord(err) && isRecord(err.parameters)) {
+		const retryAfter = err.parameters.retry_after;
+		if (typeof retryAfter === "number" && retryAfter > 0) {
+			return Math.ceil(retryAfter * 1000);
+		}
+	}
+	const msg = getErrorMessage(err);
+	if (RETRY_AFTER_TRIGGER_RE.test(msg)) {
+		const match = msg.match(RETRY_AFTER_NUM_RE);
+		const secs = match ? Number(match[1]) : 5;
+		return Math.max(1, Number.isFinite(secs) ? secs : 5) * 1000;
+	}
+	return undefined;
+}
+
+function isPermanentChatError(err: unknown): boolean {
+	if (isRecord(err) && err.error_code === 403) return true;
+	return PERMANENT_CHAT_ERROR_RE.test(getErrorMessage(err));
+}
+
 export function htmlToPlainText(html: string): string {
 	return dispatchHtmlToPlainText(html);
 }
 
 export function isThreadRelatedError(err: unknown): boolean {
 	if (!err) return false;
-	const msg = typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
-	const lower = msg.toLowerCase();
-	return (
-		lower.includes("thread not found") ||
-		lower.includes("not a forum") ||
-		lower.includes("topic_id_invalid") ||
-		lower.includes("topic_deleted") ||
-		lower.includes("message_thread_id") ||
-		lower.includes("chat is not a forum")
-	);
+	return THREAD_RELATED_ERROR_RE.test(getErrorMessage(err));
 }
 
 export async function sendChatActionSafe(
@@ -26,7 +62,7 @@ export async function sendChatActionSafe(
 	chatId: number,
 	action: ChatAction,
 	threadId?: number,
-): Promise<{ success: boolean; threadRejected: boolean }> {
+): Promise<SendChatActionResult> {
 	if (!api || typeof api.sendChatAction !== "function") {
 		return { success: false, threadRejected: false };
 	}
@@ -39,18 +75,33 @@ export async function sendChatActionSafe(
 				try {
 					await api.sendChatAction(chatId, action);
 					return { success: true, threadRejected: true };
-				} catch {
-					return { success: false, threadRejected: true };
+				} catch (retryErr) {
+					return {
+						success: false,
+						threadRejected: true,
+						retryAfterMs: parseRetryAfterMs(retryErr),
+						permanentError: isPermanentChatError(retryErr),
+					};
 				}
 			}
-			return { success: false, threadRejected: false };
+			return {
+				success: false,
+				threadRejected: false,
+				retryAfterMs: parseRetryAfterMs(err),
+				permanentError: isPermanentChatError(err),
+			};
 		}
 	}
 	try {
 		await api.sendChatAction(chatId, action);
 		return { success: true, threadRejected: false };
-	} catch {
-		return { success: false, threadRejected: false };
+	} catch (err) {
+		return {
+			success: false,
+			threadRejected: false,
+			retryAfterMs: parseRetryAfterMs(err),
+			permanentError: isPermanentChatError(err),
+		};
 	}
 }
 
@@ -59,7 +110,7 @@ export interface ChatActionHeartbeatOptions {
 	chatId: number;
 	threadId?: number;
 	initialAction?: ChatAction;
-	intervalMs?: number; // default: 3500
+	intervalMs?: number; // default: 4200 (Telegram chat action persists 5s)
 	signal?: AbortSignal;
 }
 
@@ -71,7 +122,9 @@ export class ChatActionHeartbeat {
 	private readonly intervalMs: number;
 	private timer: ReturnType<typeof setInterval> | null = null;
 	private isSending = false;
+	private pendingImmediateTick = false;
 	private active = false;
+	private backoffUntil = 0;
 	private readonly abortListener?: () => void;
 	private readonly signal?: AbortSignal;
 
@@ -80,17 +133,13 @@ export class ChatActionHeartbeat {
 		this.chatId = options.chatId;
 		this.effectiveThreadId = options.threadId;
 		this.currentAction = options.initialAction ?? "typing";
-		this.intervalMs = options.intervalMs ?? 3500;
+		this.intervalMs = options.intervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
 		this.signal = options.signal;
-		if (this.signal) {
-			if (this.signal.aborted) {
-				this.active = false;
-			} else {
-				this.abortListener = () => this.stop();
-				this.signal.addEventListener("abort", this.abortListener, {
-					once: true,
-				});
-			}
+		if (this.signal && !this.signal.aborted) {
+			this.abortListener = () => this.stop();
+			this.signal.addEventListener("abort", this.abortListener, {
+				once: true,
+			});
 		}
 	}
 
@@ -102,17 +151,12 @@ export class ChatActionHeartbeat {
 		}
 		this.active = true;
 		void this.tick();
-		if (this.timer !== null) {
-			clearInterval(this.timer);
-		}
-		this.timer = setInterval(() => {
-			void this.tick();
-		}, this.intervalMs);
-		this.timer.unref?.();
+		this.armInterval();
 	}
 
 	stop(): void {
 		this.active = false;
+		this.pendingImmediateTick = false;
 		if (this.timer !== null) {
 			clearInterval(this.timer);
 			this.timer = null;
@@ -123,16 +167,15 @@ export class ChatActionHeartbeat {
 	}
 
 	setAction(action: ChatAction, immediate = true): void {
+		if (action === this.currentAction) return;
 		this.currentAction = action;
 		if (this.active && immediate) {
-			if (this.timer !== null) {
-				clearInterval(this.timer);
-			}
-			this.timer = setInterval(() => {
+			this.armInterval();
+			if (this.isSending) {
+				this.pendingImmediateTick = true;
+			} else {
 				void this.tick();
-			}, this.intervalMs);
-			this.timer.unref?.();
-			void this.tick();
+			}
 		}
 	}
 
@@ -144,8 +187,19 @@ export class ChatActionHeartbeat {
 		return this.active;
 	}
 
+	private armInterval(): void {
+		if (this.timer !== null) {
+			clearInterval(this.timer);
+		}
+		this.timer = setInterval(() => {
+			void this.tick();
+		}, this.intervalMs);
+		this.timer.unref?.();
+	}
+
 	private async tick(): Promise<void> {
 		if (!this.active || this.isSending) return;
+		if (Date.now() < this.backoffUntil) return;
 		this.isSending = true;
 		try {
 			const action = this.currentAction;
@@ -154,8 +208,18 @@ export class ChatActionHeartbeat {
 			if (res.threadRejected) {
 				this.effectiveThreadId = undefined;
 			}
+			if (res.retryAfterMs !== undefined && res.retryAfterMs > 0) {
+				this.backoffUntil = Math.max(this.backoffUntil, Date.now() + res.retryAfterMs);
+			}
+			if (res.permanentError) {
+				this.stop();
+			}
 		} finally {
 			this.isSending = false;
+			if (this.pendingImmediateTick && this.active && Date.now() >= this.backoffUntil) {
+				this.pendingImmediateTick = false;
+				void this.tick();
+			}
 		}
 	}
 }
@@ -182,7 +246,7 @@ export async function withChatAction<T>(
 		chatId,
 		threadId: options?.threadId,
 		initialAction: action,
-		intervalMs: options?.intervalMs ?? 3500,
+		intervalMs: options?.intervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
 		signal: options?.signal,
 	});
 	heartbeat.start();
@@ -193,7 +257,11 @@ export async function withChatAction<T>(
 	}
 }
 
-export { createLiveDraftStreamer, type LiveDraftStreamer } from "./draft-streamer";
+export {
+	createLiveDraftStreamer,
+	type LiveDraftStreamer,
+	type LiveDraftStreamerParams,
+} from "./draft-streamer";
 export { extractRichAndCopyButtonsAsInlineKeyboard } from "./formatter";
 export {
 	editHtml,

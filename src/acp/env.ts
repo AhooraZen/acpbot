@@ -1,3 +1,6 @@
+const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "::1"] as const;
+const DEFAULT_LOOPBACK_NO_PROXY = "localhost,127.0.0.1,::1";
+
 /**
  * Build subprocess environment for `agy` CLI & ACP invocations.
  * Sets SSH_CONNECTION on headless/systemd hosts so agy uses file-backed OAuth storage,
@@ -23,16 +26,24 @@ export function buildAgyChildEnv(
 		childEnv.https_proxy = effectiveProxy;
 	}
 
-	const noProxyBase = (childEnv.NO_PROXY || childEnv.no_proxy || "")
-		.split(",")
-		.map((s) => s.trim())
-		.filter(Boolean);
-	for (const localHost of ["localhost", "127.0.0.1", "::1"]) {
-		if (!noProxyBase.includes(localHost)) {
-			noProxyBase.push(localHost);
+	const existingNoProxy = childEnv.NO_PROXY || childEnv.no_proxy;
+	let noProxyVal: string;
+	if (!existingNoProxy) {
+		noProxyVal = DEFAULT_LOOPBACK_NO_PROXY;
+	} else {
+		const parts = existingNoProxy.split(",");
+		const noProxyBase: string[] = [];
+		for (let i = 0; i < parts.length; i++) {
+			const trimmed = parts[i]?.trim();
+			if (trimmed) noProxyBase.push(trimmed);
 		}
+		for (const localHost of LOOPBACK_HOSTS) {
+			if (!noProxyBase.includes(localHost)) {
+				noProxyBase.push(localHost);
+			}
+		}
+		noProxyVal = noProxyBase.join(",");
 	}
-	const noProxyVal = noProxyBase.join(",");
 	childEnv.NO_PROXY = noProxyVal;
 	childEnv.no_proxy = noProxyVal;
 
