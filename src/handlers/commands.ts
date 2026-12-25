@@ -1074,17 +1074,24 @@ async function buildUndoView(
 
 	const tableRows = slice.map((p, idx) => {
 		const num = start + idx + 1;
+		const badge = num === 1 ? `==● ${num}==` : `**${num}**`;
 		const snippet = escapeCell(clipInlineText(p.text, 44));
 		const when = formatIsoTimestampTag(p.createdAt);
-		return `| **${num}** | ${snippet} | ${when} |`;
+		return `| ${badge} | ${snippet} | ${when} |`;
 	});
 
 	// One button per row stacked vertically, each with a short prompt preview
 	const btnRows: RichBtnSpec[][] = slice.map((p, idx) => {
 		const globalIdx = start + idx;
 		const num = globalIdx + 1;
-		const label = `↩ ${num}. ${clipInlineText(p.text, 28)}`;
-		return [{ text: label, data: `undo:pick:${globalIdx}` }];
+		const label = `${num === 1 ? "●" : "↩"} ${num}. ${clipInlineText(p.text, 28)}`;
+		return [
+			{
+				text: label,
+				data: `undo:pick:${globalIdx}`,
+				...(num === 1 ? { style: "primary" as const } : {}),
+			},
+		];
 	});
 
 	if (totalPages > 1) {
@@ -1099,7 +1106,7 @@ async function buildUndoView(
 		btnRows.push(nav);
 	}
 	btnRows.push([
-		{ text: "Refresh", data: `undo:refresh:${safePage}` },
+		{ text: "↻ Refresh", data: `undo:refresh:${safePage}`, style: "success" },
 		{ text: "← Back", data: "menu:status" },
 	]);
 
@@ -1153,7 +1160,7 @@ function buildUndoConfirmView(
 		renderButtonRows([
 			[{ text: `↩ Undo #${rollbackCount} & Start Fresh`, data: `undo:confirm:${globalIdx}`, style: "danger" }],
 			[
-				{ text: "Copy Prompt", type: "copy_text", copyText: copyVal },
+				{ text: "⌘ Copy Prompt", type: "copy_text", copyText: copyVal, style: "success" },
 				{ text: "← Cancel", data: `undo:page:${page}` },
 			],
 		]),
@@ -2137,7 +2144,7 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 					renderButtonRows([
 						[{ text: "⌘ Copy Prompt", type: "copy_text", copyText: copyVal, style: "primary" }],
 						[
-							{ text: "Status", data: "menu:status" },
+							{ text: "Status", data: "menu:status", style: "success" },
 							{ text: "Sessions", data: "menu:sessions" },
 						],
 					]),
