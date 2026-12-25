@@ -9,6 +9,7 @@ import {
 	type NormalizedStepStatus,
 	normalizeStepStatus,
 	renderGroupProgressHtml,
+	renderGroupProgressRichMarkdown,
 	renderStepsMarkdown,
 	renderTasksMarkdown,
 	stepStatusIcon,
@@ -636,7 +637,16 @@ describe("M4 executeTurn integration (R3 + R4 + R5 + draftStreamer + group statu
 
 		const edits = h.apiCalls.filter((c) => c.method === "editMessageText");
 		expect(edits.length).toBeGreaterThan(0);
-		expect(String(edits[0]?.payload.text ?? "")).toContain("Steps 1/2");
+		const editPayload = edits[0]?.payload ?? {};
+		const editRichMd = String(
+			(editPayload.rich_message as { markdown?: string } | undefined)?.markdown ??
+				editPayload.text ??
+				"",
+		);
+		expect(editRichMd).toContain("Steps 1/2");
+		expect(editRichMd).toContain("<aside>");
+		expect(editRichMd).not.toContain("<tg-thinking>");
+		expect(editRichMd).toContain('data="turn:stop"');
 		expect(h.apiCalls.some((c) => c.method === "deleteMessage")).toBe(true);
 
 		const finalSend = [...h.apiCalls]
@@ -860,6 +870,53 @@ describe("Swarm mode, group HTML tool display, background flush, and stop snapsh
 		expect(html).toContain("✓ <code>read_file</code> · src/&lt;app&gt;.ts");
 		expect(html).toContain("● <b>@turn-lifecycle</b> <code>Gemini 4</code>");
 		expect(html).not.toContain("**");
+	});
+
+	test("renderGroupProgressRichMarkdown emits Bot API 10.4 rich blocks without draft-only thinking", () => {
+		const md = renderGroupProgressRichMarkdown({
+			tools: [
+				{
+					name: "read_file",
+					preview: "src/<app>.ts",
+					status: "done",
+					startTime: Date.now() - 400,
+					durationMs: 400,
+				},
+				{
+					name: "run_command",
+					preview: "bun test && lint",
+					status: "running",
+					startTime: Date.now() - 3200,
+				},
+			],
+			steps: [
+				{ label: "Inspect <files>", status: "done" },
+				{ label: "Run tests", status: "in_progress" },
+			],
+			tasks: [
+				{
+					id: "w1",
+					kind: "subagent",
+					name: "turn-lifecycle",
+					running: true,
+					model: "Gemini 4",
+					effort: "High",
+					isSwarm: true,
+				},
+			],
+			elapsedMs: 12_300,
+			swarmTitle: "Polish & Fix",
+		});
+
+		expect(md).not.toContain("<tg-thinking>");
+		expect(md).toContain("<aside>**Polish & Fix** · ==1/1 active==<cite>12s</cite></aside>");
+		expect(md).toContain("- [x] Inspect &lt;files&gt;");
+		expect(md).toContain("- [ ] **Run tests** — *in progress*");
+		expect(md).toContain("| Tool | Target | Time |");
+		expect(md).toContain("| ✓ `read_file` | src/&lt;app&gt;.ts | 0.4s |");
+		expect(md).toContain("| **@turn-lifecycle** | ● Active | `Gemini 4` |");
+		expect(md).toContain("<footer>1/2 tools · Steps 1/2 · 1 running · ==12s==</footer>");
+		expect(md).toContain('<tg-button type="callback_data" style="danger" data="turn:stop">Stop</tg-button>');
 	});
 
 	test("flushes response while background task runs, edits on new output, and sends completion message", async () => {

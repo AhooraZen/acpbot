@@ -231,10 +231,12 @@ describe("group auth reply-chain and trigger word gating", () => {
 		await h.sendGroupMessage({ fromId: 42, text: "/status@other_bot" });
 		expect(h.prompts).toHaveLength(0);
 
-		// 6. Bare trigger without reply -> sends hint, does NOT run turn
+		// 6. Bare trigger without reply -> sends rich hint, does NOT run turn
 		await h.sendGroupMessage({ fromId: 42, text: "acp" });
 		expect(h.prompts).toHaveLength(0);
-		expect(h.apiCalls.some((c) => c.method === "sendMessage")).toBe(true);
+		expect(
+			h.apiCalls.some((c) => c.method === "sendRichMessage" || c.method === "sendMessage"),
+		).toBe(true);
 
 		// 7. Direct reply to bot -> allowed
 		await h.sendGroupMessage({

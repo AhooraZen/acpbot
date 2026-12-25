@@ -21,6 +21,7 @@ import {
 	getActiveTurn,
 	setChatAbortEpoch,
 } from "./telegram/utils/active-turns";
+import { sendRichMessage } from "./telegram/utils/rich-dispatch";
 import { cleanErrorMessage } from "./utils/secret-redactor";
 
 export const ALLOWED_UPDATES = [
@@ -257,15 +258,11 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 				if (until && until > now) return;
 				emptyTriggerCooldowns.set(userId, now + EMPTY_TRIGGER_COOLDOWN_MS);
 				const hint = `Send a prompt after \`${GROUP_TRIGGER_PHRASES[0]}\`, reply to my message, or @mention me.`;
-				await ctx.api
-					.sendMessage(groupChatId, hint, {
-						...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-						reply_parameters: {
-							message_id: msg.message_id,
-							allow_sending_without_reply: true,
-						},
-					})
-					.catch(() => {});
+				await sendRichMessage(ctx.api, groupChatId, hint, {
+					threadId,
+					replyMsgId: msg.message_id,
+					noCollapse: true,
+				}).catch(() => {});
 			};
 
 			if (!addressed && trimmedContent) {

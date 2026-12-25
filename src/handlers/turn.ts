@@ -4,7 +4,10 @@ import type { Message } from "grammy/types";
 import type { AcpClient } from "../acp/client";
 import { TELEGRAM_SYSTEM_PROMPT_APPEND } from "../acp/telegram-prompt";
 import type { AcpPromptResult, AcpSessionUpdate } from "../acp/types";
-import { renderGroupProgressHtml, TurnProgressTracker } from "../acp/turn-progress";
+import {
+	renderGroupProgressRichMarkdown,
+	TurnProgressTracker,
+} from "../acp/turn-progress";
 import { formatTokenCount, resolveContextUsage } from "../acp/usage";
 import type { AppConfig } from "../config";
 import type { TelegramMcpBridge } from "../mcp/telegram-bridge";
@@ -164,27 +167,45 @@ export async function applyPersistedSettings(
 	sessionId: string,
 	rec: ChatSessionRecord,
 ): Promise<void> {
-	if (rec.modeId) {
-		await acp.setMode(sessionId, rec.modeId).catch((err) => {
-			console.warn("[turn] failed to apply persisted mode:", err);
-		});
+	const cache = acp.getSessionCache(sessionId);
+	const parallelOps: Promise<unknown>[] = [];
+
+	if (rec.modeId && cache?.modes?.currentModeId !== rec.modeId) {
+		parallelOps.push(
+			acp.setMode(sessionId, rec.modeId).catch((err) => {
+				console.warn("[turn] failed to apply persisted mode:", err);
+			}),
+		);
 	}
 	if (rec.modelId) {
-		const cache = acp.getSessionCache(sessionId);
 		const modelOpt = cache?.configOptions.find((o) => o.id === "model");
-		const inConfigOpts = modelOpt?.options.some((o) => o.value === rec.modelId);
-		if (inConfigOpts) {
-			await acp.setConfigOption(sessionId, "model", rec.modelId).catch((err) => {
-				console.warn("[turn] failed to apply persisted model config:", err);
-			});
-		} else {
-			await acp.setModel(sessionId, rec.modelId).catch((err) => {
-				console.warn("[turn] failed to apply persisted model:", err);
-			});
+		const activeModel = modelOpt?.currentValue ?? cache?.models?.currentModelId;
+		if (activeModel !== rec.modelId) {
+			const inConfigOpts = modelOpt?.options.some((o) => o.value === rec.modelId);
+			if (inConfigOpts) {
+				parallelOps.push(
+					acp.setConfigOption(sessionId, "model", rec.modelId).catch((err) => {
+						console.warn("[turn] failed to apply persisted model config:", err);
+					}),
+				);
+			} else {
+				parallelOps.push(
+					acp.setModel(sessionId, rec.modelId).catch((err) => {
+						console.warn("[turn] failed to apply persisted model:", err);
+					}),
+				);
+			}
 		}
 	}
+	if (parallelOps.length > 0) {
+		await Promise.all(parallelOps);
+	}
 	if (rec.thoughtLevel) {
-		await applyThoughtLevelWithFallback(acp, sessionId, rec.thoughtLevel);
+		const updatedCache = acp.getSessionCache(sessionId);
+		const effortOpt = updatedCache?.configOptions.find((o) => o.id === "thought_level");
+		if (effortOpt?.currentValue !== rec.thoughtLevel) {
+			await applyThoughtLevelWithFallback(acp, sessionId, rec.thoughtLevel);
+		}
 	}
 }
 
@@ -384,12 +405,15 @@ async function executeTurn(
 		threadId,
 		signal: ac.signal,
 		userId,
-		throttleMs: 450,
+		throttleMs: 250,
 	});
 
 	let sessionId: string | null = null;
 	let unsubscribe: (() => void) | null = null;
 	let groupStatusMsgId: number | undefined;
+	let groupStatusInitPromise: Promise<void> | null = null;
+	let groupStatusEditInFlight: Promise<void> | null = null;
+	let lastGroupStatusMd = "";
 	let bgIdleTimer: ReturnType<typeof setTimeout> | null = null;
 	let longRunningTimer: ReturnType<typeof setTimeout> | null = null;
 	let partialEditTimer: ReturnType<typeof setTimeout> | null = null;
@@ -400,6 +424,22 @@ async function executeTurn(
 	let turnFinished = false;
 	let stoppedDelivered = false;
 	let deliverStoppedSnapshot: ((usage?: AcpPromptResult["usage"]) => Promise<void>) | null = null;
+
+	const clearGroupStatus = async () => {
+		if (groupStatusInitPromise) {
+			await groupStatusInitPromise.catch(() => {});
+			groupStatusInitPromise = null;
+		}
+		if (groupStatusEditInFlight) {
+			await groupStatusEditInFlight.catch(() => {});
+			groupStatusEditInFlight = null;
+		}
+		if (groupStatusMsgId !== undefined) {
+			const msgToDelete = groupStatusMsgId;
+			groupStatusMsgId = undefined;
+			await ctx.api.deleteMessage(chatId, msgToDelete).catch(() => {});
+		}
+	};
 
 	const clearFlushTimers = () => {
 		if (bgIdleTimer) {
@@ -417,7 +457,17 @@ async function executeTurn(
 	};
 
 	try {
-		const session = await ensureChatSession(deps, chatId, threadId);
+		const storedRec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+		const [session, blocks] = await Promise.all([
+			ensureChatSession(deps, chatId, threadId),
+			buildPromptFromMessages({
+				api: ctx.api,
+				config: deps.config,
+				messages,
+				cwd: storedRec.cwd,
+				overrideText,
+			}),
+		]);
 		sessionId = session.sessionId;
 		deps.mcpBridge.registerTarget(key, {
 			chatId,
@@ -428,13 +478,6 @@ async function executeTurn(
 		});
 		deps.permissions.bindSession(sessionId, { chatId, threadId, userId });
 
-		const blocks = await buildPromptFromMessages({
-			api: ctx.api,
-			config: deps.config,
-			messages,
-			cwd: session.cwd,
-			overrideText,
-		});
 		if (blocks.length === 0) {
 			return;
 		}
@@ -447,14 +490,35 @@ async function executeTurn(
 		if (isPrivate) {
 			draftStreamer.startThinking(isFa);
 		} else {
-			const sent = await ctx.api
-				.sendMessage(chatId, "<blockquote><b>Thinking…</b></blockquote>", {
-					parse_mode: "HTML",
-					...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-					reply_parameters: { message_id: msg.message_id },
+			const initialGroupMd = renderGroupProgressRichMarkdown({
+				tools: [],
+				steps: [],
+				tasks: [],
+				elapsedMs: 0,
+			});
+			lastGroupStatusMd = initialGroupMd;
+			groupStatusInitPromise = sendRichMessage(ctx.api, chatId, initialGroupMd, {
+				threadId,
+				replyMsgId: msg.message_id,
+				isFa,
+				noCollapse: true,
+			})
+				.then((sent) => {
+					if (!sent?.message_id) return;
+					if (turnFinished || ac.signal.aborted || flushedMsgId !== undefined) {
+						void ctx.api.deleteMessage(chatId, sent.message_id).catch(() => {});
+						return;
+					}
+					groupStatusMsgId = sent.message_id;
+					if (
+						toolOrder.length > 0 ||
+						progress.getSteps().length > 0 ||
+						progress.getTasks().length > 0
+					) {
+						maybeUpdateGroupStatus();
+					}
 				})
-				.catch(() => undefined);
-			groupStatusMsgId = sent?.message_id;
+				.catch(() => {});
 		}
 
 		let accumulatedText = "";
@@ -585,10 +649,7 @@ async function executeTurn(
 			if (flushedMsgId === undefined) {
 				draftStreamer.finalize?.();
 				await draftStreamer.waitForInFlight?.();
-				if (groupStatusMsgId) {
-					await ctx.api.deleteMessage(chatId, groupStatusMsgId).catch(() => {});
-					groupStatusMsgId = undefined;
-				}
+				await clearGroupStatus();
 				const sent = await sendRichMessage(ctx.api, chatId, built.markdown, {
 					draftId: isPrivate ? draftStreamer.draftId : undefined,
 					threadId,
@@ -603,12 +664,15 @@ async function executeTurn(
 				return;
 			}
 
-			await editRichMessage(ctx.api, chatId, flushedMsgId, built.markdown, {
+			const edited = await editRichMessage(ctx.api, chatId, flushedMsgId, built.markdown, {
 				threadId,
 				isFa,
 				noCollapse: true,
 				allowedRoots,
-			}).catch(() => {});
+			}).catch(() => undefined);
+			if (edited && typeof edited === "object" && "message_id" in edited && typeof edited.message_id === "number") {
+				flushedMsgId = edited.message_id;
+			}
 		};
 
 		const triggerPartialFlush = () => {
@@ -715,10 +779,7 @@ async function executeTurn(
 			}
 			heartbeat.stop();
 			await draftStreamer.clearOnAbort();
-			if (groupStatusMsgId) {
-				await ctx.api.deleteMessage(chatId, groupStatusMsgId).catch(() => {});
-				groupStatusMsgId = undefined;
-			}
+			await clearGroupStatus();
 			const built = buildTurnResponseMarkdown({
 				stopReason: "cancelled",
 				usage,
@@ -743,21 +804,44 @@ async function executeTurn(
 		};
 
 		const maybeUpdateGroupStatus = () => {
-			if (isPrivate || !groupStatusMsgId) return;
+			if (isPrivate || turnFinished || ac.signal.aborted || flushedMsgId !== undefined) return;
+			if (groupStatusMsgId === undefined || groupStatusEditInFlight) return;
 			const now = Date.now();
-			if (now - lastGroupEditAt < 1800) return;
-			lastGroupEditAt = now;
-			const html = renderGroupProgressHtml({
+			if (now - lastGroupEditAt < 1500) return;
+			const md = renderGroupProgressRichMarkdown({
 				tools: getOrderedTools(),
 				steps: progress.getSteps(),
 				tasks: progress.getTasks(),
 				elapsedMs: now - turnStartedAt,
 				swarmTitle: progress.getSwarmTitle(),
 			});
-			if (!html) return;
-			void ctx.api
-				.editMessageText(chatId, groupStatusMsgId, html, { parse_mode: "HTML" })
-				.catch(() => {});
+			if (!md || md === lastGroupStatusMd) return;
+			lastGroupEditAt = now;
+			lastGroupStatusMd = md;
+			const targetMsgId = groupStatusMsgId;
+			groupStatusEditInFlight = editRichMessage(ctx.api, chatId, targetMsgId, md, {
+				threadId,
+				isFa,
+				noCollapse: true,
+			})
+				.then((edited) => {
+					if (
+						edited &&
+						typeof edited === "object" &&
+						"message_id" in edited &&
+						typeof edited.message_id === "number"
+					) {
+						if (turnFinished || ac.signal.aborted || flushedMsgId !== undefined) {
+							void ctx.api.deleteMessage(chatId, edited.message_id).catch(() => {});
+							return;
+						}
+						groupStatusMsgId = edited.message_id;
+					}
+				})
+				.catch(() => {})
+				.finally(() => {
+					groupStatusEditInFlight = null;
+				});
 		};
 
 		const onUpdate = (update: AcpSessionUpdate) => {
@@ -980,18 +1064,18 @@ async function executeTurn(
 			finalizeTools: true,
 		});
 
-		if (groupStatusMsgId) {
-			await ctx.api.deleteMessage(chatId, groupStatusMsgId).catch(() => {});
-			groupStatusMsgId = undefined;
-		}
+		await clearGroupStatus();
 
 		if (flushedMsgId !== undefined) {
-			await editRichMessage(ctx.api, chatId, flushedMsgId, finalMarkdown, {
+			const edited = await editRichMessage(ctx.api, chatId, flushedMsgId, finalMarkdown, {
 				threadId,
 				isFa,
 				noCollapse: true,
 				allowedRoots,
-			}).catch(() => {});
+			}).catch(() => undefined);
+			if (edited && typeof edited === "object" && "message_id" in edited && typeof edited.message_id === "number") {
+				flushedMsgId = edited.message_id;
+			}
 			const completedFooter = buildFooterTag(result.usage);
 			const completedMd = completedFooter
 				? `> ✓ **The agent completed**\n\n${completedFooter}`
@@ -1079,10 +1163,7 @@ async function executeTurn(
 		}
 		heartbeat.stop();
 		await draftStreamer.clearOnAbort();
-		if (groupStatusMsgId) {
-			await ctx.api.deleteMessage(chatId, groupStatusMsgId).catch(() => {});
-			groupStatusMsgId = undefined;
-		}
+		await clearGroupStatus();
 		if (ac.signal.aborted) {
 			if (ac.signal.reason === "user_stop") {
 				await deliverStoppedSnapshot?.();

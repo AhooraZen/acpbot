@@ -13,6 +13,7 @@ import {
 } from "../telegram/utils/active-turns";
 import { renderProgressBar } from "../telegram/utils/formatter/persian";
 import { escapeHtml } from "../telegram/utils/formatter/sanitizer";
+import { sendRichMessage } from "../telegram/utils/rich-dispatch";
 import { expandHome, sendLocalFileToTelegram } from "../telegram/utils/send-file";
 import { cleanErrorMessage } from "../utils/secret-redactor";
 import {
@@ -72,7 +73,10 @@ interface SessionPageCacheEntry {
 	readonly sessions: readonly AcpSessionSummary[];
 	readonly filterQuery?: string;
 	readonly epoch: number;
+	readonly cachedAt: number;
 }
+
+const SESSION_PAGE_CACHE_TTL_MS = 15_000;
 
 const SESSIONS_PER_PAGE = 6;
 const COMMANDS_PER_PAGE = 14;
@@ -272,7 +276,7 @@ async function buildDashboardView(
 			{ text: "Mode", data: "menu:mode" },
 		],
 		[
-			{ text: "Usage", data: "menu:usage", style: "primary" },
+			{ text: "Usage", data: "menu:usage" },
 			{ text: "Compact", data: "menu:compact" },
 			{ text: "Sessions", data: "sess:page:0" },
 			{ text: "New Session", data: "sess:new", style: "success" },
@@ -451,10 +455,11 @@ async function buildModeView(deps: BotDeps, chatId: number, threadId?: number) {
 	return { md };
 }
 
-async function buildUsageView(deps: BotDeps) {
+async function buildUsageView(deps: BotDeps, forceRefresh = false) {
 	const data = await fetchAgyUsage({
 		agyBin: deps.config.agyBin,
 		proxyUrl: deps.config.acpProxyUrl,
+		forceRefresh,
 	});
 
 	const rows: string[] = [];
@@ -466,7 +471,7 @@ async function buildUsageView(deps: BotDeps) {
 		group.buckets.forEach((b, idx) => {
 			const pct = Math.max(0, Math.min(100, Math.round(b.remaining_fraction * 100)));
 			const bar = renderProgressBar(b.remaining_fraction, 8);
-			const pctBadge = pct <= 0 ? "==0%==" : pct < 20 ? `**${pct}%** ⚠️` : `**${pct}%**`;
+			const pctBadge = pct <= 0 ? "==0%==" : pct < 20 ? `**${pct}%** ⚠\uFE0E` : `**${pct}%**`;
 			const poolCell = idx === 0 ? `**${escapeCell(group.name)}**` : "↳";
 			const winCell =
 				b.window === "5h" ? "5h" : b.window === "weekly" ? "Weekly" : escapeCell(b.window || b.name);
@@ -517,13 +522,14 @@ async function buildUsageView(deps: BotDeps) {
 	return { md };
 }
 
-async function buildEnvView(deps: BotDeps, chatId: number, threadId?: number) {
+async function buildEnvView(deps: BotDeps, chatId: number, threadId?: number, forceRefresh = false) {
 	const key = chatKey(chatId, threadId);
 	const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
 	const cache = rec.sessionId ? deps.acp.getSessionCache(rec.sessionId) : undefined;
 	const envInfo = await fetchAgyEnvironment({
 		agyBin: deps.config.agyBin,
 		proxyUrl: deps.config.acpProxyUrl,
+		forceRefresh,
 	});
 
 	const runtimeRows = [
@@ -639,20 +645,35 @@ async function buildSessionsView(
 	threadId: number | undefined,
 	page: number,
 	filterQuery?: string,
+	reuseCache = false,
 ) {
 	const key = chatKey(chatId, threadId);
-	const allSessions = await deps.acp.listSessions();
+	const existing = sessionPageCache.get(key);
 	const needle = filterQuery?.trim().toLowerCase() ?? "";
-	const sessions = needle
-		? allSessions.filter(
-				(s) =>
-					s.sessionId.toLowerCase().includes(needle) ||
-					(s.title ?? "").toLowerCase().includes(needle) ||
-					s.cwd.toLowerCase().includes(needle),
-			)
-		: allSessions;
-	const epoch = ++sessionCacheEpoch;
-	sessionPageCache.set(key, { sessions, filterQuery, epoch });
+	const canReuse =
+		reuseCache &&
+		existing !== undefined &&
+		(existing.filterQuery?.trim().toLowerCase() ?? "") === needle &&
+		Date.now() - existing.cachedAt < SESSION_PAGE_CACHE_TTL_MS;
+
+	let sessions: readonly AcpSessionSummary[];
+	let epoch: number;
+	if (canReuse) {
+		sessions = existing.sessions;
+		epoch = existing.epoch;
+	} else {
+		const allSessions = await deps.acp.listSessions();
+		sessions = needle
+			? allSessions.filter(
+					(s) =>
+						s.sessionId.toLowerCase().includes(needle) ||
+						(s.title ?? "").toLowerCase().includes(needle) ||
+						s.cwd.toLowerCase().includes(needle),
+				)
+			: allSessions;
+		epoch = ++sessionCacheEpoch;
+		sessionPageCache.set(key, { sessions, filterQuery, epoch, cachedAt: Date.now() });
+	}
 
 	const totalPages = Math.max(1, Math.ceil(sessions.length / SESSIONS_PER_PAGE));
 	const safePage = Math.max(0, Math.min(page, totalPages - 1));
@@ -762,8 +783,9 @@ export async function handleStopCommand(ctx: Context, deps: BotDeps): Promise<vo
 	}
 	await cleanupTurnArtifacts(ctx.api as never, chatId, userId);
 
-	const note = aborted || active ? "Stopped." : "Nothing running.";
-	await dispatchRichReply(ctx, note, { noCollapse: true, replyToCaller: true });
+	if (!aborted && !active) {
+		await dispatchRichReply(ctx, "Nothing running.", { noCollapse: true, replyToCaller: true });
+	}
 }
 
 function buildStartView(): { md: string } {
@@ -838,11 +860,15 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 			// Fall back to regular status message below.
 		}
 	} else {
-		const sent = await ctx.api
-			.sendMessage(chatId, "Compacting session context...", {
-				...(threadId !== undefined ? { message_thread_id: threadId } : {}),
-			})
-			.catch(() => undefined);
+		const sent = await sendRichMessage(
+			ctx.api,
+			chatId,
+			"<aside>Compacting session context…<cite>acpbot</cite></aside>",
+			{
+				threadId,
+				noCollapse: true,
+			},
+		).catch(() => undefined);
 		statusMsgId = sent?.message_id;
 	}
 
@@ -1242,14 +1268,14 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				if (handled) return;
 			}
 			if (data === "menu:status") {
-				const dash = await buildDashboardView(deps, chatId, threadId, undefined, ctx.from?.id);
 				await ctx.answerCallbackQuery().catch(() => {});
+				const dash = await buildDashboardView(deps, chatId, threadId, undefined, ctx.from?.id);
 				await dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true });
 				return;
 			}
 			if (data === "menu:usage") {
 				await ctx.answerCallbackQuery().catch(() => {});
-				const view = await buildUsageView(deps);
+				const view = await buildUsageView(deps, true);
 				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
 				return;
 			}
@@ -1260,7 +1286,7 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 			}
 			if (data === "menu:env") {
 				await ctx.answerCallbackQuery().catch(() => {});
-				const view = await buildEnvView(deps, chatId, threadId);
+				const view = await buildEnvView(deps, chatId, threadId, true);
 				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
 				return;
 			}
@@ -1278,20 +1304,20 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				return;
 			}
 			if (data === "menu:model") {
-				const view = await buildModelView(deps, chatId, threadId);
 				await ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildModelView(deps, chatId, threadId);
 				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
 				return;
 			}
 			if (data === "menu:effort") {
-				const view = await buildEffortView(deps, chatId, threadId);
 				await ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildEffortView(deps, chatId, threadId);
 				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
 				return;
 			}
 			if (data === "menu:mode") {
-				const view = await buildModeView(deps, chatId, threadId);
 				await ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildModeView(deps, chatId, threadId);
 				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
 				return;
 			}
@@ -1395,7 +1421,7 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				const page = Number.parseInt(data.slice("sess:page:".length), 10) || 0;
 				const cachedFilter = sessionPageCache.get(key)?.filterQuery;
 				await ctx.answerCallbackQuery().catch(() => {});
-				const view = await buildSessionsView(deps, chatId, threadId, page, cachedFilter);
+				const view = await buildSessionsView(deps, chatId, threadId, page, cachedFilter, page > 0);
 				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
 				return;
 			}

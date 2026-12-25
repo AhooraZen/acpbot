@@ -491,6 +491,160 @@ function renderMiniBar(done: number, total: number, width = 8): string {
 	return `${"█".repeat(filled)}${"░".repeat(width - filled)}`;
 }
 
+function escapeMdTableCell(text: string): string {
+	return text
+		.replace(/\|/g, "\\|")
+		.replace(/[\r\n]+/g, " ")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.trim();
+}
+
+/**
+ * Render a native Bot API 10.4 Rich Message status card for group chats.
+ * Never uses draft-only `<tg-thinking>`; uses `<aside>`, native task lists,
+ * compact GFM pipe tables, plain+highlight `<footer>`, and a Stop button.
+ */
+export function renderGroupProgressRichMarkdown(params: {
+	tools: readonly GroupToolDisplayItem[];
+	steps: readonly StepProgressItem[];
+	tasks: readonly TrackedTaskItem[];
+	elapsedMs?: number;
+	swarmTitle?: string;
+	maxChars?: number;
+	includeStopButton?: boolean;
+}): string {
+	const maxChars = params.maxChars ?? 3600;
+	const now = Date.now();
+	const elapsedLabel =
+		params.elapsedMs !== undefined && params.elapsedMs >= 0
+			? formatCompactDur(params.elapsedMs)
+			: "";
+
+	const hasSwarm = Boolean(params.swarmTitle) || params.tasks.some((t) => t.isSwarm);
+	const runningTasks = params.tasks.filter((t) => t.running);
+	let activeTool: GroupToolDisplayItem | undefined;
+	for (let i = params.tools.length - 1; i >= 0; i--) {
+		if (params.tools[i]!.status === "running") {
+			activeTool = params.tools[i];
+			break;
+		}
+	}
+
+	const cite = elapsedLabel ? `<cite>${elapsedLabel}</cite>` : "";
+	let header: string;
+	if (hasSwarm) {
+		const title = escapeMdTableCell(sanitizeInlineLabel(params.swarmTitle || "Swarm", 42));
+		header = `<aside>**${title}** · ==${runningTasks.length}/${params.tasks.length} active==${cite}</aside>`;
+	} else if (activeTool) {
+		const toolName = escapeMdTableCell(sanitizeInlineLabel(activeTool.name, 28));
+		const rawTarget = activeTool.preview || activeTool.title || "";
+		const target =
+			rawTarget && rawTarget !== activeTool.name
+				? ` \`${escapeMdTableCell(sanitizeInlineLabel(rawTarget, 44)).replace(/`/g, "'")}\``
+				: "";
+		header = `<aside>**${toolName}**${target}${cite}</aside>`;
+	} else if (runningTasks.length > 0) {
+		const first = escapeMdTableCell(sanitizeInlineLabel(runningTasks[0]!.name, 32));
+		const extra = runningTasks.length > 1 ? ` +${runningTasks.length - 1}` : "";
+		header = `<aside>Waiting on **${first}${extra}**${cite}</aside>`;
+	} else if (params.tools.length > 0) {
+		const doneCount = params.tools.filter((t) => t.status === "done").length;
+		header = `<aside>Working · ==${doneCount}/${params.tools.length} tools==${cite}</aside>`;
+	} else {
+		header = `<aside>Thinking…${cite}</aside>`;
+	}
+
+	const sections: string[] = [header];
+
+	if (params.steps.length > 0) {
+		const done = params.steps.filter((s) => s.status === "done").length;
+		const bar = renderMiniBar(done, params.steps.length, 6);
+		const stepLines = params.steps.slice(0, 5).map((step) => {
+			const label = escapeMdTableCell(sanitizeInlineLabel(step.label, 48));
+			if (step.status === "done") return `- [x] ${label}`;
+			if (step.status === "in_progress") return `- [ ] **${label}** — *in progress*`;
+			if (step.status === "failed") return `- [ ] ~~${label}~~ — **failed**`;
+			if (step.status === "skipped") return `- [ ] ~~${label}~~ — *skipped*`;
+			return `- [ ] ${label}`;
+		});
+		if (params.steps.length > 5) {
+			stepLines.push(`- *… +${params.steps.length - 5} more*`);
+		}
+		sections.push(`**Steps ${done}/${params.steps.length}** \`${bar}\`\n\n${stepLines.join("\n")}`);
+	}
+
+	if (params.tools.length > 0) {
+		const recent = params.tools.slice(-5);
+		const rows = recent.map((t) => {
+			const icon = t.status === "done" ? "✓" : t.status === "error" ? "✗" : "▸";
+			const name = escapeMdTableCell(sanitizeInlineLabel(t.name, 22)).replace(/`/g, "'");
+			const durMs = t.durationMs ?? Math.max(0, now - t.startTime);
+			const dur = formatCompactDur(durMs);
+			const rawDetail = t.preview || t.title || "";
+			const detail =
+				rawDetail && rawDetail !== t.name
+					? escapeMdTableCell(sanitizeInlineLabel(rawDetail, 36))
+					: "—";
+			return `| ${icon} \`${name}\` | ${detail} | ${dur} |`;
+		});
+		const earlierNote =
+			params.tools.length > recent.length
+				? `\n*… ${params.tools.length - recent.length} earlier*`
+				: "";
+		sections.push(
+			`| Tool | Target | Time |\n|:-----|:-------|-----:|\n${rows.join("\n")}${earlierNote}`,
+		);
+	}
+
+	if (params.tasks.length > 0) {
+		const taskRows = params.tasks.slice(0, 6).map((t) => {
+			const state = t.running ? "● Active" : "○ Idle";
+			const rawName = sanitizeInlineLabel(t.name, 28) || t.kind;
+			const label = escapeMdTableCell(t.isSwarm && !rawName.startsWith("@") ? `@${rawName}` : rawName);
+			const model =
+				t.model && t.model !== "default"
+					? `\`${escapeMdTableCell(sanitizeInlineLabel(t.model, 22)).replace(/`/g, "'")}\``
+					: "—";
+			return `| **${label}** | ${state} | ${model} |`;
+		});
+		const extraNote =
+			params.tasks.length > 6 ? `\n*… +${params.tasks.length - 6} more*` : "";
+		sections.push(
+			`| Agent | State | Model |\n|:------|:------|:------|\n${taskRows.join("\n")}${extraNote}`,
+		);
+	}
+
+	const footerParts: string[] = [];
+	if (params.tools.length > 0) {
+		const doneCount = params.tools.filter((t) => t.status === "done").length;
+		footerParts.push(`${doneCount}/${params.tools.length} tools`);
+	}
+	if (params.steps.length > 0) {
+		const doneSteps = params.steps.filter((s) => s.status === "done").length;
+		footerParts.push(`Steps ${doneSteps}/${params.steps.length}`);
+	}
+	if (runningTasks.length > 0) {
+		footerParts.push(`${runningTasks.length} running`);
+	}
+	if (elapsedLabel) {
+		footerParts.push(`==${elapsedLabel}==`);
+	}
+	if (footerParts.length > 0) {
+		sections.push(`<footer>${footerParts.join(" · ")}</footer>`);
+	}
+
+	if (params.includeStopButton !== false) {
+		sections.push(
+			`<tg-button-row><tg-button type="callback_data" style="danger" data="turn:stop">Stop</tg-button></tg-button-row>`,
+		);
+	}
+
+	const combined = sections.join("\n\n");
+	if (combined.length <= maxChars) return combined;
+	return [header, ...sections.slice(-2)].join("\n\n").slice(0, maxChars);
+}
+
 /**
  * Render a clean, compact, scannable Telegram HTML status card for group chats.
  * Safe for repeated editMessageText updates without raw markdown leakage.

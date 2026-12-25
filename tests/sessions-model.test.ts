@@ -472,7 +472,7 @@ describe("R1 /model unified menu, 64-byte guard, effort persistence, and fallbac
 		const h = createHarness();
 		const key = chatKey(1001);
 		h.store.updateSettings(key, h.defaultCwd, {
-			modelId: SHORT_MODEL_ID,
+			modelId: LONG_MODEL_ID,
 			modeId: "plan",
 			thoughtLevel: "xhigh",
 		});

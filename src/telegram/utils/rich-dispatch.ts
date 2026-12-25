@@ -39,7 +39,7 @@ const BAD_TG_BUTTONS_RE = /<tg-button(?=\s|>)[^>]*>[\s\S]*?<\/tg-button>/gi;
 const RICH_PIPE_SEP_RE = /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/m;
 const RICH_PIPE_ROWS_RE = /(?:^[ \t]*\|.+\|[ \t]*\r?\n){2,}/m;
 const RICH_HTML_TAG_RE =
-	/<(?:details|summary|aside|footer|tg-time|tg-button-row|tg-button|tg-thinking|tg-spoiler|tg-emoji|kbd|blockquote|pre|code|u|ins|s|strike|del|mark|sup|sub)[\s>]/i;
+	/<(?:details|summary|aside|footer|table|hr|figure|figcaption|tg-time|tg-button-row|tg-button|tg-thinking|tg-spoiler|tg-emoji|tg-collage|tg-slideshow|tg-map|tg-math|tg-math-block|tg-reference|kbd|blockquote|pre|code|u|ins|s|strike|del|mark|sup|sub)[\s/>]/i;
 const RICH_DISPLAY_DOLLAR_RE = /\$\$[\s\S]+?\$\$/;
 const RICH_DISPLAY_BRACKET_RE = /\\\[[\s\S]+?\\\]/;
 const RICH_INLINE_PAREN_RE = /\\\([\s\S]+?\\\)/;
@@ -433,9 +433,6 @@ export async function sendRichMessage(
 			((chatId > 0 && Boolean(activeDraftId)) ||
 				!options?.preferQuotableHtml ||
 				shouldUseRichMessage(safeRaw)));
-	const autoInlineRows = !options?.other?.reply_markup
-		? extractRichAndCopyButtonsAsInlineKeyboard(safeRaw, isFa)
-		: [];
 	const cleanedOther = Object.keys(otherWithoutDraft).length > 0 ? otherWithoutDraft : undefined;
 	const baseOther: Record<string, unknown> | undefined = activeDraftId
 		? {
@@ -443,13 +440,21 @@ export async function sendRichMessage(
 				draft_id: activeDraftId,
 			}
 		: cleanedOther;
-	const effectiveOther: Record<string, unknown> | undefined =
-		autoInlineRows.length > 0
-			? {
-					...baseOther,
-					reply_markup: { inline_keyboard: autoInlineRows },
-				}
-			: baseOther;
+	let cachedEffectiveOther: Record<string, unknown> | undefined | null = null;
+	const getEffectiveOther = (): Record<string, unknown> | undefined => {
+		if (cachedEffectiveOther !== null) return cachedEffectiveOther;
+		const autoInlineRows = !options?.other?.reply_markup
+			? extractRichAndCopyButtonsAsInlineKeyboard(safeRaw, isFa)
+			: [];
+		cachedEffectiveOther =
+			autoInlineRows.length > 0
+				? {
+						...baseOther,
+						reply_markup: { inline_keyboard: autoInlineRows },
+					}
+				: baseOther;
+		return cachedEffectiveOther;
+	};
 
 	let debugRichMarkdown = safeRaw;
 	if (useRich && typeof (api as any).raw?.sendRichMessage === "function") {
@@ -472,7 +477,7 @@ export async function sendRichMessage(
 				allowedRoots: options?.allowedRoots,
 			});
 			debugRichMarkdown = richMarkdown;
-			const richOther = hasRichButtons ? { ...baseOther } : effectiveOther;
+			const richOther = hasRichButtons ? { ...baseOther } : getEffectiveOther();
 			if (finalRichMarkdown.length <= MAX_RICH_MESSAGE_UTF8_CHARS) {
 				const payload: Record<string, unknown> = {
 					chat_id: chatId,
@@ -602,11 +607,12 @@ export async function sendRichMessage(
 		isFa,
 	});
 	const fallbackDraftOpt = options?.draftId === 0 || hasReplyQuote ? { draft_id: 0 } : undefined;
+	const fallbackOther = getEffectiveOther();
 	try {
 		return await sendHtml(api, chatId, formattedHtml, {
 			...(replyParams ? { reply_parameters: replyParams } : {}),
 			...(options?.threadId !== undefined ? { message_thread_id: options.threadId } : {}),
-			...effectiveOther,
+			...fallbackOther,
 			...fallbackDraftOpt,
 		});
 	} catch (err) {
@@ -615,7 +621,7 @@ export async function sendRichMessage(
 			return sendHtml(api, chatId, formattedHtml, {
 				...(fallbackReplyParams ? { reply_parameters: fallbackReplyParams } : {}),
 				...(options?.threadId !== undefined ? { message_thread_id: options.threadId } : {}),
-				...effectiveOther,
+				...fallbackOther,
 				...fallbackDraftOpt,
 			});
 		}
@@ -665,23 +671,28 @@ export async function editRichMessage(
 		Array.isArray(passedMarkup.inline_keyboard) &&
 		passedMarkup.inline_keyboard.length === 0;
 
-	// Extract code copy and <tg-button-row> buttons if no custom markup passed, or if empty markup was passed to clear previous buttons
-	const autoInlineRows =
-		!options?.isRetry && (!passedMarkup || isExplicitEmptyMarkup)
-			? extractRichAndCopyButtonsAsInlineKeyboard(safeRaw, isFa)
-			: [];
-	const effectiveOther: Record<string, unknown> | undefined =
-		autoInlineRows.length > 0
-			? {
-					...options?.other,
-					reply_markup: { inline_keyboard: autoInlineRows },
-				}
-			: isExplicitEmptyMarkup
+	// Lazily extract fallback inline keyboard buttons only when native <tg-button-row> is absent or falling back to HTML
+	let cachedEffectiveOther: Record<string, unknown> | undefined | null = null;
+	const getEffectiveOther = (): Record<string, unknown> | undefined => {
+		if (cachedEffectiveOther !== null) return cachedEffectiveOther;
+		const autoInlineRows =
+			!options?.isRetry && (!passedMarkup || isExplicitEmptyMarkup)
+				? extractRichAndCopyButtonsAsInlineKeyboard(safeRaw, isFa)
+				: [];
+		cachedEffectiveOther =
+			autoInlineRows.length > 0
 				? {
 						...options?.other,
-						reply_markup: { inline_keyboard: [] },
+						reply_markup: { inline_keyboard: autoInlineRows },
 					}
-				: options?.other;
+				: isExplicitEmptyMarkup
+					? {
+							...options?.other,
+							reply_markup: { inline_keyboard: [] },
+						}
+					: options?.other;
+		return cachedEffectiveOther;
+	};
 	const rawEditFn = (api as any).raw?.editMessageText;
 	let debugEditRichMarkdown = safeRaw;
 
@@ -710,7 +721,7 @@ export async function editRichMessage(
 						...options?.other,
 						reply_markup: { inline_keyboard: [] },
 					}
-				: effectiveOther;
+				: getEffectiveOther();
 			if (finalRichMarkdown.length <= MAX_RICH_MESSAGE_UTF8_CHARS) {
 				const payload: Record<string, unknown> = {
 					chat_id: chatId,
@@ -831,7 +842,7 @@ export async function editRichMessage(
 		noCollapse: effectiveNoCollapse,
 		isFa,
 	});
-	return editHtml(api, chatId, messageId, formattedHtml, effectiveOther);
+	return editHtml(api, chatId, messageId, formattedHtml, getEffectiveOther());
 }
 
 /** Edit a message to Telegram HTML with fallback to plain. */

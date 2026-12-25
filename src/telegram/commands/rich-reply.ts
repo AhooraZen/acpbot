@@ -1,5 +1,6 @@
 import type { Context } from "grammy";
 import type { Message } from "grammy/types";
+import { normalizeThreadId } from "../../store";
 import {
 	extractRichAndCopyButtonsAsInlineKeyboard,
 	formatSmartTelegramMessage,
@@ -38,6 +39,7 @@ export async function dispatchRichReply(
 	const isFa = opts?.isFa ?? false;
 	const noCollapse = opts?.noCollapse ?? true;
 	const chatId = ctx.chat?.id;
+	const threadId = normalizeThreadId(ctx.message) ?? normalizeThreadId(ctx.callbackQuery?.message);
 	const replyMsgId =
 		opts?.replyMsgId ?? (opts?.replyToCaller ? ctx.message?.message_id : undefined);
 
@@ -46,6 +48,7 @@ export async function dispatchRichReply(
 			isFa,
 			noCollapse,
 			replyMsgId,
+			threadId,
 			other: opts?.other,
 		});
 	}
@@ -87,11 +90,13 @@ export async function dispatchRichEdit(
 	const isFa = opts?.isFa ?? false;
 	const noCollapse = opts?.noCollapse ?? true;
 	const chatId = ctx.chat?.id ?? ctx.callbackQuery?.message?.chat.id;
+	const threadId = normalizeThreadId(ctx.message) ?? normalizeThreadId(ctx.callbackQuery?.message);
 
 	if (chatId && ctx.api && (hasRawRichEdit(ctx.api) || typeof ctx.editMessageText !== "function")) {
 		return editRichMessage(ctx.api, chatId, messageId, markdown, {
 			isFa,
 			noCollapse,
+			threadId,
 			other: opts?.other,
 		});
 	}

@@ -7,7 +7,7 @@ interface AlbumBucket {
 	timer: ReturnType<typeof setTimeout>;
 }
 
-const DEFAULT_FLUSH_MS = 650;
+const DEFAULT_FLUSH_MS = 350;
 const MAX_ALBUM_ITEMS = 10;
 
 /** Buffers Telegram media_group_id items briefly so an album triggers one ACP prompt. */

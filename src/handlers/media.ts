@@ -326,19 +326,26 @@ export async function buildPromptFromMessages(params: {
 		.filter(Boolean);
 	const baseText = (overrideText ?? captions.join("\n\n")).trim();
 
-	for (let i = 0; i < messages.length; i++) {
-		const m = messages[i];
-		if (!m) continue;
-		const label = messages.length > 1 ? `Item ${i + 1}:` : undefined;
-		await extractAttachmentsFromSingleMessage({
-			api,
-			config,
-			msg: m,
-			cwd,
-			blocks,
-			notes,
-			sourceLabel: label,
-		});
+	const perMsgResults = await Promise.all(
+		messages.map(async (m, i) => {
+			const msgBlocks: AcpContentBlock[] = [];
+			const msgNotes: string[] = [];
+			const label = messages.length > 1 ? `Item ${i + 1}:` : undefined;
+			await extractAttachmentsFromSingleMessage({
+				api,
+				config,
+				msg: m,
+				cwd,
+				blocks: msgBlocks,
+				notes: msgNotes,
+				sourceLabel: label,
+			});
+			return { msgBlocks, msgNotes };
+		}),
+	);
+	for (const { msgBlocks, msgNotes } of perMsgResults) {
+		blocks.push(...msgBlocks);
+		notes.push(...msgNotes);
 	}
 
 	// If user replied to a media message without attaching new media, include replied media too.

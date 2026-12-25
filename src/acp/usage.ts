@@ -112,17 +112,56 @@ export function parseAgyUsageJson(rawStdout: string): AgyUsageData {
 	return envelope.command.data;
 }
 
-/** Fetch live Antigravity quota usage via `agy usage --json`. */
+const USAGE_CACHE_TTL_MS = 15_000;
+const ENV_CACHE_TTL_MS = 30_000;
+
+interface TtlCacheEntry<T> {
+	readonly data: T;
+	readonly expiresAt: number;
+}
+
+const usageCache = new Map<string, TtlCacheEntry<AgyUsageData>>();
+const usageInFlight = new Map<string, Promise<AgyUsageData>>();
+const envCache = new Map<string, TtlCacheEntry<AgyEnvironmentInfo>>();
+const envInFlight = new Map<string, Promise<AgyEnvironmentInfo>>();
+
+function agyCacheKey(options: { agyBin: string; proxyUrl?: string }): string {
+	return `${options.agyBin}\0${options.proxyUrl ?? ""}`;
+}
+
+/** Fetch live Antigravity quota usage via `agy usage --json` (15s TTL cache + in-flight dedup). */
 export async function fetchAgyUsage(options: {
 	agyBin: string;
 	proxyUrl?: string;
+	forceRefresh?: boolean;
 }): Promise<AgyUsageData> {
-	const out = await runAgyCommand(["usage", "--json"], {
+	const key = agyCacheKey(options);
+	const now = Date.now();
+	if (!options.forceRefresh) {
+		const cached = usageCache.get(key);
+		if (cached && cached.expiresAt > now) {
+			return cached.data;
+		}
+		const pending = usageInFlight.get(key);
+		if (pending) return pending;
+	}
+	const promise = runAgyCommand(["usage", "--json"], {
 		agyBin: options.agyBin,
 		proxyUrl: options.proxyUrl,
 		timeoutMs: 20_000,
-	});
-	return parseAgyUsageJson(out);
+	})
+		.then((out) => {
+			const parsed = parseAgyUsageJson(out);
+			usageCache.set(key, { data: parsed, expiresAt: Date.now() + USAGE_CACHE_TTL_MS });
+			return parsed;
+		})
+		.finally(() => {
+			if (usageInFlight.get(key) === promise) {
+				usageInFlight.delete(key);
+			}
+		});
+	usageInFlight.set(key, promise);
+	return promise;
 }
 
 /** Parse tabular output produced by `agy mcp list`. */
@@ -147,31 +186,52 @@ export function parseAgyMcpList(rawStdout: string): readonly AgyMcpEntry[] {
 	return rows;
 }
 
-/** Fetch configured Antigravity MCP servers and installed plugins in parallel. */
+/** Fetch configured Antigravity MCP servers and installed plugins in parallel (30s TTL cache + in-flight dedup). */
 export async function fetchAgyEnvironment(options: {
 	agyBin: string;
 	proxyUrl?: string;
+	forceRefresh?: boolean;
 }): Promise<AgyEnvironmentInfo> {
-	const [mcpRes, pluginRes] = await Promise.allSettled([
-		runAgyCommand(["mcp", "list"], { ...options, timeoutMs: 8_000 }),
-		runAgyCommand(["plugin", "list", "--json"], { ...options, timeoutMs: 8_000 }),
-	]);
-
-	const mcpServers = mcpRes.status === "fulfilled" ? parseAgyMcpList(mcpRes.value) : [];
-	let plugins: readonly AgyPluginEntry[] = [];
-	if (pluginRes.status === "fulfilled") {
-		try {
-			const trimmed = pluginRes.value.trim();
-			const arrStart = trimmed.indexOf("[");
-			const rawJson = arrStart >= 0 ? trimmed.slice(arrStart) : trimmed;
-			const parsed: unknown = JSON.parse(rawJson);
-			plugins = z.array(AgyPluginSchema).parse(parsed);
-		} catch {
-			plugins = [];
+	const key = agyCacheKey(options);
+	const now = Date.now();
+	if (!options.forceRefresh) {
+		const cached = envCache.get(key);
+		if (cached && cached.expiresAt > now) {
+			return cached.data;
 		}
+		const pending = envInFlight.get(key);
+		if (pending) return pending;
 	}
+	const promise = (async (): Promise<AgyEnvironmentInfo> => {
+		const [mcpRes, pluginRes] = await Promise.allSettled([
+			runAgyCommand(["mcp", "list"], { ...options, timeoutMs: 8_000 }),
+			runAgyCommand(["plugin", "list", "--json"], { ...options, timeoutMs: 8_000 }),
+		]);
 
-	return { mcpServers, plugins };
+		const mcpServers = mcpRes.status === "fulfilled" ? parseAgyMcpList(mcpRes.value) : [];
+		let plugins: readonly AgyPluginEntry[] = [];
+		if (pluginRes.status === "fulfilled") {
+			try {
+				const trimmed = pluginRes.value.trim();
+				const arrStart = trimmed.indexOf("[");
+				const rawJson = arrStart >= 0 ? trimmed.slice(arrStart) : trimmed;
+				const parsed: unknown = JSON.parse(rawJson);
+				plugins = z.array(AgyPluginSchema).parse(parsed);
+			} catch {
+				plugins = [];
+			}
+		}
+
+		const result: AgyEnvironmentInfo = { mcpServers, plugins };
+		envCache.set(key, { data: result, expiresAt: Date.now() + ENV_CACHE_TTL_MS });
+		return result;
+	})().finally(() => {
+		if (envInFlight.get(key) === promise) {
+			envInFlight.delete(key);
+		}
+	});
+	envInFlight.set(key, promise);
+	return promise;
 }
 
 /** Antigravity auto-compacts context at 512k tokens. */
