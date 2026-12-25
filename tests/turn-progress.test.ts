@@ -1500,7 +1500,7 @@ describe("Group chat single collapsed <details> wrapper (PV untouched)", () => {
 		expect(clipped).toContain("</tg-button-row>");
 	});
 
-	test("wrapGroupCollapsedOutput puts body, thinking, previous output, progress, tools, and footer inside one collapsed <details> while keeping real buttons outside", () => {
+	test("wrapGroupCollapsedOutput nests Thinking + Tools in an inner collapsed <details> inside the outer collapsed <details>", () => {
 		const wrapped = wrapGroupCollapsedOutput({
 			body: 'Done! Example: `<tg-button-row></tg-button-row>`\n\n<tg-button-row><tg-button type="url" url="https://example.com">Docs</tg-button></tg-button-row>',
 			thoughtText: "<tg-thinking>hidden</tg-thinking>Checked edge cases </details>.",
@@ -1510,21 +1510,29 @@ describe("Group chat single collapsed <details> wrapper (PV untouched)", () => {
 			footer: "<footer>==Done== · Gemini 4</footer>",
 		});
 
-		expect(wrapped.match(/<details\b/g)?.length).toBe(1);
-		expect(wrapped.match(/<\/details>/g)?.length).toBe(1);
+		expect(wrapped.match(/<details\b/g)?.length).toBe(2);
+		expect(wrapped.match(/<\/details>/g)?.length).toBe(2);
 		expect(wrapped).not.toContain("<details open");
 		expect(wrapped).not.toContain("<tg-thinking>");
 		expect(wrapped).not.toContain("hidden");
 		expect(wrapped).toContain("`<tg-button-row></tg-button-row>`");
-		const detailsStart = wrapped.indexOf("<details>");
-		const detailsEnd = wrapped.indexOf("</details>");
-		expect(wrapped.indexOf("Done!")).toBeGreaterThan(detailsStart);
-		expect(wrapped.indexOf("Done!")).toBeLessThan(detailsEnd);
-		expect(wrapped.indexOf("Checked edge cases &lt;/details&gt;.")).toBeGreaterThan(detailsStart);
-		expect(wrapped.indexOf("Preliminary scan finished.")).toBeGreaterThan(detailsStart);
-		expect(wrapped.indexOf("<footer>==Done== · Gemini 4</footer>")).toBeGreaterThan(detailsStart);
-		expect(wrapped.indexOf("<footer>==Done== · Gemini 4</footer>")).toBeLessThan(detailsEnd);
-		expect(wrapped.indexOf('<tg-button type="url"')).toBeGreaterThan(detailsEnd);
+		const outerStart = wrapped.indexOf("<details>");
+		const innerStart = wrapped.indexOf("<details><summary>Thinking · Tools</summary>");
+		const innerEnd = wrapped.indexOf("</details>", innerStart);
+		const outerEnd = wrapped.lastIndexOf("</details>");
+		expect(innerStart).toBeGreaterThan(outerStart);
+		expect(outerEnd).toBeGreaterThan(innerEnd);
+		expect(wrapped.indexOf("Done!")).toBeGreaterThan(outerStart);
+		expect(wrapped.indexOf("Done!")).toBeLessThan(innerStart);
+		expect(wrapped.indexOf("Preliminary scan finished.")).toBeGreaterThan(outerStart);
+		expect(wrapped.indexOf("Preliminary scan finished.")).toBeLessThan(innerStart);
+		expect(wrapped.indexOf("Checked edge cases &lt;/details&gt;.")).toBeGreaterThan(innerStart);
+		expect(wrapped.indexOf("Checked edge cases &lt;/details&gt;.")).toBeLessThan(innerEnd);
+		expect(wrapped.indexOf("read_file")).toBeGreaterThan(innerStart);
+		expect(wrapped.indexOf("read_file")).toBeLessThan(innerEnd);
+		expect(wrapped.indexOf("<footer>==Done== · Gemini 4</footer>")).toBeGreaterThan(innerEnd);
+		expect(wrapped.indexOf("<footer>==Done== · Gemini 4</footer>")).toBeLessThan(outerEnd);
+		expect(wrapped.indexOf('<tg-button type="url"')).toBeGreaterThan(outerEnd);
 	});
 
 	test("group runTurn wraps thinking + pre-tool intermediate output + steps + tools in one collapsed <details>; PV stays untouched", async () => {
@@ -1663,20 +1671,28 @@ describe("Group chat single collapsed <details> wrapper (PV untouched)", () => {
 		};
 
 		const groupFinal = await runForChat(-5555);
-		expect(groupFinal.match(/<details\b/g)?.length).toBe(1);
-		expect(groupFinal.match(/<\/details>/g)?.length).toBe(1);
+		expect(groupFinal.match(/<details\b/g)?.length).toBe(2);
+		expect(groupFinal.match(/<\/details>/g)?.length).toBe(2);
 		expect(groupFinal).not.toContain("<details open");
 		expect(groupFinal).not.toContain("<tg-thinking>");
 		expect(groupFinal).not.toContain("drop");
 		const gStart = groupFinal.indexOf("<details>");
-		const gEnd = groupFinal.indexOf("</details>");
+		const gInnerStart = groupFinal.indexOf("<details><summary>Thinking · Tools</summary>");
+		const gInnerEnd = groupFinal.indexOf("</details>", gInnerStart);
+		const gEnd = groupFinal.lastIndexOf("</details>");
+		expect(gInnerStart).toBeGreaterThan(gStart);
+		expect(gEnd).toBeGreaterThan(gInnerEnd);
 		expect(groupFinal.indexOf("Final answer: healthy.")).toBeGreaterThan(gStart);
-		expect(groupFinal.indexOf("Final answer: healthy.")).toBeLessThan(gEnd);
-		expect(groupFinal.indexOf("Checking app state first.")).toBeGreaterThan(gStart);
+		expect(groupFinal.indexOf("Final answer: healthy.")).toBeLessThan(gInnerStart);
 		expect(groupFinal.indexOf("Let me inspect the config...")).toBeGreaterThan(gStart);
+		expect(groupFinal.indexOf("Let me inspect the config...")).toBeLessThan(gInnerStart);
 		expect(groupFinal.indexOf("Read config")).toBeGreaterThan(gStart);
-		expect(groupFinal.indexOf("read_file")).toBeGreaterThan(gStart);
-		expect(groupFinal.indexOf("<footer>")).toBeGreaterThan(gStart);
+		expect(groupFinal.indexOf("Read config")).toBeLessThan(gInnerStart);
+		expect(groupFinal.indexOf("Checking app state first.")).toBeGreaterThan(gInnerStart);
+		expect(groupFinal.indexOf("Checking app state first.")).toBeLessThan(gInnerEnd);
+		expect(groupFinal.indexOf("read_file")).toBeGreaterThan(gInnerStart);
+		expect(groupFinal.indexOf("read_file")).toBeLessThan(gInnerEnd);
+		expect(groupFinal.indexOf("<footer>")).toBeGreaterThan(gInnerEnd);
 		expect(groupFinal.indexOf("<footer>")).toBeLessThan(gEnd);
 		expect(groupFinal.indexOf('<tg-button type="url"')).toBeGreaterThan(gEnd);
 

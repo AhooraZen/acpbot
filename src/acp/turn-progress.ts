@@ -861,12 +861,6 @@ export function wrapGroupCollapsedOutput(params: {
 		summaryParts.push("Response");
 	}
 
-	const cleanThought = params.thoughtText ? sanitizeDetailsContent(params.thoughtText) : "";
-	if (cleanThought) {
-		detailSections.push(`**Thinking**\n\n${cleanThought}`);
-		summaryParts.push("Thinking");
-	}
-
 	const cleanIntermediate = params.intermediateOutput
 		? sanitizeDetailsContent(params.intermediateOutput)
 		: "";
@@ -883,10 +877,25 @@ export function wrapGroupCollapsedOutput(params: {
 		summaryParts.push("Progress");
 	}
 
+	// Nest Thinking + Tools inside an inner collapsed <details> block inside the outer <details>
+	const innerSections: string[] = [];
+	const innerSummaryParts: string[] = [];
+	const cleanThought = params.thoughtText ? sanitizeDetailsContent(params.thoughtText) : "";
+	if (cleanThought) {
+		innerSections.push(`**Thinking**\n\n${cleanThought}`);
+		innerSummaryParts.push("Thinking");
+	}
 	const cleanTools = params.toolsMarkdown ? neutralizeNestedDetailsTags(params.toolsMarkdown) : "";
 	if (cleanTools) {
-		detailSections.push(cleanTools);
-		summaryParts.push("Tools");
+		innerSections.push(cleanTools);
+		innerSummaryParts.push("Tools");
+	}
+	if (innerSections.length > 0) {
+		const innerSummary = innerSummaryParts.join(" · ");
+		detailSections.push(
+			`<details><summary>${innerSummary}</summary>\n\n${innerSections.join("\n\n")}\n\n</details>`,
+		);
+		summaryParts.push(...innerSummaryParts);
 	}
 
 	const cleanFooter = params.footer ? stripTgThinkingTags(params.footer).trim() : "";
