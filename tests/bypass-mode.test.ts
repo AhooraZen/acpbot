@@ -17,10 +17,15 @@ describe("Bypass (No Ask) mode & permission auto-delete", () => {
 			},
 		} as unknown as AcpClient;
 
+		const editedMessages: unknown[] = [];
 		const api = {
 			raw: {
 				sendRichMessage: async (p: unknown) => {
 					sentMessages.push(p);
+					return { message_id: 777 };
+				},
+				editMessageText: async (p: unknown) => {
+					editedMessages.push(p);
 					return { message_id: 777 };
 				},
 			},
@@ -30,7 +35,7 @@ describe("Bypass (No Ask) mode & permission auto-delete", () => {
 			},
 		} as unknown as Api;
 
-		const broker = new PermissionBroker(acp, api, new Set([42]));
+		const broker = new PermissionBroker(acp, api, new Set([42]), 25);
 		broker.bindSession("sess-1", { chatId: 42, userId: 42, autoApprove: true });
 
 		const req: AcpPermissionRequest = {
@@ -72,8 +77,21 @@ describe("Bypass (No Ask) mode & permission auto-delete", () => {
 		const handled = await broker.handleCallback(cbCtx);
 		expect(handled).toBe(true);
 		expect(responses[1]).toEqual({ rpcId: 2, outcome: { outcome: "selected", optionId: "once" } });
-		expect(deletedMessages).toEqual([{ chatId: 42, messageId: 777 }]);
+		expect(editedMessages.length).toBeGreaterThanOrEqual(1);
+		expect(deletedMessages).toEqual([]);
 		expect(toasts[0]).toContain("Allow once");
+		await Bun.sleep(60);
+		expect(deletedMessages).toEqual([{ chatId: 42, messageId: 777 }]);
+
+		// cancelForSession also edits then deletes after delay
+		await broker.handleRequest({ ...req, rpcId: 3 });
+		broker.cancelForSession("sess-1");
+		expect(deletedMessages.length).toBe(1);
+		await Bun.sleep(60);
+		expect(deletedMessages).toEqual([
+			{ chatId: 42, messageId: 777 },
+			{ chatId: 42, messageId: 777 },
+		]);
 	});
 
 	test("applyPersistedSettings never sends virtual bypass mode directly to acp.setMode", async () => {
