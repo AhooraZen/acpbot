@@ -9,7 +9,7 @@ export interface ExtractedQuote {
 }
 
 const MAX_QUOTE_DEPTH = 32;
-const MAX_REPLY_SNIPPET_CHARS = 1500;
+const MAX_REPLY_SNIPPET_CHARS = 32_768;
 
 interface NativeQuoteWire extends Partial<ParsedTelegramQuote> {
 	readonly formattedText?: string;
