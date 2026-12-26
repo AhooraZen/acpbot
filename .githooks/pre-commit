@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Auto-bump patch version in package.json on each commit unless already bumped
+if [ "${SKIP_VERSION_BUMP:-0}" = "1" ]; then
+  exit 0
+fi
+
+# Skip if package.json version line is already modified in staged diff
+if git diff --cached -- package.json | grep -qE '^\+[[:space:]]*"version"[[:space:]]*:'; then
+  exit 0
+fi
+
+if command -v bun >/dev/null 2>&1; then
+  bun run scripts/bump-version.ts patch >/dev/null
+  git add package.json
+fi

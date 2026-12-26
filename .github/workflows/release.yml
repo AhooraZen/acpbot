@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v1.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Download & verify bot_core binaries from bot-core-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release-assets
+          if gh release view bot-core-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download bot-core-latest \
+              --repo "$GITHUB_REPOSITORY" \
+              --dir release-assets \
+              --pattern "libbot_core-*" \
+              --pattern "bot_core-*" \
+              --pattern "SHA256SUMS"
+            if [ -f release-assets/SHA256SUMS ]; then
+              (cd release-assets && sha256sum -c SHA256SUMS)
+            fi
+          else
+            echo "::warning::bot-core-latest release not found; publishing without native binaries"
+          fi
+          ls -lh release-assets
+
+      - name: Extract changelog notes
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          awk -v v="$VER" '
+            $0 ~ "^## \\[" v "\\]" { flag=1; next }
+            flag && $0 ~ "^## \\[" { exit }
+            flag { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Release v${VER}" > release-notes.md
+          fi
+          cat release-notes.md
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "acpbot $TAG" \
+              --notes-file release-notes.md \
+              --latest
+            if [ -n "$(ls -A release-assets 2>/dev/null)" ]; then
+              gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+            fi
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "acpbot $TAG" \
+              --notes-file release-notes.md \
+              --latest
+          fi

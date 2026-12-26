@@ -8,6 +8,19 @@ UNIT="acpbot.service"
 
 mkdir -p "$DIR/data"
 
+# Ensure user-local toolchains (agy, bun, cargo) are always on PATH even under systemd-run/cron
+ensure_path() {
+  local extra
+  for extra in "$HOME/.local/bin" "$HOME/.bun/bin" "$HOME/.cargo/bin" "/usr/local/bin"; do
+    case ":$PATH:" in
+      *":$extra:"*) ;;
+      *) [ -d "$extra" ] && PATH="$extra:$PATH" ;;
+    esac
+  done
+  export PATH
+}
+ensure_path
+
 has_systemd_user() {
   command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1
 }
