@@ -26,3 +26,9 @@ Mirror shared fixes, formatting/UI updates, scripts, and version/release tooling
 - `bunx tsc --noEmit`
 - `bun test`
 - `bash -n acpbot.sh install.sh update.sh` (when scripts change)
+- `bun run scripts/check-parity.ts` (when shared modules change)
+
+## Release, Changelog & Lockfile Discipline
+- **Always update `CHANGELOG.md`** with concise notes under the new version whenever committing user-facing features or fixes.
+- **Always sync `bun.lock`** (`bun install`) whenever `package.json` dependencies or devDependencies change (CI runs `bun install --frozen-lockfile`).
+- **Always check CI** (`gh run list --limit 3`) after pushing to verify `.github/workflows/ci.yml` passes green.

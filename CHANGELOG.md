@@ -3,6 +3,22 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.5] - 2026-12-26
+
+### Fixed
+- **CI lockfile sync**: updated `bun.lock` to match `@types/bun@^1.5.0` so `bun install --frozen-lockfile` passes in GitHub Actions.
+- **Audit wave (`f74036a`)**: async permission rejection handling + guarded `respondPermission`, bounded caches (`sessionCache`, `sessionPageCache`, `undoPromptCache`, `modelOptionCache`, `QuestionBroker` scopes), active-turn guard + atomic transcript rewrite on `/undo`, `gen_metadata` pagination past `LIMIT 40` + `contextUsageCache` step/checkpoint validation, `15s` timeout on post-compact probe + accurate fallback wording, `findEffortOption()` / `!effortOpt` guard matching `codexbot`, `threadId`-scoped forum turns, `QuestionBroker` `chat.id` check, proxy credential redaction + MCP `timingSafeEqual`/`Host`/`Origin`/`args.blocks` redaction, `fetchPublicUrl` `redirect: "manual"`, `os.homedir()` defaults, `umask 077`, fail-closed `SHA256SUMS` verification, pinned `actions/checkout` SHA, `.github/workflows/ci.yml`, and `scripts/check-parity.ts`.
+
+## [1.3.3] - 2026-12-26
+
+### Fixed
+- **`native-core.ts` resolution (`f07e0a9`)**: resolve `libbot_core` from `REPO_ROOT` (`import.meta.dir`) before `process.cwd()`, order library names by platform, remove hardcoded sibling path fallback, and log `dlopen` failures.
+
+## [1.3.1] - 2026-12-26
+
+### Fixed
+- **PowerShell cross-platform fixes (`d09f4a0`)**: use `[System.IO.Path]::GetTempPath()` and `[RuntimeInformation]::OSArchitecture -eq X64` in `install.ps1` and `update.ps1` (verified in `pwsh 7.4.6`).
+
 ## [1.3.0] - 2026-12-26
 
 ### Added
