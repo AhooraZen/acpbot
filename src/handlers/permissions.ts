@@ -26,10 +26,6 @@ interface PendingPermission {
 
 const PERMISSION_TTL_MS = 5 * 60_000;
 
-function sanitizeFooterText(text: string): string {
-	return text.replace(/[<>]/g, "").replace(/[\r\n]+/g, " ").trim();
-}
-
 function isDenyOption(opt: AcpPermissionOption): boolean {
 	const kind = (opt.kind ?? opt.optionId).toLowerCase();
 	return kind.includes("reject") || kind.includes("deny") || kind.includes("cancel");
@@ -81,6 +77,8 @@ export class PermissionBroker {
 	private readonly api: Api;
 	private readonly allowedUserIds: ReadonlySet<number>;
 	private readonly sessionTargets = new Map<string, SessionTarget>();
+	private readonly autoApproveSessions = new Set<string>();
+	private readonly sessionEpoch = new Map<string, number>();
 	private readonly pending = new Map<string, PendingPermission>();
 
 	constructor(acp: AcpClient, api: Api, allowedUserIds: ReadonlySet<number>) {
@@ -91,17 +89,23 @@ export class PermissionBroker {
 
 	bindSession(sessionId: string, target: SessionTarget): void {
 		this.sessionTargets.set(sessionId, target);
+		if (target.autoApprove !== undefined) {
+			this.setAutoApprove(sessionId, target.autoApprove);
+		}
 	}
 
 	setAutoApprove(sessionId: string, enabled: boolean): void {
-		const existing = this.sessionTargets.get(sessionId);
-		if (existing) {
-			this.sessionTargets.set(sessionId, { ...existing, autoApprove: enabled });
+		if (enabled) {
+			this.autoApproveSessions.add(sessionId);
+		} else {
+			this.autoApproveSessions.delete(sessionId);
 		}
 	}
 
 	unbindSession(sessionId: string): void {
+		this.sessionEpoch.set(sessionId, (this.sessionEpoch.get(sessionId) ?? 0) + 1);
 		this.sessionTargets.delete(sessionId);
+		this.autoApproveSessions.delete(sessionId);
 	}
 
 	async handleRequest(req: AcpPermissionRequest): Promise<void> {
@@ -114,7 +118,7 @@ export class PermissionBroker {
 			this.acp.respondPermission(req.rpcId, { outcome: "cancelled" });
 			return;
 		}
-		if (target.autoApprove) {
+		if (this.autoApproveSessions.has(req.sessionId)) {
 			const chosen = pickAutoApproveOption(req.options);
 			if (chosen) {
 				this.acp.respondPermission(req.rpcId, {
@@ -190,6 +194,7 @@ export class PermissionBroker {
 			rows.join("\n"),
 		].join("\n");
 
+		const epoch = this.sessionEpoch.get(req.sessionId) ?? 0;
 		let sentMsgId: number | undefined;
 		try {
 			const sent = await sendRichMessage(this.api, target.chatId, promptMarkdown, {
@@ -200,6 +205,17 @@ export class PermissionBroker {
 		} catch (err) {
 			console.error("[permissions] failed to send permission prompt:", err);
 			this.acp.respondPermission(req.rpcId, { outcome: "cancelled" });
+			return;
+		}
+
+		if (
+			(this.sessionEpoch.get(req.sessionId) ?? 0) !== epoch ||
+			!this.sessionTargets.has(req.sessionId)
+		) {
+			this.acp.respondPermission(req.rpcId, { outcome: "cancelled" });
+			if (sentMsgId) {
+				void this.api.deleteMessage(target.chatId, sentMsgId).catch(() => {});
+			}
 			return;
 		}
 
@@ -273,6 +289,7 @@ export class PermissionBroker {
 	}
 
 	cancelForSession(sessionId: string): void {
+		this.sessionEpoch.set(sessionId, (this.sessionEpoch.get(sessionId) ?? 0) + 1);
 		for (const [token, entry] of this.pending.entries()) {
 			if (entry.req.sessionId !== sessionId) continue;
 			clearTimeout(entry.timer);

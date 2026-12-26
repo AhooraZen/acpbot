@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Resolve release tag
         id: meta
@@ -45,6 +45,9 @@ jobs:
               --pattern "SHA256SUMS"
             if [ -f release-assets/SHA256SUMS ]; then
               (cd release-assets && sha256sum -c SHA256SUMS)
+            elif [ -n "$(find release-assets -maxdepth 1 -type f \( -name 'libbot_core-*' -o -name 'bot_core-*' \))" ]; then
+              echo "::error::Downloaded bot_core binaries without SHA256SUMS"
+              exit 1
             fi
           else
             echo "::warning::bot-core-latest release not found; publishing without native binaries"

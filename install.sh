@@ -177,13 +177,20 @@ if [ "$DO_CORE" -eq 1 ]; then
   TMP_CORE="$(mktemp)"
   TMP_SUMS="$(mktemp)"
   if curl -fsSL "$CORE_RELEASE_URL/$CORE_ASSET" -o "$TMP_CORE"; then
-    SUM_OK=1
-    if curl -fsSL "$CORE_RELEASE_URL/SHA256SUMS" -o "$TMP_SUMS" 2>/dev/null && command -v sha256sum >/dev/null 2>&1; then
+    SUM_OK=0
+    if ! command -v sha256sum >/dev/null 2>&1; then
+      echo "  $ERR sha256sum not found — refusing unverified $CORE_ASSET"
+    elif ! curl -fsSL "$CORE_RELEASE_URL/SHA256SUMS" -o "$TMP_SUMS" 2>/dev/null; then
+      echo "  $ERR Could not download SHA256SUMS — refusing unverified $CORE_ASSET"
+    else
       EXPECTED="$(grep -E "  ${CORE_ASSET}\$" "$TMP_SUMS" | awk '{print $1}' | head -n 1 || true)"
       ACTUAL="$(sha256sum "$TMP_CORE" | awk '{print $1}')"
-      if [ -n "$EXPECTED" ] && [ "$EXPECTED" != "$ACTUAL" ]; then
-        SUM_OK=0
+      if [ -z "$EXPECTED" ]; then
+        echo "  $ERR Missing SHA-256 entry for $CORE_ASSET — skipping"
+      elif [ "$EXPECTED" != "$ACTUAL" ]; then
         echo "  $ERR SHA-256 mismatch for $CORE_ASSET — skipping"
+      else
+        SUM_OK=1
       fi
     fi
     if [ "$SUM_OK" -eq 1 ]; then

@@ -6,6 +6,7 @@ PID_FILE="$DIR/data/acpbot.pid"
 LOG_FILE="$DIR/acpbot.log"
 UNIT="acpbot.service"
 
+umask 077
 mkdir -p "$DIR/data"
 
 # Ensure user-local toolchains (agy, bun, cargo) are always on PATH even under systemd-run/cron

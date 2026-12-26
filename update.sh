@@ -228,13 +228,20 @@ if [ "$DO_CORE" -eq 1 ]; then
   done
 
   if [ -n "$DOWNLOADED_FROM" ]; then
-    SUM_OK=1
-    if curl -fsSL "$DOWNLOADED_FROM/SHA256SUMS" -o "$TMP_SUMS" 2>/dev/null && command -v sha256sum >/dev/null 2>&1; then
+    SUM_OK=0
+    if ! command -v sha256sum >/dev/null 2>&1; then
+      echo "  $ERR sha256sum not found — keeping existing binary"
+    elif ! curl -fsSL "$DOWNLOADED_FROM/SHA256SUMS" -o "$TMP_SUMS" 2>/dev/null; then
+      echo "  $ERR Could not download SHA256SUMS — keeping existing binary"
+    else
       EXPECTED="$(grep -E "  ${CORE_ASSET}\$" "$TMP_SUMS" | awk '{print $1}' | head -n 1 || true)"
       ACTUAL="$(sha256sum "$TMP_CORE" | awk '{print $1}')"
-      if [ -n "$EXPECTED" ] && [ "$EXPECTED" != "$ACTUAL" ]; then
-        SUM_OK=0
+      if [ -z "$EXPECTED" ]; then
+        echo "  $ERR Missing SHA-256 entry for $CORE_ASSET — keeping existing binary"
+      elif [ "$EXPECTED" != "$ACTUAL" ]; then
         echo "  $ERR SHA-256 mismatch for $CORE_ASSET — keeping existing binary"
+      else
+        SUM_OK=1
       fi
     fi
     if [ "$SUM_OK" -eq 1 ]; then

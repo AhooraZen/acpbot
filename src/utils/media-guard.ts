@@ -1,6 +1,7 @@
 import { realpathSync, statSync } from "node:fs";
 import { isIP } from "node:net";
-import { isAbsolute, resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve, sep } from "node:path";
 
 export interface LocalMediaScope {
 	readonly allowedRoots?: readonly string[];
@@ -9,7 +10,7 @@ export interface LocalMediaScope {
 }
 
 const DEFAULT_ALLOWED_ROOTS: readonly string[] = [
-	"/home/ahoura/.gemini/antigravity-cli/brain",
+	join(homedir(), ".gemini/antigravity-cli/brain"),
 	"/tmp",
 ];
 
@@ -116,9 +117,10 @@ export async function fetchPublicUrl(
 	if (isPrivateOrLoopbackHost(parsed.hostname)) {
 		throw new Error(`Blocked private/loopback host: ${parsed.hostname}`);
 	}
-	const { timeoutMs = 5000, signal, ...rest } = init ?? {};
+	const { timeoutMs = 5000, signal, redirect = "manual", ...rest } = init ?? {};
 	return fetch(url, {
 		...rest,
+		redirect,
 		signal: signal ?? AbortSignal.timeout(timeoutMs),
 	});
 }

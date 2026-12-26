@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { Server } from "bun";
 import { type Api, InputFile } from "grammy";
 import { z } from "zod";
@@ -108,6 +108,42 @@ const ToolCallParamsSchema = z.object({
 	name: z.string(),
 	arguments: z.unknown().optional(),
 });
+
+function isLoopbackHostHeader(hostHeader: string | null): boolean {
+	if (!hostHeader) return true;
+	const host = hostHeader.trim().toLowerCase();
+	if (!host) return true;
+	// Strip optional :port for IPv4/hostname and [::1]:port for IPv6
+	if (host.startsWith("[")) {
+		const endBracket = host.indexOf("]");
+		if (endBracket === -1) return false;
+		const ipv6 = host.slice(1, endBracket);
+		return ipv6 === "::1";
+	}
+	const hostname = host.includes(":") ? host.slice(0, host.indexOf(":")) : host;
+	return hostname === "127.0.0.1" || hostname === "localhost";
+}
+
+function tokensEqualConstantTime(provided: string, expected: string): boolean {
+	const a = Buffer.from(provided, "utf8");
+	const b = Buffer.from(expected, "utf8");
+	if (a.length !== b.length) return false;
+	return timingSafeEqual(a, b);
+}
+
+function redactStringsDeep(value: unknown, depth = 0): unknown {
+	if (depth > 16) return value;
+	if (typeof value === "string") return redactSensitiveSecrets(value);
+	if (Array.isArray(value)) return value.map((item) => redactStringsDeep(item, depth + 1));
+	if (value && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+			out[k] = redactStringsDeep(v, depth + 1);
+		}
+		return out;
+	}
+	return value;
+}
 
 function hasThinkingBlock(blocks: readonly Record<string, unknown>[], depth = 0): boolean {
 	if (depth > 16) return false;
@@ -421,11 +457,25 @@ export class TelegramMcpBridge {
 		if (req.method !== "POST") {
 			return new Response("Not Found", { status: 404 });
 		}
-		const prefix = `/mcp/${this.secret}/`;
-		if (!url.pathname.startsWith(prefix)) {
+		if (req.headers.get("origin")) {
 			return new Response("Forbidden", { status: 403 });
 		}
-		const rawKey = url.pathname.slice(prefix.length);
+		if (!isLoopbackHostHeader(req.headers.get("host"))) {
+			return new Response("Forbidden", { status: 403 });
+		}
+		if (!url.pathname.startsWith("/mcp/")) {
+			return new Response("Forbidden", { status: 403 });
+		}
+		const rest = url.pathname.slice("/mcp/".length);
+		const slashIdx = rest.indexOf("/");
+		if (slashIdx <= 0) {
+			return new Response("Forbidden", { status: 403 });
+		}
+		const providedToken = rest.slice(0, slashIdx);
+		if (!tokensEqualConstantTime(providedToken, this.secret)) {
+			return new Response("Forbidden", { status: 403 });
+		}
+		const rawKey = rest.slice(slashIdx + 1);
 		let chatKey: string;
 		try {
 			chatKey = decodeURIComponent(rawKey);
@@ -614,8 +664,11 @@ export class TelegramMcpBridge {
 							},
 						)
 					: undefined;
+				const sanitizedBlocks = args.blocks
+					? (redactStringsDeep(args.blocks) as Record<string, unknown>[])
+					: undefined;
 				const richPayload: Record<string, unknown> = {
-					...(normalizedHtml ? { html: normalizedHtml } : { blocks: args.blocks }),
+					...(normalizedHtml ? { html: normalizedHtml } : { blocks: sanitizedBlocks }),
 					...(args.is_rtl ? { is_rtl: true } : {}),
 					...(args.skip_entity_detection ? { skip_entity_detection: true } : {}),
 					...(resolvedMedia.length > 0 ? { media: resolvedMedia } : {}),

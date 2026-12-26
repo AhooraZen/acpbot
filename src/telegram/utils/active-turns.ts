@@ -47,7 +47,10 @@ const lastAbortReasons = new Map<string, AbortReason>();
 const abortedTurnArtifacts = new Map<string, AbortedTurnArtifacts>();
 const chatAbortEpochs = new Map<string, ChatAbortEpochRecord | number>();
 
-function getTurnKey(chatId: number, userId?: number): string {
+function getTurnKey(chatId: number, userId?: number, threadId?: number): string {
+	if (chatId < 0 && threadId !== undefined) {
+		return userId !== undefined ? `${chatId}:t${threadId}:${userId}` : `${chatId}:t${threadId}`;
+	}
 	if (chatId < 0 && userId !== undefined) {
 		return `${chatId}:${userId}`;
 	}
@@ -164,8 +167,9 @@ export function registerActiveTurn(
 	ac: AbortController,
 	typingTimer?: TurnTimerHandle,
 	userId?: number,
+	threadId?: number,
 ): TurnToken {
-	const key = getTurnKey(chatId, userId);
+	const key = getTurnKey(chatId, userId, threadId);
 	const existing = activeTurns.get(key);
 	if (existing) {
 		abortTurnEntry(key, existing, "superseded");
@@ -177,6 +181,7 @@ export function registerActiveTurn(
 		startedAt: Date.now(),
 		token,
 		userId,
+		threadId,
 		sentMessageIds: new Set<number>(),
 	});
 	return token;
@@ -187,8 +192,13 @@ export function registerActiveTurn(
  * If token is provided, only removes if the currently registered turn matches the token.
  * Returns true if turn was removed, false if not found or token mismatched.
  */
-export function unregisterActiveTurn(chatId: number, token?: TurnToken, userId?: number): boolean {
-	const key = getTurnKey(chatId, userId);
+export function unregisterActiveTurn(
+	chatId: number,
+	token?: TurnToken,
+	userId?: number,
+	threadId?: number,
+): boolean {
+	const key = getTurnKey(chatId, userId, threadId);
 	const turn = activeTurns.get(key);
 	if (turn && (token === undefined || turn.token === token)) {
 		stopTurnTimer(turn.typingTimer);
@@ -232,12 +242,18 @@ export function abortActiveTurn(
 	chatId: number,
 	reason: AbortReason = "stop",
 	userId?: number,
+	threadId?: number,
 ): boolean {
 	const chatKeyStr = String(chatId);
-	if (userId !== undefined) {
-		const key = getTurnKey(chatId, userId);
+	if (userId !== undefined || threadId !== undefined) {
+		const key = getTurnKey(chatId, userId, threadId);
 		let turn = activeTurns.get(key);
 		let targetKey = key;
+		if (!turn && threadId !== undefined && userId !== undefined) {
+			const userKey = getTurnKey(chatId, userId);
+			turn = activeTurns.get(userKey);
+			targetKey = userKey;
+		}
 		if (!turn && key !== chatKeyStr) {
 			turn = activeTurns.get(chatKeyStr);
 			targetKey = chatKeyStr;
@@ -499,12 +515,20 @@ export async function cleanupTurnArtifacts(
 /**
  * Retrieve the active turn object for a chat if present.
  */
-export function getActiveTurn(chatId: number, userId?: number): ActiveTurn | undefined {
+export function getActiveTurn(
+	chatId: number,
+	userId?: number,
+	threadId?: number,
+): ActiveTurn | undefined {
 	const chatKeyStr = String(chatId);
-	if (userId !== undefined) {
-		const key = getTurnKey(chatId, userId);
+	if (userId !== undefined || threadId !== undefined) {
+		const key = getTurnKey(chatId, userId, threadId);
 		const specific = activeTurns.get(key);
 		if (specific) return specific;
+		if (threadId !== undefined && userId !== undefined) {
+			const userSpecific = activeTurns.get(getTurnKey(chatId, userId));
+			if (userSpecific) return userSpecific;
+		}
 		return key !== chatKeyStr ? activeTurns.get(chatKeyStr) : undefined;
 	}
 	const defaultTurn = activeTurns.get(chatKeyStr);
@@ -521,11 +545,14 @@ export function getActiveTurn(chatId: number, userId?: number): ActiveTurn | und
 /**
  * Check if a chat currently has an active turn.
  */
-export function hasActiveTurn(chatId: number, userId?: number): boolean {
+export function hasActiveTurn(chatId: number, userId?: number, threadId?: number): boolean {
 	const chatKeyStr = String(chatId);
-	if (userId !== undefined) {
-		const key = getTurnKey(chatId, userId);
+	if (userId !== undefined || threadId !== undefined) {
+		const key = getTurnKey(chatId, userId, threadId);
 		if (activeTurns.has(key)) return true;
+		if (threadId !== undefined && userId !== undefined && activeTurns.has(getTurnKey(chatId, userId))) {
+			return true;
+		}
 		return key !== chatKeyStr ? activeTurns.has(chatKeyStr) : false;
 	}
 	if (activeTurns.has(chatKeyStr)) return true;

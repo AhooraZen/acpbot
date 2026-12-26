@@ -1,12 +1,18 @@
 import { statSync } from "node:fs";
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { z } from "zod";
+
+function getDefaultProjectsCwd(): string {
+	const candidate = join(homedir(), "Projects");
+	return statSync(candidate, { throwIfNoEntry: false })?.isDirectory() ? candidate : homedir();
+}
 
 const RawEnvSchema = z.object({
 	TELEGRAM_BOT_TOKEN: z.string().trim().min(1, "TELEGRAM_BOT_TOKEN is required"),
 	ALLOWED_USER_IDS: z.string().trim().min(1, "ALLOWED_USER_IDS is required (comma-separated user IDs)"),
 	TELEGRAM_API_ROOT: z.string().trim().default("https://api.telegram.org"),
-	DEFAULT_CWD: z.string().trim().default("/home/ahoura/Projects"),
+	DEFAULT_CWD: z.string().trim().optional(),
 	AGY_BIN: z.string().trim().default("agy"),
 	ACP_SKIP_PERMISSIONS: z.string().trim().default("false"),
 	ACP_SANDBOX: z.string().trim().default("false"),
@@ -54,7 +60,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 	const apiRoot = (parsed.TELEGRAM_API_ROOT || "https://api.telegram.org").replace(/\/+$/, "");
 	new URL(apiRoot);
 
-	const defaultCwd = resolve(parsed.DEFAULT_CWD || "/home/ahoura/Projects");
+	const defaultCwd = resolve(parsed.DEFAULT_CWD || getDefaultProjectsCwd());
 	if (!statSync(defaultCwd, { throwIfNoEntry: false })?.isDirectory()) {
 		throw new Error(`DEFAULT_CWD is not an existing directory: ${defaultCwd}`);
 	}

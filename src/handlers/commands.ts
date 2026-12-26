@@ -21,6 +21,7 @@ import { renderProgressBar } from "../telegram/utils/formatter/persian";
 import { escapeHtml } from "../telegram/utils/formatter/sanitizer";
 import { sendRichMessage } from "../telegram/utils/rich-dispatch";
 import { expandHome, sendLocalFileToTelegram } from "../telegram/utils/send-file";
+import { setBounded } from "../utils/bounded-cache";
 import { cleanErrorMessage } from "../utils/secret-redactor";
 import { BYPASS_MODE_ID } from "./permissions";
 import {
@@ -104,10 +105,27 @@ interface UndoCacheEntry {
 	readonly prompts: readonly SessionPromptEntry[];
 	readonly cachedAt: number;
 }
+const MAX_SESSION_PAGE_CACHE = 200;
+const MAX_UNDO_PROMPT_CACHE = 100;
+const MAX_MODEL_OPTION_CACHE = 200;
 const sessionPageCache = new Map<string, SessionPageCacheEntry>();
 const undoPromptCache = new Map<string, UndoCacheEntry>();
 const modelOptionCache = new Map<string, readonly string[]>();
 let sessionCacheEpoch = 0;
+
+function redactProxyUrl(raw: string): string {
+	try {
+		const u = new URL(raw);
+		if (u.username || u.password) {
+			u.username = "";
+			u.password = "";
+			return u.toString();
+		}
+		return raw;
+	} catch {
+		return raw.replace(/\/\/[^/@\s]+@/, "//");
+	}
+}
 
 function getThreadId(ctx: Context): number | undefined {
 	return normalizeThreadId(ctx.message) ?? normalizeThreadId(ctx.callbackQuery?.message);
@@ -383,7 +401,9 @@ function getEffortOptions(
 	cache: ReturnType<BotDeps["acp"]["getSessionCache"]>,
 ): Array<{ value: string; name: string }> {
 	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
-	return effortOpt ? effortOpt.options : [...DEFAULT_EFFORT_OPTIONS];
+	if (effortOpt) return effortOpt.options;
+	if (cache?.configOptions && cache.configOptions.length > 0) return [];
+	return [...DEFAULT_EFFORT_OPTIONS];
 }
 
 function resolveCurrentModelInfo(
@@ -453,9 +473,11 @@ async function buildModelView(
 		session.record.modelId,
 	);
 
-	modelOptionCache.set(
+	setBounded(
+		modelOptionCache,
 		key,
 		options.map((o) => o.value),
+		MAX_MODEL_OPTION_CACHE,
 	);
 
 	const effortOpt = cache?.configOptions.find((o) => o.id === "thought_level");
@@ -519,9 +541,11 @@ async function buildModelQueryView(
 	const session = await ensureChatSession(deps, chatId, threadId);
 	const cache = deps.acp.getSessionCache(session.sessionId);
 	const options = getModelOptions(cache);
-	modelOptionCache.set(
+	setBounded(
+		modelOptionCache,
 		key,
 		options.map((o) => o.value),
+		MAX_MODEL_OPTION_CACHE,
 	);
 
 	const q = query.trim().toLowerCase();
@@ -938,7 +962,7 @@ async function buildEnvView(deps: BotDeps, chatId: number, threadId?: number, fo
 		["Workspace", `\`${escapeCell(rec.cwd)}\``],
 		["Permissions", deps.config.acpSkipPermissions ? "skip-permissions" : "interactive"],
 		["Sandbox", deps.config.acpSandbox ? "✓ enabled" : "✗ disabled"],
-		["Proxy", deps.config.acpProxyUrl ? `\`${escapeCell(deps.config.acpProxyUrl)}\`` : "direct"],
+		["Proxy", deps.config.acpProxyUrl ? `\`${escapeCell(redactProxyUrl(deps.config.acpProxyUrl))}\`` : "direct"],
 	];
 	const runtimeTable = [
 		"| Setting | Value |",
@@ -1064,7 +1088,12 @@ async function getUndoPrompts(
 		return existing.prompts;
 	}
 	const prompts = readSessionPrompts(sessionId);
-	undoPromptCache.set(key, { sessionId, prompts, cachedAt: Date.now() });
+	setBounded(
+		undoPromptCache,
+		key,
+		{ sessionId, prompts, cachedAt: Date.now() },
+		MAX_UNDO_PROMPT_CACHE,
+	);
 	return prompts;
 }
 
@@ -1227,7 +1256,12 @@ async function buildSessionsView(
 				)
 			: allSessions;
 		epoch = ++sessionCacheEpoch;
-		sessionPageCache.set(key, { sessions, filterQuery, epoch, cachedAt: Date.now() });
+		setBounded(
+			sessionPageCache,
+			key,
+			{ sessions, filterQuery, epoch, cachedAt: Date.now() },
+			MAX_SESSION_PAGE_CACHE,
+		);
 	}
 
 	const totalPages = Math.max(1, Math.ceil(sessions.length / SESSIONS_PER_PAGE));
@@ -1323,21 +1357,39 @@ async function probeAndRewindContextUsage(params: {
 
 	let probeUsage: { used: number; size: number } | undefined;
 	let cancelled = false;
+	const abortController = new AbortController();
+	const cancelProbe = () => {
+		if (!cancelled) {
+			cancelled = true;
+			deps.acp.cancel(sessionId);
+		}
+		if (!abortController.signal.aborted) {
+			abortController.abort();
+		}
+	};
+	const timeoutId = setTimeout(cancelProbe, 15_000);
 	const unsub = deps.acp.onSessionUpdate(sessionId, (update) => {
 		if (update.sessionUpdate === "usage_update" && update.used > 0) {
 			probeUsage = { used: update.used, size: update.size };
-			if (!cancelled) {
-				cancelled = true;
-				deps.acp.cancel(sessionId);
-			}
+			cancelProbe();
 		}
 	});
 
 	try {
-		await deps.acp.prompt(sessionId, [{ type: "text", text: "." }]);
+		await Promise.race([
+			deps.acp.prompt(sessionId, [{ type: "text", text: "." }]),
+			new Promise<never>((_, reject) => {
+				abortController.signal.addEventListener(
+					"abort",
+					() => reject(new Error("Context probe cancelled or timed out")),
+					{ once: true },
+				);
+			}),
+		]);
 	} catch {
-		// Expected if cancel interrupts the probe stream after usage_update arrived.
+		// Expected if cancel or timeout interrupts the probe stream.
 	} finally {
+		clearTimeout(timeoutId);
 		unsub();
 	}
 
@@ -1352,7 +1404,13 @@ async function probeAndRewindContextUsage(params: {
 	if (probeCutStep > 0) {
 		await deps.acp.closeSession(sessionId).catch(() => {});
 		const truncated = truncateSessionToStep(sessionId, probeCutStep);
-		if (truncated.ok) wipedSteps = truncated.deletedSteps;
+		if (truncated.ok) {
+			wipedSteps = truncated.deletedSteps;
+		} else {
+			console.warn(
+				`[context-probe] failed to rewind ${sessionId.slice(0, 8)} to step ${probeCutStep}: ${truncated.error ?? "unknown"}`,
+			);
+		}
 		await resumeChatSession({
 			deps,
 			chatId,
@@ -1573,8 +1631,8 @@ export async function handleSteerCommand(ctx: Context, deps: BotDeps): Promise<v
 	const threadId = getThreadId(ctx);
 	const userId = ctx.from?.id;
 	const key = chatKey(chatId, threadId);
-	const active = getActiveTurn(chatId, userId);
-	const aborted = abortActiveTurn(chatId, "user_steer", userId);
+	const active = getActiveTurn(chatId, userId, threadId);
+	const aborted = abortActiveTurn(chatId, "user_steer", userId, threadId);
 	if (aborted || active) {
 		const rec = deps.store.getChatSession(key);
 		if (rec?.sessionId) {
@@ -1599,8 +1657,8 @@ export async function handleStopCommand(ctx: Context, deps: BotDeps): Promise<vo
 	const key = chatKey(chatId, threadId);
 	const rec = deps.store.getChatSession(key);
 
-	const active = getActiveTurn(chatId, userId);
-	const aborted = abortActiveTurn(chatId, "user_stop", userId);
+	const active = getActiveTurn(chatId, userId, threadId);
+	const aborted = abortActiveTurn(chatId, "user_stop", userId, threadId);
 	if (rec?.sessionId) {
 		deps.acp.cancel(rec.sessionId);
 		deps.permissions.cancelForSession(rec.sessionId);
@@ -1796,6 +1854,12 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 			rows.push(`| **Probe** | exact · auto-rewound \`${probeWipedSteps}\` steps |`);
 		}
 		takeawayAside = `<aside>✓ Freed **${formatTokenCount(saved)}** tokens — context now at ${afterCtx.pctText}.</aside>`;
+	} else if (beforeCtx && (probeWipedSteps > 0 || (afterCtx && !dbAfter?.compactedAfterLastGen))) {
+		rows.push(`| **After** | ${afterCtx!.ratioText} (${afterCtx!.pctText}) |`);
+		if (probeWipedSteps > 0) {
+			rows.push(`| **Probe** | exact · auto-rewound \`${probeWipedSteps}\` steps |`);
+		}
+		takeawayAside = `<aside>ℹ︎ Context at ${afterCtx!.pctText} (${afterCtx!.ratioText}) — no further reduction.</aside>`;
 	} else if (beforeCtx) {
 		rows.push("| **After** | _checkpoint written (next call measures exact)_ |");
 		takeawayAside =
@@ -2377,6 +2441,15 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				return;
 			}
 			if (data.startsWith("undo:confirm:")) {
+				if (getActiveTurn(chatId, ctx.from?.id)) {
+					await ctx
+						.answerCallbackQuery({
+							text: "Wait for the active turn to finish or send /stop first",
+							show_alert: true,
+						})
+						.catch(() => {});
+					return;
+				}
 				const globalIdx = Number.parseInt(data.slice("undo:confirm:".length), 10);
 				const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
 				const oldSid = rec.sessionId;
@@ -2396,24 +2469,39 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 
 				let activeSid = oldSid;
 				let rewoundInPlace = false;
+				let resumeError: string | undefined;
 				let rewoundCtxLine = "";
 				if (truncated.ok && truncated.remainingSteps > 0) {
-					await resumeChatSession({
-						deps,
-						chatId,
-						threadId,
-						sessionId: oldSid,
-						cwd: rec.cwd,
-						title: rec.title,
-					});
-					rewoundInPlace = true;
-					const measured = measureSessionContextUsage(oldSid);
-					if (measured && !measured.compactedAfterLastGen) {
-						deps.acp.setCachedUsage(oldSid, { used: measured.used, size: measured.size });
-						const ctxSum = resolveContextUsage({ used: measured.used, size: measured.size });
-						rewoundCtxLine = `| **Context** | \`${ctxSum.ratioText}\` (${ctxSum.pctText}) |`;
-					} else {
-						deps.acp.setCachedUsage(oldSid, undefined);
+					try {
+						await resumeChatSession({
+							deps,
+							chatId,
+							threadId,
+							sessionId: oldSid,
+							cwd: rec.cwd,
+							title: rec.title,
+						});
+						rewoundInPlace = true;
+					} catch (err) {
+						resumeError = cleanErrorMessage(err);
+						const fresh = await startFreshChatSession({
+							deps,
+							chatId,
+							threadId,
+							cwd: rec.cwd,
+							additionalDirs: rec.additionalDirs,
+						});
+						activeSid = fresh.sessionId;
+					}
+					if (rewoundInPlace) {
+						const measured = measureSessionContextUsage(oldSid);
+						if (measured && !measured.compactedAfterLastGen) {
+							deps.acp.setCachedUsage?.(oldSid, { used: measured.used, size: measured.size });
+							const ctxSum = resolveContextUsage({ used: measured.used, size: measured.size });
+							rewoundCtxLine = `| **Context** | \`${ctxSum.ratioText}\` (${ctxSum.pctText}) |`;
+						} else {
+							deps.acp.setCachedUsage?.(oldSid, undefined);
+						}
 					}
 				} else {
 					const fresh = await startFreshChatSession({
@@ -2429,9 +2517,11 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				const copyVal = target.text.length <= 250 ? target.text : target.text.slice(0, 250);
 				const asideText = rewoundInPlace
 					? `◈ Rewound in place — kept **${keptCount}** earlier prompt${keptCount === 1 ? "" : "s"}, wiped **${truncated.deletedSteps}** step${truncated.deletedSteps === 1 ? "" : "s"} from step \`${target.stepIndex}\`.`
-					: truncated.ok
-						? `◈ Undid the first prompt — conversation cleared and fresh session \`${escapeCell(activeSid.slice(0, 8))}\` started.`
-						: `⚠︎ Could not truncate DB (${escapeCell(truncated.error ?? "unknown")}) — started fresh session \`${escapeCell(activeSid.slice(0, 8))}\`.`;
+					: resumeError
+						? `⚠︎ Rewound DB but could not resume session (${escapeCell(resumeError)}) — started fresh session \`${escapeCell(activeSid.slice(0, 8))}\`.`
+						: truncated.ok
+							? `◈ Undid the first prompt — conversation cleared and fresh session \`${escapeCell(activeSid.slice(0, 8))}\` started.`
+							: `⚠︎ Could not truncate DB (${escapeCell(truncated.error ?? "unknown")}) — started fresh session \`${escapeCell(activeSid.slice(0, 8))}\`.`;
 
 				const md = [
 					"### ✓ Conversation Rewound",
@@ -2500,7 +2590,19 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 			if (data.startsWith("model:effort:")) {
 				const level = data.slice("model:effort:".length);
 				const session = await ensureChatSession(deps, chatId, threadId);
-				await deps.acp.setConfigOption(session.sessionId, "thought_level", level);
+				const effortOpt = deps.acp
+					.getSessionCache(session.sessionId)
+					?.configOptions.find((o) => o.id === "thought_level");
+				if (!effortOpt) {
+					await ctx
+						.answerCallbackQuery({
+							text: "Effort not configurable for this model",
+							show_alert: true,
+						})
+						.catch(() => {});
+					return;
+				}
+				await deps.acp.setConfigOption(session.sessionId, effortOpt.id, level);
 				deps.store.updateSettings(key, deps.config.defaultCwd, { thoughtLevel: level });
 				const view = await buildModelView(deps, chatId, threadId, session);
 				await Promise.all([
@@ -2512,7 +2614,19 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 			if (data.startsWith("effort:set:")) {
 				const level = data.slice("effort:set:".length);
 				const session = await ensureChatSession(deps, chatId, threadId);
-				await deps.acp.setConfigOption(session.sessionId, "thought_level", level);
+				const effortOpt = deps.acp
+					.getSessionCache(session.sessionId)
+					?.configOptions.find((o) => o.id === "thought_level");
+				if (!effortOpt) {
+					await ctx
+						.answerCallbackQuery({
+							text: "Effort not configurable for this model",
+							show_alert: true,
+						})
+						.catch(() => {});
+					return;
+				}
+				await deps.acp.setConfigOption(session.sessionId, effortOpt.id, level);
 				deps.store.updateSettings(key, deps.config.defaultCwd, { thoughtLevel: level });
 				const view = await buildEffortView(deps, chatId, threadId, session);
 				await Promise.all([

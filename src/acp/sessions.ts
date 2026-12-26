@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { setBounded } from "../utils/bounded-cache";
 import type { AcpSessionSummary } from "./types";
 import { ANTIGRAVITY_CONTEXT_LIMIT } from "./usage";
 
@@ -18,7 +19,19 @@ interface LocalDbCacheEntry {
 }
 
 const MAX_LOCAL_DB_CACHE_ENTRIES = 8;
+const MAX_CONTEXT_CACHE_ENTRIES = 32;
+const UTF8_DECODER = new TextDecoder();
 const localDbCache = new Map<string, LocalDbCacheEntry>();
+const contextUsageCache = new Map<
+	string,
+	{
+		readonly signature: string;
+		readonly maxStepIdx: number;
+		readonly checkpointStepIdx: number;
+		readonly maxGenIdx: number;
+		readonly value: MeasuredSessionContext | undefined;
+	}
+>();
 
 export function resolveAppDataDir(explicitDir?: string): string {
 	if (explicitDir !== undefined) return explicitDir;
@@ -278,7 +291,9 @@ function truncateTranscriptFile(filePath: string, cutStepIndex: number): number 
 		}
 		kept.push(line);
 	}
-	writeFileSync(filePath, kept.length > 0 ? `${kept.join("\n")}\n` : "", "utf8");
+	const tmpPath = `${filePath}.tmp.${process.pid}`;
+	writeFileSync(tmpPath, kept.length > 0 ? `${kept.join("\n")}\n` : "", "utf8");
+	renameSync(tmpPath, filePath);
 	return kept.length;
 }
 
@@ -371,6 +386,7 @@ export function truncateSessionToStep(
 	}
 
 	localDbCache.delete(summaryDbPath);
+	contextUsageCache.delete(convDbPath);
 	return { ok: true, deletedSteps, remainingSteps, transcriptLinesKept };
 }
 
@@ -447,7 +463,6 @@ function parseGenMetadataUsage(
 	let cacheReadTokens = 0;
 	let outputTokens = 0;
 	let lastStepIndex = -1;
-	const decoder = new TextDecoder();
 
 	forEachProtoField(msg1, (fn, wt, _v, bytes) => {
 		if (fn === 4 && wt === 2 && bytes) {
@@ -462,8 +477,8 @@ function parseGenMetadataUsage(
 			let val = "";
 			forEachProtoField(bytes, (sfn, swt, _sv, sbytes) => {
 				if (swt !== 2 || !sbytes) return;
-				if (sfn === 1) key = decoder.decode(sbytes);
-				else if (sfn === 2) val = decoder.decode(sbytes);
+				if (sfn === 1) key = UTF8_DECODER.decode(sbytes);
+				else if (sfn === 2) val = UTF8_DECODER.decode(sbytes);
 			});
 			if (key === "last_step_index" && /^\d+$/.test(val)) {
 				lastStepIndex = Number.parseInt(val, 10);
@@ -489,50 +504,93 @@ export function measureSessionContextUsage(
 	const appDataDir = resolveAppDataDir(explicitAppDataDir);
 	if (!appDataDir) return undefined;
 	const convDbPath = join(appDataDir, "conversations", `${sessionId}.db`);
-	if (!existsSync(convDbPath)) return undefined;
+	const signature = getDbStatSignature(convDbPath);
+	if (!signature) {
+		contextUsageCache.delete(convDbPath);
+		return undefined;
+	}
+	const cached = contextUsageCache.get(convDbPath);
 
 	let db: Database | undefined;
 	try {
 		db = new Database(convDbPath, { readonly: true });
-		const maxStepRow = db.query("SELECT MAX(idx) as m FROM steps").get() as { m: number | null } | null;
-		const maxStepIdx = typeof maxStepRow?.m === "number" ? maxStepRow.m : -1;
-		const maxCpRow = db
-			.query("SELECT MAX(idx) as m FROM steps WHERE step_type = 23")
-			.get() as { m: number | null } | null;
-		const checkpointStepIdx = typeof maxCpRow?.m === "number" ? maxCpRow.m : -1;
+		const metaRow = db
+			.query(
+				`SELECT
+					(SELECT MAX(idx) FROM steps) AS max_step,
+					(SELECT MAX(idx) FROM steps WHERE step_type = 23) AS max_cp,
+					(SELECT MAX(idx) FROM gen_metadata) AS max_gen`,
+			)
+			.get() as { max_step: number | null; max_cp: number | null; max_gen: number | null } | null;
+		const maxStepIdx = typeof metaRow?.max_step === "number" ? metaRow.max_step : -1;
+		const checkpointStepIdx = typeof metaRow?.max_cp === "number" ? metaRow.max_cp : -1;
+		const maxGenIdx = typeof metaRow?.max_gen === "number" ? metaRow.max_gen : -1;
 
-		const rows = db
-			.query("SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 40")
-			.all() as Array<{ idx: number; data: Uint8Array | Buffer | null }>;
-
-		for (const row of rows) {
-			if (!row.data || row.data.length === 0) continue;
-			const parsed = parseGenMetadataUsage(
-				row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data),
-			);
-			if (!parsed) continue;
-			if (maxStepIdx >= 0 && parsed.lastStepIndex >= 0 && parsed.lastStepIndex > maxStepIdx) {
-				continue;
-			}
-			const used = parsed.inputTokens + parsed.cacheReadTokens;
-			const compactedAfterLastGen =
-				checkpointStepIdx >= 0 &&
-				(parsed.lastStepIndex < 0 || checkpointStepIdx > parsed.lastStepIndex);
-			return {
-				used,
-				size: ANTIGRAVITY_CONTEXT_LIMIT,
-				inputTokens: parsed.inputTokens,
-				cacheReadTokens: parsed.cacheReadTokens,
-				outputTokens: parsed.outputTokens,
-				lastStepIndex: parsed.lastStepIndex,
-				maxStepIdx,
-				genIdx: row.idx,
-				compactedAfterLastGen,
-				checkpointStepIdx,
-			};
+		if (
+			cached &&
+			cached.signature === signature &&
+			cached.maxStepIdx === maxStepIdx &&
+			cached.checkpointStepIdx === checkpointStepIdx &&
+			cached.maxGenIdx === maxGenIdx
+		) {
+			return cached.value;
 		}
-		return undefined;
+
+		const pageSize = 40;
+		const firstPageStmt = db.query("SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT ?");
+		const nextPageStmt = db.query(
+			"SELECT idx, data FROM gen_metadata WHERE idx < ? ORDER BY idx DESC LIMIT ?",
+		);
+		let beforeIdx: number | undefined;
+		let result: MeasuredSessionContext | undefined;
+
+		while (true) {
+			const rows = (
+				beforeIdx === undefined
+					? firstPageStmt.all(pageSize)
+					: nextPageStmt.all(beforeIdx, pageSize)
+			) as Array<{ idx: number; data: Uint8Array | Buffer | null }>;
+			if (rows.length === 0) break;
+
+			for (const row of rows) {
+				if (!row.data || row.data.length === 0) continue;
+				const parsed = parseGenMetadataUsage(
+					row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data),
+				);
+				if (!parsed) continue;
+				if (maxStepIdx >= 0 && parsed.lastStepIndex >= 0 && parsed.lastStepIndex > maxStepIdx) {
+					continue;
+				}
+				const used = parsed.inputTokens + parsed.cacheReadTokens;
+				const compactedAfterLastGen =
+					checkpointStepIdx >= 0 &&
+					(parsed.lastStepIndex < 0 || checkpointStepIdx > parsed.lastStepIndex);
+				result = {
+					used,
+					size: ANTIGRAVITY_CONTEXT_LIMIT,
+					inputTokens: parsed.inputTokens,
+					cacheReadTokens: parsed.cacheReadTokens,
+					outputTokens: parsed.outputTokens,
+					lastStepIndex: parsed.lastStepIndex,
+					maxStepIdx,
+					genIdx: row.idx,
+					compactedAfterLastGen,
+					checkpointStepIdx,
+				};
+				break;
+			}
+			if (result || rows.length < pageSize) break;
+			beforeIdx = rows[rows.length - 1]!.idx;
+		}
+		setBounded(
+			contextUsageCache,
+			convDbPath,
+			{ signature, maxStepIdx, checkpointStepIdx, maxGenIdx, value: result },
+			MAX_CONTEXT_CACHE_ENTRIES,
+		);
+		return result;
 	} catch {
+		contextUsageCache.delete(convDbPath);
 		return undefined;
 	} finally {
 		try {

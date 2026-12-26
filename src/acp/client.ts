@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { type Subprocess } from "bun";
 import { z } from "zod";
+import { setBounded } from "../utils/bounded-cache";
 import { buildAgyChildEnv } from "./env";
 import {
 	mergeSessionsWithLocalDb,
@@ -58,6 +59,7 @@ const SetConfigResultSchema = z.object({
 
 const DEFAULT_CANCEL_GRACE_MS = 1_500;
 const LIST_SESSIONS_CACHE_TTL_MS = 8_000;
+const MAX_SESSION_CACHE_ENTRIES = 64;
 
 /** Persistent JSON-RPC 2.0 client over `agy acp --stdio`. */
 export class AcpClient {
@@ -375,11 +377,11 @@ export class AcpClient {
 				options: parsed.data.options,
 			};
 			for (const handler of this.permissionListeners) {
-				try {
-					void handler(req);
-				} catch (err) {
-					console.error("[acp] permission listener error:", err);
-				}
+				Promise.resolve()
+					.then(() => handler(req))
+					.catch((err) => {
+						console.error("[acp] permission listener error:", err);
+					});
 			}
 			return;
 		}
@@ -434,8 +436,8 @@ export class AcpClient {
 				configOptions: [],
 				availableCommands: [],
 			};
-			this.sessionCache.set(sessionId, cache);
 		}
+		setBounded(this.sessionCache, sessionId, cache, MAX_SESSION_CACHE_ENTRIES);
 		return cache;
 	}
 
@@ -623,6 +625,7 @@ export class AcpClient {
 		if (!this.proc) return;
 		await this.request("session/close", { sessionId });
 		this.attachedSessions.delete(sessionId);
+		this.sessionCache.delete(sessionId);
 		this.invalidateSessionListCache();
 	}
 
@@ -716,11 +719,15 @@ export class AcpClient {
 		outcome: { readonly outcome: "selected"; readonly optionId: string } | { readonly outcome: "cancelled" },
 	): void {
 		if (!this.proc) return;
-		this.writeLine({
-			jsonrpc: "2.0",
-			id: rpcId,
-			result: { outcome },
-		});
+		try {
+			this.writeLine({
+				jsonrpc: "2.0",
+				id: rpcId,
+				result: { outcome },
+			});
+		} catch (err) {
+			console.warn("[acp] failed to respond to permission request:", err);
+		}
 	}
 
 	async shutdown(): Promise<void> {

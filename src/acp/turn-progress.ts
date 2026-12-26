@@ -349,17 +349,26 @@ function resolveFriendlyModelName(rawModel: string, ctx: SessionModelEffortConte
 	return FRIENDLY_MODEL_ALIASES[rawModel.toLowerCase()] ?? rawModel;
 }
 
+function findEffortOption(ctx: SessionModelEffortContext) {
+	const opts = ctx.cache?.configOptions;
+	if (!opts) return undefined;
+	return (
+		opts.find((o) => o.id === "reasoning_effort") ??
+		opts.find((o) => o.category === "thought_level") ??
+		opts.find((o) => o.id === "thought_level") ??
+		opts.find((o) => o.id === "effort")
+	);
+}
+
 function resolveFriendlyEffortName(rawEffort: string, ctx: SessionModelEffortContext): string {
-	const optMatch = ctx.cache?.configOptions
-		.find((o) => o.id === "thought_level")
-		?.options.find((o) => o.value === rawEffort)?.name;
+	const optMatch = findEffortOption(ctx)?.options.find((o) => o.value === rawEffort)?.name;
 	if (optMatch) return optMatch;
 	return FRIENDLY_EFFORT_ALIASES[rawEffort.toLowerCase()] ?? rawEffort;
 }
 
 function resolveSessionModelAndEffort(ctx: SessionModelEffortContext): { model: string; effort: string } {
 	const modelOpt = ctx.cache?.configOptions.find((o) => o.id === "model");
-	const effortOpt = ctx.cache?.configOptions.find((o) => o.id === "thought_level");
+	const effortOpt = findEffortOption(ctx);
 	const rawModel =
 		modelOpt?.currentValue ||
 		ctx.cache?.models?.currentModelId ||

@@ -4,6 +4,7 @@ import type { AcpSessionUpdate } from "../acp/types";
 import { chatKey } from "../store";
 import { escapeHtml } from "../telegram/utils/formatter/sanitizer";
 import { editRichMessage, sendRichMessage } from "../telegram/utils/rich-dispatch";
+import { setBounded } from "../utils/bounded-cache";
 
 export interface AcpQuestionItem {
 	readonly question: string;
@@ -32,6 +33,7 @@ interface PendingQuestionState {
 const QUESTION_TTL_MS = 15 * 60_000;
 const HANDLED_TOOL_CALL_TTL_MS = 60 * 60_000;
 const MAX_HANDLED_PER_SCOPE = 200;
+const MAX_HANDLED_SCOPES = 500;
 const TERMINAL_ERROR_STATUSES = new Set([
 	"failed",
 	"error",
@@ -368,8 +370,8 @@ export class QuestionBroker {
 		let bucket = store.get(scope);
 		if (!bucket) {
 			bucket = new Map<string, number>();
-			store.set(scope, bucket);
 		}
+		setBounded(store, scope, bucket, MAX_HANDLED_SCOPES);
 		for (const [entryId, expiresAt] of bucket) {
 			if (expiresAt <= now) bucket.delete(entryId);
 		}
@@ -678,6 +680,10 @@ export class QuestionBroker {
 		const state = this.pendingByToken.get(token);
 		if (!state) {
 			await ctx.answerCallbackQuery({ text: "Question already answered or expired" }).catch(() => {});
+			return true;
+		}
+		if (ctx.chat && ctx.chat.id !== state.chatId) {
+			await ctx.answerCallbackQuery({ text: "Chat mismatch", show_alert: true }).catch(() => {});
 			return true;
 		}
 
