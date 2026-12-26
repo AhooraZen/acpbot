@@ -123,7 +123,8 @@ if ((Get-Command bun -ErrorAction SilentlyContinue) -and ($OldSha -ne $NewSha -o
 
 # [3/4] Update Rust bot_core.dll
 Write-Step "3/4" "Checking Rust bot_core..."
-$isX64 = ($env:PROCESSOR_ARCHITECTURE -eq "AMD64" -or [Environment]::Is64BitOperatingSystem)
+$osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+$isX64 = ($env:PROCESSOR_ARCHITECTURE -eq "AMD64" -or $osArch -eq [System.Runtime.InteropServices.Architecture]::X64)
 $coreAsset = if ($isX64) { "bot_core-windows-x86_64.dll" } else { $null }
 $dllPath = Join-Path $AppDir "bin\bot_core.dll"
 
@@ -146,8 +147,9 @@ if ($coreAsset) {
 if ($doCore) {
     $binDir = Join-Path $AppDir "bin"
     if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
-    $tmpCore = Join-Path $env:TEMP ("bot_core_" + [Guid]::NewGuid().ToString("N") + ".dll")
-    $tmpSums = Join-Path $env:TEMP ("SHA256SUMS_" + [Guid]::NewGuid().ToString("N"))
+    $tempDir = [System.IO.Path]::GetTempPath()
+    $tmpCore = Join-Path $tempDir ("bot_core_" + [Guid]::NewGuid().ToString("N") + ".dll")
+    $tmpSums = Join-Path $tempDir ("SHA256SUMS_" + [Guid]::NewGuid().ToString("N"))
     $downloadedFrom = $null
 
     foreach ($baseUrl in @($CoreLatestUrl, $CoreFallbackUrl)) {

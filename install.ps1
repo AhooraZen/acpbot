@@ -114,7 +114,8 @@ Write-Ok "Dependencies installed"
 # [4/6] Optional native Rust bot_core.dll
 Write-Step "4/6" "Optional native Rust core..."
 $arch = $env:PROCESSOR_ARCHITECTURE
-$isX64 = ($arch -eq "AMD64" -or [Environment]::Is64BitOperatingSystem)
+$osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+$isX64 = ($arch -eq "AMD64" -or $osArch -eq [System.Runtime.InteropServices.Architecture]::X64)
 $coreAsset = if ($isX64) { "bot_core-windows-x86_64.dll" } else { $null }
 
 $doCore = $false
@@ -132,8 +133,9 @@ if ($coreAsset) {
 if ($doCore) {
     $binDir = Join-Path $TargetDir "bin"
     if (-not (Test-Path $binDir)) { New-Item -ItemType Directory -Path $binDir -Force | Out-Null }
-    $tmpCore = Join-Path $env:TEMP ("bot_core_" + [Guid]::NewGuid().ToString("N") + ".dll")
-    $tmpSums = Join-Path $env:TEMP ("bot_core_sums_" + [Guid]::NewGuid().ToString("N") + ".txt")
+    $tempDir = [System.IO.Path]::GetTempPath()
+    $tmpCore = Join-Path $tempDir ("bot_core_" + [Guid]::NewGuid().ToString("N") + ".dll")
+    $tmpSums = Join-Path $tempDir ("bot_core_sums_" + [Guid]::NewGuid().ToString("N") + ".txt")
     try {
         Invoke-WebRequest -Uri "$CoreReleaseUrl/$coreAsset" -OutFile $tmpCore -UseBasicParsing
         $sumOk = $true
