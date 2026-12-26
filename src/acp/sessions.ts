@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AcpSessionSummary } from "./types";
+import { ANTIGRAVITY_CONTEXT_LIMIT } from "./usage";
 
 interface LocalConversationRow {
 	conversation_id: string;
@@ -371,6 +372,175 @@ export function truncateSessionToStep(
 
 	localDbCache.delete(summaryDbPath);
 	return { ok: true, deletedSteps, remainingSteps, transcriptLinesKept };
+}
+
+export interface MeasuredSessionContext {
+	readonly used: number;
+	readonly size: number;
+	readonly inputTokens: number;
+	readonly cacheReadTokens: number;
+	readonly outputTokens: number;
+	readonly lastStepIndex: number;
+	readonly maxStepIdx: number;
+	readonly genIdx: number;
+	readonly compactedAfterLastGen: boolean;
+	readonly checkpointStepIdx: number;
+}
+
+function readVarint(buf: Uint8Array, offset: number): { value: number; next: number } | undefined {
+	let value = 0;
+	let shift = 0;
+	let i = offset;
+	while (i < buf.length && shift < 56) {
+		const byte = buf[i++]!;
+		value += (byte & 0x7f) * 2 ** shift;
+		if ((byte & 0x80) === 0) return { value, next: i };
+		shift += 7;
+	}
+	return undefined;
+}
+
+function forEachProtoField(
+	buf: Uint8Array,
+	onField: (fieldNum: number, wireType: number, varintVal: number, bytes?: Uint8Array) => void,
+): void {
+	let i = 0;
+	while (i < buf.length) {
+		const tag = readVarint(buf, i);
+		if (!tag || tag.next === i) break;
+		const fieldNum = Math.floor(tag.value / 8);
+		const wireType = tag.value & 7;
+		i = tag.next;
+		if (wireType === 0) {
+			const v = readVarint(buf, i);
+			if (!v) break;
+			i = v.next;
+			onField(fieldNum, wireType, v.value);
+		} else if (wireType === 2) {
+			const len = readVarint(buf, i);
+			if (!len) break;
+			i = len.next;
+			if (len.value < 0 || i + len.value > buf.length) break;
+			const slice = buf.subarray(i, i + len.value);
+			i += len.value;
+			onField(fieldNum, wireType, 0, slice);
+		} else if (wireType === 1) {
+			i += 8;
+		} else if (wireType === 5) {
+			i += 4;
+		} else {
+			break;
+		}
+	}
+}
+
+function parseGenMetadataUsage(
+	blob: Uint8Array,
+): { inputTokens: number; cacheReadTokens: number; outputTokens: number; lastStepIndex: number } | undefined {
+	let msg1: Uint8Array | undefined;
+	forEachProtoField(blob, (fn, wt, _v, bytes) => {
+		if (fn === 1 && wt === 2 && bytes && !msg1) msg1 = bytes;
+	});
+	if (!msg1) return undefined;
+
+	let inputTokens = 0;
+	let cacheReadTokens = 0;
+	let outputTokens = 0;
+	let lastStepIndex = -1;
+	const decoder = new TextDecoder();
+
+	forEachProtoField(msg1, (fn, wt, _v, bytes) => {
+		if (fn === 4 && wt === 2 && bytes) {
+			forEachProtoField(bytes, (sfn, swt, sv) => {
+				if (swt !== 0) return;
+				if (sfn === 2) inputTokens = sv;
+				else if (sfn === 3) outputTokens = sv;
+				else if (sfn === 5) cacheReadTokens = sv;
+			});
+		} else if (fn === 20 && wt === 2 && bytes) {
+			let key = "";
+			let val = "";
+			forEachProtoField(bytes, (sfn, swt, _sv, sbytes) => {
+				if (swt !== 2 || !sbytes) return;
+				if (sfn === 1) key = decoder.decode(sbytes);
+				else if (sfn === 2) val = decoder.decode(sbytes);
+			});
+			if (key === "last_step_index" && /^\d+$/.test(val)) {
+				lastStepIndex = Number.parseInt(val, 10);
+			}
+		}
+	});
+
+	if (inputTokens + cacheReadTokens <= 0) return undefined;
+	return { inputTokens, cacheReadTokens, outputTokens, lastStepIndex };
+}
+
+/**
+ * Re-measure a session's context token usage directly from Antigravity's
+ * conversation SQLite DB (`gen_metadata` protobuf), without running a turn.
+ * Automatically ignores stale rows past `MAX(steps.idx)` (e.g. after `/undo`)
+ * and flags when a `/compact` checkpoint (`step_type = 23`) ran after the last gen.
+ */
+export function measureSessionContextUsage(
+	sessionId: string,
+	explicitAppDataDir?: string,
+): MeasuredSessionContext | undefined {
+	if (!SAFE_SESSION_ID_RE.test(sessionId)) return undefined;
+	const appDataDir = resolveAppDataDir(explicitAppDataDir);
+	if (!appDataDir) return undefined;
+	const convDbPath = join(appDataDir, "conversations", `${sessionId}.db`);
+	if (!existsSync(convDbPath)) return undefined;
+
+	let db: Database | undefined;
+	try {
+		db = new Database(convDbPath, { readonly: true });
+		const maxStepRow = db.query("SELECT MAX(idx) as m FROM steps").get() as { m: number | null } | null;
+		const maxStepIdx = typeof maxStepRow?.m === "number" ? maxStepRow.m : -1;
+		const maxCpRow = db
+			.query("SELECT MAX(idx) as m FROM steps WHERE step_type = 23")
+			.get() as { m: number | null } | null;
+		const checkpointStepIdx = typeof maxCpRow?.m === "number" ? maxCpRow.m : -1;
+
+		const rows = db
+			.query("SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 40")
+			.all() as Array<{ idx: number; data: Uint8Array | Buffer | null }>;
+
+		for (const row of rows) {
+			if (!row.data || row.data.length === 0) continue;
+			const parsed = parseGenMetadataUsage(
+				row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data),
+			);
+			if (!parsed) continue;
+			if (maxStepIdx >= 0 && parsed.lastStepIndex >= 0 && parsed.lastStepIndex > maxStepIdx) {
+				continue;
+			}
+			const used = parsed.inputTokens + parsed.cacheReadTokens;
+			const compactedAfterLastGen =
+				checkpointStepIdx >= 0 &&
+				(parsed.lastStepIndex < 0 || checkpointStepIdx > parsed.lastStepIndex);
+			return {
+				used,
+				size: ANTIGRAVITY_CONTEXT_LIMIT,
+				inputTokens: parsed.inputTokens,
+				cacheReadTokens: parsed.cacheReadTokens,
+				outputTokens: parsed.outputTokens,
+				lastStepIndex: parsed.lastStepIndex,
+				maxStepIdx,
+				genIdx: row.idx,
+				compactedAfterLastGen,
+				checkpointStepIdx,
+			};
+		}
+		return undefined;
+	} catch {
+		return undefined;
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// Ignore close errors
+		}
+	}
 }
 
 export function mergeSessionsWithLocalDb(

@@ -105,6 +105,11 @@ export class AcpClient {
 		return this.sessionCache.get(sessionId);
 	}
 
+	setCachedUsage(sessionId: string, usage: { used: number; size: number } | undefined): void {
+		const cache = this.ensureSessionCache(sessionId);
+		cache.usage = usage;
+	}
+
 	onSessionUpdate(sessionId: string, handler: SessionUpdateHandler): () => void {
 		let set = this.sessionListeners.get(sessionId);
 		if (!set) {

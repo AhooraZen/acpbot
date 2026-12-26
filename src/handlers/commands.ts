@@ -3,7 +3,12 @@ import { join, relative, resolve, sep } from "node:path";
 import type { Bot, Context } from "grammy";
 import type { Message } from "grammy/types";
 import type { AcpSessionSummary } from "../acp/types";
-import { readSessionPrompts, type SessionPromptEntry, truncateSessionToStep } from "../acp/sessions";
+import {
+	measureSessionContextUsage,
+	readSessionPrompts,
+	type SessionPromptEntry,
+	truncateSessionToStep,
+} from "../acp/sessions";
 import { formatTokenCount, fetchAgyEnvironment, fetchAgyUsage, resolveContextUsage } from "../acp/usage";
 import { dispatchRichEdit, dispatchRichReply } from "../telegram/commands/rich-reply";
 import { chatKey, normalizeThreadId } from "../store";
@@ -44,6 +49,7 @@ export const BOT_MENU_COMMANDS = [
 	{ command: "fork", description: "Fork current session" },
 	{ command: "undo", description: "Undo conversation to an earlier prompt" },
 	{ command: "status", description: "Session & context status" },
+	{ command: "context", description: "Re-measure live context tokens from DB" },
 	{ command: "compact", description: "Compact session context" },
 	{ command: "env", description: "MCP servers, plugins & runtime env" },
 	{ command: "commands", description: "List Antigravity slash commands & skills" },
@@ -70,6 +76,8 @@ export const BUILTIN_BOT_COMMANDS = new Set<string>([
 	"ls",
 	"send",
 	"status",
+	"context",
+	"ctx",
 	"compact",
 	"env",
 	"commands",
@@ -238,16 +246,32 @@ async function buildDashboardView(
 		"default";
 	const modeLabel = cache?.modes?.currentModeId ?? rec.modeId ?? "default";
 
-	const hasLiveUsage = Boolean(cache?.usage);
-	const ctxUsage = hasLiveUsage ? resolveContextUsage(cache?.usage) : undefined;
+	let liveUsage = cache?.usage;
+	let measuredFromDb = false;
+	let compactedPending = false;
+	if (!liveUsage && rec.sessionId) {
+		const measured = measureSessionContextUsage(rec.sessionId);
+		if (measured) {
+			if (measured.compactedAfterLastGen) {
+				compactedPending = true;
+			} else {
+				liveUsage = { used: measured.used, size: measured.size };
+				deps.acp.setCachedUsage(rec.sessionId, liveUsage);
+				measuredFromDb = true;
+			}
+		}
+	}
+	const ctxUsage = liveUsage ? resolveContextUsage(liveUsage) : undefined;
 	const bar = ctxUsage
 		? renderProgressBar(ctxUsage.limit > 0 ? Math.min(1, ctxUsage.used / ctxUsage.limit) : 0, 10)
 		: "";
 	const contextCell = ctxUsage
-		? `\`${bar}\` ${ctxUsage.ratioText} (${ctxUsage.pctText})`
-		: rec.sessionId
-			? "_unknown (syncs after next turn)_"
-			: "_0/512k (new session)_";
+		? `\`${bar}\` ${ctxUsage.ratioText} (${ctxUsage.pctText})${measuredFromDb ? " · DB" : ""}`
+		: compactedPending
+			? "_compacted (next call measures exact)_"
+			: rec.sessionId
+				? "_no token telemetry yet_"
+				: "_0/512k (new session)_";
 
 	const sidShort = rec.sessionId ? `\`${rec.sessionId.slice(0, 8)}\`` : "_auto on prompt_";
 	const title = cache?.title ?? rec.title;
@@ -296,6 +320,7 @@ async function buildDashboardView(
 		],
 		[
 			{ text: "Usage", data: "menu:usage" },
+			{ text: "Context", data: "menu:context" },
 			{ text: "Compact", data: "menu:compact" },
 			{ text: "Sessions", data: "menu:sessions" },
 			{ text: "New Session", data: "sess:new", style: "success" },
@@ -1284,6 +1309,104 @@ export async function handleStatusCommand(ctx: Context, deps: BotDeps): Promise<
 	await dispatchRichReply(ctx, dash.md, { noCollapse: true });
 }
 
+/** Build an on-demand context token measurement card from Antigravity's SQLite DB. */
+export async function buildContextView(deps: BotDeps, chatId: number, threadId?: number) {
+	const key = chatKey(chatId, threadId);
+	const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+	const buttons: RichBtnSpec[][] = [
+		[
+			{ text: "Re-measure", data: "menu:context", style: "primary" },
+			{ text: "Compact", data: "menu:compact" },
+			{ text: "Status", data: "menu:status" },
+		],
+	];
+
+	if (!rec.sessionId) {
+		return {
+			md: [
+				"## ◈ Context Usage",
+				"",
+				"<aside>○ No active session yet — context starts at 0/512k on first prompt.<cite>acpbot</cite></aside>",
+				"",
+				renderButtonRows(buttons),
+			].join("\n"),
+		};
+	}
+
+	const sidShort = rec.sessionId.slice(0, 8);
+	const measured = measureSessionContextUsage(rec.sessionId);
+	const cached = deps.acp.getSessionCache(rec.sessionId)?.usage;
+
+	if (!measured) {
+		const fallback = cached ? resolveContextUsage(cached) : undefined;
+		const lines = [
+			"## ◈ Context Usage",
+			"",
+			fallback
+				? `<aside>● Cached live telemetry: **${fallback.ratioText}** (${fallback.pctText}).<cite>${escapeCell(sidShort)}</cite></aside>`
+				: `<aside>ℹ︎ No generation telemetry recorded in DB yet for \`${escapeCell(sidShort)}\`.<cite>acpbot</cite></aside>`,
+			"",
+			renderButtonRows(buttons),
+		];
+		return { md: lines.join("\n") };
+	}
+
+	const summary = resolveContextUsage({ used: measured.used, size: measured.size });
+	const bar = renderProgressBar(summary.limit > 0 ? Math.min(1, summary.used / summary.limit) : 0, 12);
+
+	if (!measured.compactedAfterLastGen) {
+		deps.acp.setCachedUsage(rec.sessionId, { used: measured.used, size: measured.size });
+	} else {
+		deps.acp.setCachedUsage(rec.sessionId, undefined);
+	}
+
+	const asideLine = measured.compactedAfterLastGen
+		? `<aside>◐ Checkpoint step \`${measured.checkpointStepIdx}\` ran after last gen (pre-compact: **${summary.ratioText}**, ${summary.pctText}). Exact post-compact size records on the next model call.<cite>${escapeCell(sidShort)}</cite></aside>`
+		: `<aside>✓ Measured directly from SQLite: **${summary.ratioText}** (${summary.pctText}) — zero turns spent.<cite>${escapeCell(sidShort)}</cite></aside>`;
+
+	const rows = [
+		["Session", `\`${escapeCell(sidShort)}\``],
+		[
+			measured.compactedAfterLastGen ? "Pre-compact" : "Context",
+			`\`${bar}\` **${summary.ratioText}** (${summary.pctText})`,
+		],
+		["Uncached input", `${formatTokenCount(measured.inputTokens)} tok`],
+		["Cache read", `${formatTokenCount(measured.cacheReadTokens)} tok`],
+		["Last output", `${formatTokenCount(measured.outputTokens)} tok`],
+		[
+			"Measured step",
+			measured.lastStepIndex >= 0
+				? `\`${measured.lastStepIndex}\` / \`${measured.maxStepIdx}\``
+				: `gen \`#${measured.genIdx}\``,
+		],
+		["Source", "`gen_metadata` (read-only SQLite)"],
+	];
+
+	const md = [
+		"## ◈ Context Usage",
+		"",
+		asideLine,
+		"",
+		"| Metric | Value |",
+		"|:-------|:------|",
+		...rows.map(([k, v]) => `| **${k}** | ${v} |`),
+		"",
+		`<footer>Session ==${sanitizeFooterText(sidShort)}== · re-measured without new turn</footer>`,
+		"",
+		renderButtonRows(buttons),
+	].join("\n");
+
+	return { md };
+}
+
+/** Handle `/context` (`/ctx`) immediately without blocking behind an active turn. */
+export async function handleContextCommand(ctx: Context, deps: BotDeps): Promise<void> {
+	const chatId = ctx.chat?.id;
+	if (!chatId) return;
+	const view = await buildContextView(deps, chatId, getThreadId(ctx));
+	await dispatchRichReply(ctx, view.md, { noCollapse: true });
+}
+
 /** Handle `/usage` immediately without blocking behind an active turn. */
 export async function handleUsageCommand(ctx: Context, deps: BotDeps): Promise<void> {
 	try {
@@ -1545,7 +1668,16 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 		}
 	}
 
-	const afterRaw = deps.acp.getSessionCache(session.sessionId)?.usage ?? latestUsage;
+	const dbAfter = measureSessionContextUsage(session.sessionId);
+	const afterRaw =
+		deps.acp.getSessionCache(session.sessionId)?.usage ??
+		latestUsage ??
+		(dbAfter && !dbAfter.compactedAfterLastGen
+			? { used: dbAfter.used, size: dbAfter.size }
+			: undefined);
+	if (dbAfter?.compactedAfterLastGen) {
+		deps.acp.setCachedUsage(session.sessionId, undefined);
+	}
 	const afterCtx = afterRaw ? resolveContextUsage(afterRaw) : undefined;
 	const cleanReply = replyText.trim();
 	const meaningfulReply =
@@ -1561,9 +1693,9 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 		rows.push(`| **Saved** | ${formatTokenCount(saved)} tok |`);
 		takeawayAside = `<aside>✓ Freed **${formatTokenCount(saved)}** tokens — context now at ${afterCtx.pctText}.</aside>`;
 	} else if (beforeCtx) {
-		rows.push("| **After** | _syncs on next turn_ |");
+		rows.push("| **After** | _checkpoint written (next call measures exact)_ |");
 		takeawayAside =
-			"<aside>ℹ\uFE0E Post-compaction context size updates automatically on the next turn.</aside>";
+			"<aside>ℹ︎ Checkpoint saved in DB. Antigravity writes post-compact `gen_metadata` on the next model call; use `/context` anytime to re-measure.</aside>";
 	} else if (afterCtx) {
 		rows.push(`| **After** | ${afterCtx.ratioText} (${afterCtx.pctText}) |`);
 	} else if (promptUsageTotal > 0) {
@@ -1611,6 +1743,10 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 
 	bot.command("status", async (ctx) => {
 		await handleStatusCommand(ctx, deps);
+	});
+
+	bot.command(["context", "ctx"], async (ctx) => {
+		await handleContextCommand(ctx, deps);
 	});
 
 	bot.command("usage", async (ctx) => {
@@ -2027,6 +2163,12 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				await Promise.all([ack, dispatchRichEdit(ctx, msgId, dash.md, { noCollapse: true })]);
 				return;
 			}
+			if (data === "menu:context") {
+				const ack = ctx.answerCallbackQuery().catch(() => {});
+				const view = await buildContextView(deps, chatId, threadId);
+				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
 			if (data === "menu:usage") {
 				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildUsageView(deps, true);
@@ -2126,6 +2268,7 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 
 				let activeSid = oldSid;
 				let rewoundInPlace = false;
+				let rewoundCtxLine = "";
 				if (truncated.ok && truncated.remainingSteps > 0) {
 					await resumeChatSession({
 						deps,
@@ -2136,6 +2279,14 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 						title: rec.title,
 					});
 					rewoundInPlace = true;
+					const measured = measureSessionContextUsage(oldSid);
+					if (measured && !measured.compactedAfterLastGen) {
+						deps.acp.setCachedUsage(oldSid, { used: measured.used, size: measured.size });
+						const ctxSum = resolveContextUsage({ used: measured.used, size: measured.size });
+						rewoundCtxLine = `| **Context** | \`${ctxSum.ratioText}\` (${ctxSum.pctText}) |`;
+					} else {
+						deps.acp.setCachedUsage(oldSid, undefined);
+					}
 				} else {
 					const fresh = await startFreshChatSession({
 						deps,
@@ -2165,6 +2316,7 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 					`| **Prompts removed** | **${rollbackCount}** |`,
 					`| **Prompts kept** | **${rewoundInPlace ? keptCount : 0}** |`,
 					...(truncated.ok ? [`| **Steps remaining** | \`${truncated.remainingSteps}\` |`] : []),
+					...(rewoundCtxLine ? [rewoundCtxLine] : []),
 					"",
 					`<details><summary>≡ Undone prompt (#${rollbackCount})</summary>`,
 					"",
