@@ -1,0 +1,28 @@
+# acpbot Agent Notes
+
+## Cross-Repo Parity (`acpbot` <-> `codexbot`)
+Sibling repo: `/home/ahoura/Projects/codexbot`.
+Mirror shared fixes, formatting/UI updates, scripts, and version/release tooling to `codexbot` in the same task (or flag explicitly if intentionally skipped).
+
+| Module / Area | Sync Rule | Notes |
+|---|---|---|
+| `src/telegram/**` | Mirror 1:1 | Formatter, `quote.ts` (no truncation on >4000 chars), rich dispatch/auto/media, `draft-streamer.ts`, `active-turns.ts`, `send-file.ts`, `typing.ts`. |
+| `src/mcp/telegram-bridge.ts` | Mirror 1:1 | Keep bridge tool signatures and payload guards aligned. |
+| `src/acp/turn-progress.ts` | Mirror 1:1 | Progress rendering, Option B collapsed `<details>` + nested inner `Thinking · Tools` in groups. |
+| `src/acp/telegram-prompt.ts` | Mirror 1:1 | Telegram prompt/turn formatting helpers. |
+| `src/handlers/permissions.ts` | Mirror 1:1 | Permission buttons, allow/deny flow, prompt auto-delete. |
+| `src/utils/native-core.ts` | Mirror 1:1 | Resolves Rust `libbot_core.so` from repo/binary dir regardless of `cwd`. Both repos share `bot_core`. |
+| `update.sh` / `update.ps1` | Mirror w/ naming | `codexbot` pulls `bot_core` binaries from `AhooraZen/acpbot` (`releases/latest/download`, fallback `bot-core-latest`) and calls `codexbot.sh`/`codexbot.ps1 restart`. |
+| `install.sh` / `install.ps1` | Mirror w/ naming | PowerShell uses `[System.IO.Path]::GetTempPath()` and `[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq X64`. |
+| Versioning / CHANGELOG | Mirror structure | `package.json`, `CHANGELOG.md`, `scripts/bump-version.ts`, `.githooks/pre-commit`, `.github/workflows/release.yml`. Keep launcher/binary naming repo-specific. |
+
+## Do NOT Copy Blindly to `codexbot`
+- Effort option ID: `codex-acp` uses its own `configOptions` schema (support both `reasoning_effort` and `thought_level`).
+- Launchers & naming: `codexbot.sh` / `codexbot.ps1` (not `acpbot.sh` / `acpbot.ps1`).
+- Antigravity-only metadata: no `gen_metadata` assumptions in `codexbot`; rely on `usage_update` + `~/.codex/sessions` rollout JSONL where available.
+- Keep `codexbot`-specific commands/features (`/steer`, `/stop`, `/fork`, `/sessions`, `/compact`) intact when syncing `src/handlers/commands.ts` or `src/handlers/turn.ts`.
+
+## Verification Before Done
+- `bunx tsc --noEmit`
+- `bun test`
+- `bash -n acpbot.sh install.sh update.sh` (when scripts change)
