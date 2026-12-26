@@ -21,6 +21,16 @@ jobs:
       - name: Typecheck
         run: bunx tsc --noEmit
 
+      - name: Download verified bot_core for native tests
+        run: |
+          mkdir -p bin
+          curl -fsSL "https://github.com/AhooraZen/acpbot/releases/download/bot-core-latest/libbot_core-linux-x86_64.so" -o bin/libbot_core-linux-x86_64.so
+          curl -fsSL "https://github.com/AhooraZen/acpbot/releases/download/bot-core-latest/SHA256SUMS" -o bin/SHA256SUMS
+          (cd bin && grep "  libbot_core-linux-x86_64.so\$" SHA256SUMS | sha256sum -c -)
+          mv bin/libbot_core-linux-x86_64.so bin/libbot_core.so
+          rm -f bin/SHA256SUMS
+          chmod 755 bin/libbot_core.so
+
       - name: Test
         run: bun test --timeout 30000
 

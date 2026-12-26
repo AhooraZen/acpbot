@@ -2,6 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { AcpClient } from "../src/acp/client";
 import type { AcpSessionUpdate } from "../src/acp/types";
 
+const HAS_AGY = Boolean(Bun.which("agy"));
+
 describe("AcpClient live agy acp integration", () => {
 	const acp = new AcpClient({ agyBin: "agy" });
 	let createdSessionId: string | null = null;
@@ -13,7 +15,7 @@ describe("AcpClient live agy acp integration", () => {
 		await acp.shutdown();
 	});
 
-	test("initializes, creates session, changes mode/config, prompts, lists, and closes", async () => {
+	test.skipIf(!HAS_AGY)("initializes, creates session, changes mode/config, prompts, lists, and closes", async () => {
 		const init = await acp.ensureConnected();
 		expect(init.protocolVersion).toBe(1);
 		expect(init.agentInfo?.name).toContain("Antigravity");

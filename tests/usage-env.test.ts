@@ -89,7 +89,7 @@ describe("agy env, usage, and environment parsers", () => {
 		]);
 	});
 
-	test("fetchAgyUsage and fetchAgyEnvironment work against live agy CLI", async () => {
+	test.skipIf(!Bun.which("agy"))("fetchAgyUsage and fetchAgyEnvironment work against live agy CLI", async () => {
 		const proxy = process.env.ACP_PROXY_URL || process.env.ALL_PROXY || "socks5://127.0.0.1:2080";
 		const [usage, envInfo] = await Promise.all([
 			fetchAgyUsage({ agyBin: "agy", proxyUrl: proxy }),
