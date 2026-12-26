@@ -1309,6 +1309,68 @@ export async function handleStatusCommand(ctx: Context, deps: BotDeps): Promise<
 	await dispatchRichReply(ctx, dash.md, { noCollapse: true });
 }
 
+async function probeAndRewindContextUsage(params: {
+	deps: BotDeps;
+	chatId: number;
+	threadId?: number;
+	sessionId: string;
+	cwd: string;
+	title?: string | null;
+}): Promise<{ usage: { used: number; size: number }; wipedSteps: number } | undefined> {
+	const { deps, chatId, threadId, sessionId, cwd, title } = params;
+	const beforeDb = measureSessionContextUsage(sessionId);
+	const probeCutStep = beforeDb && beforeDb.maxStepIdx >= 0 ? beforeDb.maxStepIdx + 1 : -1;
+
+	let probeUsage: { used: number; size: number } | undefined;
+	let cancelled = false;
+	const unsub = deps.acp.onSessionUpdate(sessionId, (update) => {
+		if (update.sessionUpdate === "usage_update" && update.used > 0) {
+			probeUsage = { used: update.used, size: update.size };
+			if (!cancelled) {
+				cancelled = true;
+				deps.acp.cancel(sessionId);
+			}
+		}
+	});
+
+	try {
+		await deps.acp.prompt(sessionId, [{ type: "text", text: "." }]);
+	} catch {
+		// Expected if cancel interrupts the probe stream after usage_update arrived.
+	} finally {
+		unsub();
+	}
+
+	const afterDb = measureSessionContextUsage(sessionId);
+	const resolved =
+		probeUsage ??
+		(afterDb && !afterDb.compactedAfterLastGen
+			? { used: afterDb.used, size: afterDb.size }
+			: undefined);
+
+	let wipedSteps = 0;
+	if (probeCutStep > 0) {
+		await deps.acp.closeSession(sessionId).catch(() => {});
+		const truncated = truncateSessionToStep(sessionId, probeCutStep);
+		if (truncated.ok) wipedSteps = truncated.deletedSteps;
+		await resumeChatSession({
+			deps,
+			chatId,
+			threadId,
+			sessionId,
+			cwd,
+			title,
+		});
+	}
+
+	if (!resolved) {
+		deps.acp.setCachedUsage(sessionId, undefined);
+		return undefined;
+	}
+	deps.acp.setCachedUsage(sessionId, resolved);
+	return { usage: resolved, wipedSteps };
+}
+
 /** Build an on-demand context token measurement card from Antigravity's SQLite DB. */
 export async function buildContextView(deps: BotDeps, chatId: number, threadId?: number) {
 	const key = chatKey(chatId, threadId);
@@ -1356,13 +1418,36 @@ export async function buildContextView(deps: BotDeps, chatId: number, threadId?:
 
 	if (!measured.compactedAfterLastGen) {
 		deps.acp.setCachedUsage(rec.sessionId, { used: measured.used, size: measured.size });
-	} else {
-		deps.acp.setCachedUsage(rec.sessionId, undefined);
+	} else if (cached && cached.used > 0) {
+		const probedSum = resolveContextUsage(cached);
+		const probedBar = renderProgressBar(probedSum.limit > 0 ? Math.min(1, probedSum.used / probedSum.limit) : 0, 12);
+		const md = [
+			"## ◈ Context Usage",
+			"",
+			`<aside>✓ Post-compact probed exact: **${probedSum.ratioText}** (${probedSum.pctText}) — probe auto-rewound.<cite>${escapeCell(sidShort)}</cite></aside>`,
+			"",
+			"| Metric | Value |",
+			"|:-------|:------|",
+			`| **Session** | \`${escapeCell(sidShort)}\` |`,
+			`| **Context** | \`${probedBar}\` **${probedSum.ratioText}** (${probedSum.pctText}) |`,
+			`| **Pre-compact** | ${summary.ratioText} (${summary.pctText}) |`,
+			`| **Saved** | ${formatTokenCount(Math.max(0, summary.used - probedSum.used))} tok |`,
+			"| **Source** | exact probe (rewound) |",
+			"",
+			`<footer>Session ==${sanitizeFooterText(sidShort)}== · checkpoint #${measured.checkpointStepIdx}</footer>`,
+			"",
+			renderButtonRows(buttons),
+		].join("\n");
+		return { md };
 	}
 
 	const asideLine = measured.compactedAfterLastGen
-		? `<aside>◐ Checkpoint step \`${measured.checkpointStepIdx}\` ran after last gen (pre-compact: **${summary.ratioText}**, ${summary.pctText}). Exact post-compact size records on the next model call.<cite>${escapeCell(sidShort)}</cite></aside>`
+		? `<aside>◐ Checkpoint step \`${measured.checkpointStepIdx}\` ran after last gen (pre-compact: **${summary.ratioText}**, ${summary.pctText}). Tap **Exact Probe** to measure and auto-rewind.<cite>${escapeCell(sidShort)}</cite></aside>`
 		: `<aside>✓ Measured directly from SQLite: **${summary.ratioText}** (${summary.pctText}) — zero turns spent.<cite>${escapeCell(sidShort)}</cite></aside>`;
+
+	if (measured.compactedAfterLastGen) {
+		buttons[0]?.unshift({ text: "Exact Probe", data: "ctx:probe", style: "success" });
+	}
 
 	const rows = [
 		["Session", `\`${escapeCell(sidShort)}\``],
@@ -1668,14 +1753,30 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 		}
 	}
 
-	const dbAfter = measureSessionContextUsage(session.sessionId);
+	let dbAfter = measureSessionContextUsage(session.sessionId);
+	let probeWipedSteps = 0;
+	if (dbAfter?.compactedAfterLastGen) {
+		const probed = await probeAndRewindContextUsage({
+			deps,
+			chatId,
+			threadId,
+			sessionId: session.sessionId,
+			cwd: session.cwd,
+			title: deps.store.getOrCreateChatSession(chatKey(chatId, threadId), deps.config.defaultCwd).title,
+		});
+		if (probed) {
+			latestUsage = probed.usage;
+			probeWipedSteps = probed.wipedSteps;
+			dbAfter = measureSessionContextUsage(session.sessionId);
+		}
+	}
 	const afterRaw =
 		deps.acp.getSessionCache(session.sessionId)?.usage ??
 		latestUsage ??
 		(dbAfter && !dbAfter.compactedAfterLastGen
 			? { used: dbAfter.used, size: dbAfter.size }
 			: undefined);
-	if (dbAfter?.compactedAfterLastGen) {
+	if (probeWipedSteps === 0 && dbAfter?.compactedAfterLastGen) {
 		deps.acp.setCachedUsage(session.sessionId, undefined);
 	}
 	const afterCtx = afterRaw ? resolveContextUsage(afterRaw) : undefined;
@@ -1691,6 +1792,9 @@ export async function handleCompactCommand(ctx: Context, deps: BotDeps): Promise
 		const saved = beforeCtx.used - afterCtx.used;
 		rows.push(`| **After** | ${afterCtx.ratioText} (${afterCtx.pctText}) |`);
 		rows.push(`| **Saved** | ${formatTokenCount(saved)} tok |`);
+		if (probeWipedSteps > 0) {
+			rows.push(`| **Probe** | exact · auto-rewound \`${probeWipedSteps}\` steps |`);
+		}
 		takeawayAside = `<aside>✓ Freed **${formatTokenCount(saved)}** tokens — context now at ${afterCtx.pctText}.</aside>`;
 	} else if (beforeCtx) {
 		rows.push("| **After** | _checkpoint written (next call measures exact)_ |");
@@ -2167,6 +2271,30 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				const ack = ctx.answerCallbackQuery().catch(() => {});
 				const view = await buildContextView(deps, chatId, threadId);
 				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
+				return;
+			}
+			if (data === "ctx:probe") {
+				const key = chatKey(chatId, threadId);
+				const rec = deps.store.getOrCreateChatSession(key, deps.config.defaultCwd);
+				if (!rec.sessionId) {
+					await ctx.answerCallbackQuery({ text: "No active session" }).catch(() => {});
+					return;
+				}
+				if (getActiveTurn(chatId, ctx.from?.id)) {
+					await ctx.answerCallbackQuery({ text: "Wait for active turn first", show_alert: true }).catch(() => {});
+					return;
+				}
+				await ctx.answerCallbackQuery({ text: "Probing exact context..." }).catch(() => {});
+				await probeAndRewindContextUsage({
+					deps,
+					chatId,
+					threadId,
+					sessionId: rec.sessionId,
+					cwd: rec.cwd,
+					title: rec.title,
+				});
+				const view = await buildContextView(deps, chatId, threadId);
+				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
 				return;
 			}
 			if (data === "menu:usage") {
