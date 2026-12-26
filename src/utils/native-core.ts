@@ -1,6 +1,6 @@
 import { dlopen, FFIType, ptr, toArrayBuffer } from "bun:ffi";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 interface ClosableFfi {
 	close?: () => void;
@@ -163,27 +163,40 @@ export function mayContainSecretToken(text: string): boolean {
 	return false;
 }
 
-function resolveNativeLibPath(): string | null {
-	const candidates = process.env.BOT_CORE_LIB
-		? [process.env.BOT_CORE_LIB]
-		: [
-				join(process.cwd(), "bin/libbot_core.so"),
-				join(process.cwd(), "target/release/libbot_core.so"),
-				join(process.cwd(), "crates/bot_core/target/release/libbot_core.so"),
-				join(process.cwd(), "target/debug/libbot_core.so"),
-				join(process.cwd(), "crates/bot_core/target/debug/libbot_core.so"),
-				join(process.cwd(), "bin/libbot_core.dylib"),
-				join(process.cwd(), "target/release/libbot_core.dylib"),
-				join(process.cwd(), "target/debug/libbot_core.dylib"),
-				join(process.cwd(), "bin/bot_core.dll"),
-				join(process.cwd(), "target/release/bot_core.dll"),
-				join(process.cwd(), "target/debug/bot_core.dll"),
-				"/home/ahoura/AiChatBot/bin/libbot_core.so",
-			];
+const REPO_ROOT = resolve(import.meta.dir, "../..");
 
-	for (const p of candidates) {
-		if (existsSync(p)) {
-			return p;
+function getPlatformLibNames(): string[] {
+	switch (process.platform) {
+		case "win32":
+			return ["bot_core.dll", "libbot_core.so", "libbot_core.dylib"];
+		case "darwin":
+			return ["libbot_core.dylib", "libbot_core.so", "bot_core.dll"];
+		default:
+			return ["libbot_core.so", "libbot_core.dylib", "bot_core.dll"];
+	}
+}
+
+function resolveNativeLibPath(): string | null {
+	if (process.env.BOT_CORE_LIB) {
+		return existsSync(process.env.BOT_CORE_LIB) ? process.env.BOT_CORE_LIB : null;
+	}
+
+	const roots = REPO_ROOT === process.cwd() ? [REPO_ROOT] : [REPO_ROOT, process.cwd()];
+	const relDirs = [
+		"bin",
+		"target/release",
+		"crates/bot_core/target/release",
+		"target/debug",
+		"crates/bot_core/target/debug",
+	];
+	for (const libName of getPlatformLibNames()) {
+		for (const root of roots) {
+			for (const relDir of relDirs) {
+				const candidate = join(root, relDir, libName);
+				if (existsSync(candidate)) {
+					return candidate;
+				}
+			}
 		}
 	}
 	return null;
@@ -410,7 +423,8 @@ function loadUnifiedFfi(): UnifiedCoreFfi | null {
 		const loaded = openUnifiedFfi(libPath);
 		cachedUnifiedFfi = retainFfiHandle(loaded);
 		return loaded;
-	} catch {
+	} catch (err) {
+		console.warn(`[native-core] Failed to load full FFI table from ${libPath}:`, err);
 		try {
 			const loaded = dlopen(libPath, {
 				fast_clean_xml_tags: UNIFIED_CORE_FFI_DEFS.fast_clean_xml_tags,
@@ -422,11 +436,16 @@ function loadUnifiedFfi(): UnifiedCoreFfi | null {
 			}) as unknown as UnifiedCoreFfi;
 			cachedUnifiedFfi = retainFfiHandle(loaded);
 			return loaded;
-		} catch {
+		} catch (fallbackErr) {
+			console.warn(`[native-core] Failed to load fallback FFI subset from ${libPath}:`, fallbackErr);
 			cachedUnifiedFfi = null;
 			return null;
 		}
 	}
+}
+
+export function getResolvedNativeLibPath(): string | null {
+	return resolveNativeLibPath();
 }
 
 export function isNativeFfiAvailable(): boolean {
