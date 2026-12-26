@@ -3,7 +3,7 @@ import { join, relative, resolve, sep } from "node:path";
 import type { Bot, Context } from "grammy";
 import type { Message } from "grammy/types";
 import type { AcpSessionSummary } from "../acp/types";
-import { readSessionPrompts, type SessionPromptEntry } from "../acp/sessions";
+import { readSessionPrompts, type SessionPromptEntry, truncateSessionToStep } from "../acp/sessions";
 import { formatTokenCount, fetchAgyEnvironment, fetchAgyUsage, resolveContextUsage } from "../acp/usage";
 import { dispatchRichEdit, dispatchRichReply } from "../telegram/commands/rich-reply";
 import { chatKey, normalizeThreadId } from "../store";
@@ -1144,6 +1144,7 @@ function buildUndoConfirmView(
 	}
 	const page = Math.floor(globalIdx / UNDO_PER_PAGE);
 	const rollbackCount = globalIdx + 1;
+	const keptCount = Math.max(0, prompts.length - rollbackCount);
 	const preview = escapeCell(clipInlineText(entry.text, 280));
 	const copyVal = entry.text.length <= 250 ? entry.text : entry.text.slice(0, 250);
 	const when = formatIsoTimestampTag(entry.createdAt);
@@ -1151,14 +1152,14 @@ function buildUndoConfirmView(
 	const md = [
 		"### ↩ Confirm Undo",
 		"",
-		`<aside>⚠︎ Rolling back **${rollbackCount}** prompt${rollbackCount === 1 ? "" : "s"} (from latest back to **#${rollbackCount}**).<cite>${when}</cite></aside>`,
+		`<aside>⚠︎ Wipes **#${rollbackCount}** and everything after it (**${rollbackCount}** prompt${rollbackCount === 1 ? "" : "s"} removed · **${keptCount}** earlier kept).<cite>${when}</cite></aside>`,
 		"",
 		`> ${preview}`,
 		"",
-		"<footer>Opens a clean session keeping your settings · copy prompt button included for ==instant resend==</footer>",
+		"<footer>Rewinds the conversation in place · copy button included for ==instant edit & resend==</footer>",
 		"",
 		renderButtonRows([
-			[{ text: `↩ Undo #${rollbackCount} & Start Fresh`, data: `undo:confirm:${globalIdx}`, style: "danger" }],
+			[{ text: `↩ Undo from #${rollbackCount}`, data: `undo:confirm:${globalIdx}`, style: "danger" }],
 			[
 				{ text: "⌘ Copy Prompt", type: "copy_text", copyText: copyVal, style: "success" },
 				{ text: "← Cancel", data: `undo:page:${page}` },
@@ -2111,46 +2112,78 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 				const oldSid = rec.sessionId;
 				const prompts = oldSid ? await getUndoPrompts(deps, key, oldSid, true) : [];
 				const target = prompts[globalIdx];
-				if (!target) {
+				if (!target || !oldSid) {
 					await ctx.answerCallbackQuery({ text: "Prompt list expired, refresh /undo" }).catch(() => {});
 					return;
 				}
-				if (oldSid) {
-					await deps.acp.closeSession(oldSid).catch(() => {});
-				}
-				const handle = await startFreshChatSession({
-					deps,
-					chatId,
-					threadId,
-					cwd: rec.cwd,
-					additionalDirs: rec.additionalDirs,
-				});
+				const rollbackCount = globalIdx + 1;
+				const keptCount = Math.max(0, prompts.length - rollbackCount);
+
+				await deps.acp.closeSession(oldSid).catch(() => {});
+				const truncated = truncateSessionToStep(oldSid, target.stepIndex);
 				sessionPageCache.delete(key);
 				undoPromptCache.delete(key);
+
+				let activeSid = oldSid;
+				let rewoundInPlace = false;
+				if (truncated.ok && truncated.remainingSteps > 0) {
+					await resumeChatSession({
+						deps,
+						chatId,
+						threadId,
+						sessionId: oldSid,
+						cwd: rec.cwd,
+						title: rec.title,
+					});
+					rewoundInPlace = true;
+				} else {
+					const fresh = await startFreshChatSession({
+						deps,
+						chatId,
+						threadId,
+						cwd: rec.cwd,
+						additionalDirs: rec.additionalDirs,
+					});
+					activeSid = fresh.sessionId;
+				}
+
 				const copyVal = target.text.length <= 250 ? target.text : target.text.slice(0, 250);
+				const asideText = rewoundInPlace
+					? `◈ Rewound in place — kept **${keptCount}** earlier prompt${keptCount === 1 ? "" : "s"}, wiped **${truncated.deletedSteps}** step${truncated.deletedSteps === 1 ? "" : "s"} from step \`${target.stepIndex}\`.`
+					: truncated.ok
+						? `◈ Undid the first prompt — conversation cleared and fresh session \`${escapeCell(activeSid.slice(0, 8))}\` started.`
+						: `⚠︎ Could not truncate DB (${escapeCell(truncated.error ?? "unknown")}) — started fresh session \`${escapeCell(activeSid.slice(0, 8))}\`.`;
+
 				const md = [
-					"### ✓ Undone & Ready",
+					"### ✓ Conversation Rewound",
 					"",
-					`<aside>◈ Rolled back **${globalIdx + 1}** prompt${globalIdx === 0 ? "" : "s"}. Fresh session \`${escapeCell(handle.sessionId.slice(0, 8))}\` started with your settings.<cite>Previous session preserved</cite></aside>`,
+					`<aside>${asideText}<cite>${escapeCell(activeSid.slice(0, 8))}</cite></aside>`,
 					"",
-					`<details><summary>≡ Undone prompt (#${globalIdx + 1})</summary>`,
+					"| Field | Value |",
+					"|:------|:------|",
+					`| **Session** | \`${escapeCell(activeSid.slice(0, 8))}\` |`,
+					`| **Prompts removed** | **${rollbackCount}** |`,
+					`| **Prompts kept** | **${rewoundInPlace ? keptCount : 0}** |`,
+					...(truncated.ok ? [`| **Steps remaining** | \`${truncated.remainingSteps}\` |`] : []),
+					"",
+					`<details><summary>≡ Undone prompt (#${rollbackCount})</summary>`,
 					"",
 					target.text,
 					"",
 					"</details>",
 					"",
-					"<footer>Tap Copy Prompt to edit & resend · ==old session still in /sessions==</footer>",
+					"<footer>Tap Copy Prompt to edit & resend · ==earlier context preserved==</footer>",
 					"",
 					renderButtonRows([
 						[{ text: "⌘ Copy Prompt", type: "copy_text", copyText: copyVal, style: "primary" }],
 						[
+							{ text: "↩ Undo More", data: "menu:undo" },
 							{ text: "Status", data: "menu:status", style: "success" },
-							{ text: "Sessions", data: "menu:sessions" },
 						],
 					]),
 				].join("\n");
 				await Promise.all([
-					ctx.answerCallbackQuery({ text: `Undone to #${globalIdx + 1}` }).catch(() => {}),
+					ctx.answerCallbackQuery({ text: rewoundInPlace ? `Rewound to step ${target.stepIndex}` : `Undone #${rollbackCount}` }).catch(() => {}),
 					dispatchRichEdit(ctx, msgId, md, { noCollapse: true }),
 				]);
 				return;

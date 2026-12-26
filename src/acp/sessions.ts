@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AcpSessionSummary } from "./types";
@@ -250,6 +250,127 @@ export function readSessionPrompts(
 	}
 	entries.reverse();
 	return entries;
+}
+
+export interface TruncateSessionResult {
+	readonly ok: boolean;
+	readonly deletedSteps: number;
+	readonly remainingSteps: number;
+	readonly transcriptLinesKept: number;
+	readonly error?: string;
+}
+
+function truncateTranscriptFile(filePath: string, cutStepIndex: number): number {
+	if (!existsSync(filePath)) return 0;
+	const lines = readFileSync(filePath, "utf8").split("\n");
+	const kept: string[] = [];
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		if (!line || !line.trim()) continue;
+		try {
+			const obj = JSON.parse(line) as { step_index?: unknown };
+			if (typeof obj.step_index === "number" && obj.step_index >= cutStepIndex) {
+				continue;
+			}
+		} catch {
+			// Keep malformed lines intact rather than dropping unknown data
+		}
+		kept.push(line);
+	}
+	writeFileSync(filePath, kept.length > 0 ? `${kept.join("\n")}\n` : "", "utf8");
+	return kept.length;
+}
+
+/**
+ * Rewinds a closed Antigravity conversation in place by deleting `steps` with
+ * `idx >= cutStepIndex` from `<appDataDir>/conversations/<sessionId>.db` and
+ * trimming `transcript.jsonl` / `transcript_full.jsonl` to match.
+ * Caller MUST close the ACP session first so WAL is flushed cleanly.
+ */
+export function truncateSessionToStep(
+	sessionId: string,
+	cutStepIndex: number,
+	explicitAppDataDir?: string,
+): TruncateSessionResult {
+	if (!SAFE_SESSION_ID_RE.test(sessionId)) {
+		return { ok: false, deletedSteps: 0, remainingSteps: 0, transcriptLinesKept: 0, error: "Invalid session ID" };
+	}
+	if (!Number.isInteger(cutStepIndex) || cutStepIndex < 0) {
+		return { ok: false, deletedSteps: 0, remainingSteps: 0, transcriptLinesKept: 0, error: "Invalid step index" };
+	}
+	const appDataDir = resolveAppDataDir(explicitAppDataDir);
+	if (!appDataDir) {
+		return { ok: false, deletedSteps: 0, remainingSteps: 0, transcriptLinesKept: 0, error: "Missing app data dir" };
+	}
+
+	const convDbPath = join(appDataDir, "conversations", `${sessionId}.db`);
+	if (!existsSync(convDbPath)) {
+		return { ok: false, deletedSteps: 0, remainingSteps: 0, transcriptLinesKept: 0, error: "Conversation DB not found" };
+	}
+
+	let deletedSteps = 0;
+	let remainingSteps = 0;
+	let lastUserStepIdx = -1;
+	let db: Database | undefined;
+	try {
+		db = new Database(convDbPath);
+		const delRes = db.run("DELETE FROM steps WHERE idx >= ?", [cutStepIndex]);
+		deletedSteps = delRes.changes;
+		const remRow = db.query("SELECT COUNT(*) as c FROM steps").get() as { c: number } | null;
+		remainingSteps = remRow?.c ?? 0;
+		const lastUserRow = db
+			.query("SELECT MAX(idx) as m FROM steps WHERE step_type = 14")
+			.get() as { m: number | null } | null;
+		lastUserStepIdx = typeof lastUserRow?.m === "number" ? lastUserRow.m : -1;
+		db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+	} catch (err) {
+		return {
+			ok: false,
+			deletedSteps: 0,
+			remainingSteps: 0,
+			transcriptLinesKept: 0,
+			error: err instanceof Error ? err.message : String(err),
+		};
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// Ignore close errors
+		}
+	}
+
+	const logsDir = join(appDataDir, "brain", sessionId, ".system_generated", "logs");
+	let transcriptLinesKept = 0;
+	try {
+		transcriptLinesKept = truncateTranscriptFile(join(logsDir, "transcript.jsonl"), cutStepIndex);
+		truncateTranscriptFile(join(logsDir, "transcript_full.jsonl"), cutStepIndex);
+	} catch {
+		// Transcript trim failure should not hide a successful DB rewind
+	}
+
+	// Best-effort sync of summary DB metadata
+	const summaryDbPath = join(appDataDir, "conversation_summaries.db");
+	if (existsSync(summaryDbPath)) {
+		let sdb: Database | undefined;
+		try {
+			sdb = new Database(summaryDbPath);
+			sdb.run(
+				"UPDATE conversation_summaries SET step_count = ?, last_user_input_step_index = ? WHERE conversation_id = ?",
+				[remainingSteps, lastUserStepIdx, sessionId],
+			);
+		} catch {
+			// Non-fatal if summary DB is locked or schema differs
+		} finally {
+			try {
+				sdb?.close();
+			} catch {
+				// Ignore close errors
+			}
+		}
+	}
+
+	localDbCache.delete(summaryDbPath);
+	return { ok: true, deletedSteps, remainingSteps, transcriptLinesKept };
 }
 
 export function mergeSessionsWithLocalDb(
