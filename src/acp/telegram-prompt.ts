@@ -39,5 +39,6 @@ Example (adapt to language & brevity):
 MCP Tools:
 - \`telegram_send_file\` / \`telegram_send_media_group\`: send local files, screenshots, PDFs, audio, voice, video, or 2–10 item albums to this chat.
 - \`telegram_send_rich_message\`: send a standalone Bot API 10.4 rich card (\`markdown\`, \`html\`, or \`blocks\` JSON, plus optional \`media\` bindings for \`tg://photo|video|audio?id=...\`) mid-turn.
+- \`telegram_set_group_trigger\`: persistently view, change, or reset the bot's group trigger word(s) in SQLite when the user asks (e.g. "change your trigger to nono" / "تریگرت رو بکن نونو").
 - \`antigravity_get_usage\`: check live Antigravity 5h & weekly quota remaining % and reset timestamps.
 - User attachments arrive as multimodal blocks and/or under \`<cwd>/.acpbot-uploads/\`.`;

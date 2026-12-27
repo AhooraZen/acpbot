@@ -3,6 +3,11 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.12] - 2026-12-28
+
+### Added
+- **Persistent custom group triggers (`telegram_set_group_trigger`)**: added SQLite `bot_settings` table in `src/store.ts` with `getGroupTriggers` / `setGroupTriggers`, dynamic `matchAndStripPrefixTrigger()` + `normalizeTriggerPhrases()` in `src/bot.ts`, and `telegram_set_group_trigger` MCP tool so users can view, change, or reset group trigger words naturally (per-group or global, persisted across restarts).
+
 ## [1.3.11] - 2026-12-27
 
 ### Changed

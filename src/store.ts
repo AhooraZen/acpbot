@@ -119,6 +119,9 @@ export class SessionStore {
 	private readonly stmtClearSession: Statement<unknown, [number, string]>;
 	private readonly stmtUpdateDirs: Statement<unknown, [string, number, string]>;
 	private readonly stmtClearDirs: Statement<unknown, [number, string]>;
+	private readonly stmtGetSetting: Statement<{ value: string }, [string]>;
+	private readonly stmtSetSetting: Statement<unknown, [string, string, number]>;
+	private readonly stmtDeleteSetting: Statement<unknown, [string]>;
 
 	constructor(dataDir: string) {
 		mkdirSync(dataDir, { recursive: true });
@@ -138,6 +141,11 @@ export class SessionStore {
 				mode_id TEXT,
 				thought_level TEXT,
 				title TEXT,
+				updated_at INTEGER NOT NULL
+			);
+			CREATE TABLE IF NOT EXISTS bot_settings (
+				key TEXT PRIMARY KEY,
+				value TEXT NOT NULL,
 				updated_at INTEGER NOT NULL
 			);
 		`);
@@ -191,6 +199,19 @@ export class SessionStore {
 		);
 		this.stmtClearDirs = this.db.query<unknown, [number, string]>(
 			"UPDATE chat_sessions SET additional_dirs = '[]', updated_at = ? WHERE chat_key = ?",
+		);
+		this.stmtGetSetting = this.db.query<{ value: string }, [string]>(
+			"SELECT value FROM bot_settings WHERE key = ?",
+		);
+		this.stmtSetSetting = this.db.query<unknown, [string, string, number]>(
+			`INSERT INTO bot_settings (key, value, updated_at)
+			 VALUES (?1, ?2, ?3)
+			 ON CONFLICT(key) DO UPDATE SET
+				value = excluded.value,
+				updated_at = excluded.updated_at`,
+		);
+		this.stmtDeleteSetting = this.db.query<unknown, [string]>(
+			"DELETE FROM bot_settings WHERE key = ?",
 		);
 	}
 
@@ -297,6 +318,53 @@ export class SessionStore {
 		);
 	}
 
+	getSetting(key: string): string | null {
+		return this.stmtGetSetting.get(key)?.value ?? null;
+	}
+
+	setSetting(key: string, value: string | null): void {
+		if (value === null) {
+			this.stmtDeleteSetting.run(key);
+			return;
+		}
+		this.stmtSetSetting.run(key, value, Date.now());
+	}
+
+	/**
+	 * Read persisted group trigger phrases for a group chat (per-chat override -> global -> null).
+	 * Returns null when no custom override is stored so callers fall back to default trigger phrases.
+	 */
+	getGroupTriggers(chatId: number): string[] | null {
+		const parseStored = (raw: string | null): string[] | null => {
+			if (!raw) return null;
+			try {
+				const parsed = JSON.parse(raw) as unknown;
+				if (!Array.isArray(parsed)) return null;
+				const cleaned = parsed
+					.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+					.map((x) => x.trim());
+				return cleaned.length > 0 ? cleaned : null;
+			} catch {
+				return null;
+			}
+		};
+		if (chatId < 0) {
+			const chatOverride = parseStored(this.getSetting(`group_triggers:${chatId}`));
+			if (chatOverride) return chatOverride;
+		}
+		return parseStored(this.getSetting("group_triggers:global"));
+	}
+
+	/** Persist or clear custom group trigger phrases for a specific group chat or globally. */
+	setGroupTriggers(scope: "global" | number, triggers: readonly string[] | null): void {
+		const key = scope === "global" ? "group_triggers:global" : `group_triggers:${scope}`;
+		if (!triggers || triggers.length === 0) {
+			this.setSetting(key, null);
+			return;
+		}
+		this.setSetting(key, JSON.stringify(triggers));
+	}
+
 	close(): void {
 		this.stmtGet.finalize();
 		this.stmtInsertDefault.finalize();
@@ -306,6 +374,9 @@ export class SessionStore {
 		this.stmtClearSession.finalize();
 		this.stmtUpdateDirs.finalize();
 		this.stmtClearDirs.finalize();
+		this.stmtGetSetting.finalize();
+		this.stmtSetSetting.finalize();
+		this.stmtDeleteSetting.finalize();
 		this.db.close();
 	}
 }

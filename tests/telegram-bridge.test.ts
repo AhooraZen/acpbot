@@ -74,6 +74,7 @@ describe("TelegramMcpBridge and send-file", () => {
 			"telegram_send_media_group",
 			"telegram_send_rich_message",
 			"antigravity_get_usage",
+			"telegram_set_group_trigger",
 		]);
 
 		const imgPath = join(tmpDir, "chart.png");

@@ -51,28 +51,66 @@ const TRIGGER_BOUNDARY_RE = /^[\s\u200c\u200d.,!?؟،؛:\-_]+/;
 const FAST_CMD_RE = /^\/([a-z]+)(?:@\S+)?(?:\s|$)/i;
 const GROUP_CMD_RE = /^\/([^\s@]+)(?:@([^\s@]+))?/;
 
-const NORMALIZED_TRIGGER_PHRASES = GROUP_TRIGGER_PHRASES.map((raw) => {
-	const isLatin = /^[a-z]/i.test(raw);
-	const lower = raw.toLowerCase();
-	return {
-		raw,
-		lower,
-		len: raw.length,
-		isLatin,
-		firstLowerCode: lower.charCodeAt(0),
-		firstUpperCode: raw.toUpperCase().charCodeAt(0),
-	} as const;
-});
+interface NormalizedTriggerPhrase {
+	readonly raw: string;
+	readonly lower: string;
+	readonly len: number;
+	readonly isLatin: boolean;
+	readonly firstLowerCode: number;
+	readonly firstUpperCode: number;
+}
+
+const MAX_GROUP_TRIGGERS = 5;
+const MAX_TRIGGER_LEN = 32;
+
+export function normalizeTriggerPhrases(input: readonly string[]): string[] {
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const item of input) {
+		const trimmed = item.trim().replace(/^[@/]+/, "").trim();
+		if (!trimmed || trimmed.length > MAX_TRIGGER_LEN) continue;
+		const dedupeKey = trimmed.toLowerCase();
+		if (seen.has(dedupeKey)) continue;
+		seen.add(dedupeKey);
+		out.push(trimmed);
+		if (out.length >= MAX_GROUP_TRIGGERS) break;
+	}
+	return out;
+}
+
+function compileTriggerPhrases(phrases: readonly string[]): NormalizedTriggerPhrase[] {
+	return phrases.map((raw) => {
+		const isLatin = /^[a-z]/i.test(raw);
+		const lower = raw.toLowerCase();
+		return {
+			raw,
+			lower,
+			len: raw.length,
+			isLatin,
+			firstLowerCode: lower.charCodeAt(0),
+			firstUpperCode: raw.toUpperCase().charCodeAt(0),
+		};
+	});
+}
+
+const DEFAULT_NORMALIZED_TRIGGERS = compileTriggerPhrases(GROUP_TRIGGER_PHRASES);
 
 /** Match a leading group trigger word (case-insensitive, word/punctuation bounded) and strip it. */
-export function matchAndStripPrefixTrigger(text: string): {
+export function matchAndStripPrefixTrigger(
+	text: string,
+	customPhrases?: readonly string[],
+): {
 	readonly matched: boolean;
 	readonly stripped: string;
 } {
 	const trimmed = text.trim();
 	if (!trimmed) return { matched: false, stripped: text };
+	const compiled =
+		customPhrases && customPhrases.length > 0
+			? compileTriggerPhrases(customPhrases)
+			: DEFAULT_NORMALIZED_TRIGGERS;
 	const firstCode = trimmed.charCodeAt(0);
-	for (const phrase of NORMALIZED_TRIGGER_PHRASES) {
+	for (const phrase of compiled) {
 		if (trimmed.length < phrase.len) continue;
 		if (phrase.isLatin) {
 			if (firstCode !== phrase.firstLowerCode && firstCode !== phrase.firstUpperCode) continue;
@@ -137,6 +175,41 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 	const mcpBridge = new TelegramMcpBridge(bot.api, config.telegramApiRoot, {
 		agyBin: config.agyBin,
 		proxyUrl: config.acpProxyUrl,
+		onSetGroupTrigger: ({ chatId, triggers, scope, reset, getOnly }) => {
+			const resolvedScope: "chat" | "global" =
+				scope === "global" || (scope === undefined && chatId > 0) ? "global" : "chat";
+			const storeScope: "global" | number = resolvedScope === "global" ? "global" : chatId;
+			if (getOnly) {
+				const stored = store.getGroupTriggers(chatId);
+				return {
+					ok: true,
+					scope: resolvedScope,
+					triggers: stored ?? [...GROUP_TRIGGER_PHRASES],
+					isDefault: stored === null,
+				};
+			}
+			if (reset) {
+				store.setGroupTriggers(storeScope, null);
+				const effective = store.getGroupTriggers(chatId);
+				return {
+					ok: true,
+					scope: resolvedScope,
+					triggers: effective ?? [...GROUP_TRIGGER_PHRASES],
+					isDefault: effective === null,
+				};
+			}
+			const cleaned = normalizeTriggerPhrases(triggers ?? []);
+			if (cleaned.length === 0) {
+				throw new Error("Trigger cannot be empty (1-32 chars, up to 5 triggers).");
+			}
+			store.setGroupTriggers(storeScope, cleaned);
+			return {
+				ok: true,
+				scope: resolvedScope,
+				triggers: cleaned,
+				isDefault: false,
+			};
+		},
 	});
 	mcpBridge.start();
 	acp.onPermissionRequest((req) => permissions.handleRequest(req));
@@ -195,19 +268,20 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 		return pendingMe;
 	};
 
-	const BARE_TRIGGER_HINT = `Send a prompt after \`${GROUP_TRIGGER_PHRASES[0]}\`, reply to my message, or @mention me.`;
 	const sendBareTriggerHint = async (
 		api: Bot["api"],
 		userId: number,
 		groupChatId: number,
 		threadId: number | undefined,
 		replyMsgId: number,
+		activeTrigger: string,
 	): Promise<void> => {
 		const now = Date.now();
 		const until = emptyTriggerCooldowns.get(userId);
 		if (until && until > now) return;
 		setBoundedExpiry(emptyTriggerCooldowns, userId, now + EMPTY_TRIGGER_COOLDOWN_MS);
-		await sendRichMessage(api, groupChatId, BARE_TRIGGER_HINT, {
+		const hint = `Send a prompt after \`${activeTrigger}\`, reply to my message, or @mention me.`;
+		await sendRichMessage(api, groupChatId, hint, {
 			threadId,
 			replyMsgId,
 			noCollapse: true,
@@ -342,11 +416,19 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 				}
 			}
 
+			const activeTriggers = store.getGroupTriggers(groupChatId) ?? GROUP_TRIGGER_PHRASES;
 			if (!addressed && trimmedContent) {
-				const prefixMatch = matchAndStripPrefixTrigger(trimmedContent);
+				const prefixMatch = matchAndStripPrefixTrigger(trimmedContent, activeTriggers);
 				if (prefixMatch.matched) {
 					if (!prefixMatch.stripped && !replyTo) {
-						await sendBareTriggerHint(ctx.api, userId, groupChatId, threadId, msg.message_id);
+						await sendBareTriggerHint(
+							ctx.api,
+							userId,
+							groupChatId,
+							threadId,
+							msg.message_id,
+							activeTriggers[0] ?? GROUP_TRIGGER_PHRASES[0],
+						);
 						return;
 					}
 					if ("text" in msg && typeof msg.text === "string") {
@@ -367,7 +449,14 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 					mentionRegex.lastIndex = 0;
 					const strippedMention = trimmedContent.replace(mentionRegex, "").trim();
 					if (!strippedMention && !replyTo) {
-						await sendBareTriggerHint(ctx.api, userId, groupChatId, threadId, msg.message_id);
+						await sendBareTriggerHint(
+							ctx.api,
+							userId,
+							groupChatId,
+							threadId,
+							msg.message_id,
+							activeTriggers[0] ?? GROUP_TRIGGER_PHRASES[0],
+						);
 						return;
 					}
 					if ("text" in msg && typeof msg.text === "string") {

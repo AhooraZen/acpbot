@@ -384,11 +384,62 @@ const TOOLS_LIST = [
 			properties: {},
 		},
 	},
+	{
+		name: "telegram_set_group_trigger",
+		description:
+			"Persistently view, change, or reset the bot's group trigger word(s) in SQLite (survives restarts). Use whenever the user asks to change, check, or reset your trigger word in groups (e.g. 'change your trigger to nono' or 'تریگرت رو بکن نونو').",
+		inputSchema: {
+			type: "object",
+			properties: {
+				trigger: {
+					type: "string",
+					description:
+						"Single new trigger word/phrase (e.g. 'نونو' or 'jarvis'). Pass 'reset' or 'default' to restore the default trigger.",
+				},
+				triggers: {
+					type: "array",
+					items: { type: "string" },
+					maxItems: 5,
+					description: "Optional list of trigger words/phrases (replaces current list).",
+				},
+				scope: {
+					type: "string",
+					enum: ["chat", "global"],
+					description:
+						"Scope: 'chat' (current group only) or 'global' (all groups without an override). Defaults to 'chat' in groups and 'global' in private chat.",
+				},
+				reset: {
+					type: "boolean",
+					description: "Set true to reset back to the default trigger.",
+				},
+				get_only: {
+					type: "boolean",
+					description: "Set true to read currently active trigger(s) without modifying them.",
+				},
+			},
+		},
+	},
 ] as const;
+
+export interface GroupTriggerToolParams {
+	readonly chatId: number;
+	readonly triggers?: readonly string[];
+	readonly scope?: "chat" | "global";
+	readonly reset?: boolean;
+	readonly getOnly?: boolean;
+}
+
+export interface GroupTriggerToolResult {
+	readonly ok: boolean;
+	readonly scope: "chat" | "global";
+	readonly triggers: readonly string[];
+	readonly isDefault: boolean;
+}
 
 export interface TelegramMcpBridgeOptions {
 	readonly agyBin?: string;
 	readonly proxyUrl?: string;
+	readonly onSetGroupTrigger?: (params: GroupTriggerToolParams) => GroupTriggerToolResult;
 }
 
 /** Loopback HTTP MCP bridge so Antigravity ACP can send files directly to Telegram. */
@@ -397,6 +448,7 @@ export class TelegramMcpBridge {
 	private readonly apiRoot: string;
 	private readonly agyBin: string;
 	private readonly proxyUrl?: string;
+	private readonly onSetGroupTrigger?: (params: GroupTriggerToolParams) => GroupTriggerToolResult;
 	private readonly secret: string;
 	private readonly targets = new Map<string, TelegramBridgeTarget>();
 	private server: Server<undefined> | null = null;
@@ -406,6 +458,7 @@ export class TelegramMcpBridge {
 		this.apiRoot = apiRoot;
 		this.agyBin = options?.agyBin ?? "agy";
 		this.proxyUrl = options?.proxyUrl;
+		this.onSetGroupTrigger = options?.onSetGroupTrigger;
 		this.secret = randomBytes(16).toString("hex");
 	}
 
@@ -706,6 +759,42 @@ export class TelegramMcpBridge {
 					proxyUrl: this.proxyUrl,
 				});
 				return { content: [{ type: "text", text: JSON.stringify(usage) }] };
+			}
+			if (name === "telegram_set_group_trigger") {
+				if (!this.onSetGroupTrigger) {
+					return {
+						isError: true,
+						content: [{ type: "text", text: "Error: group trigger updates are not configured" }],
+					};
+				}
+				const args = z
+					.object({
+						trigger: z.string().optional(),
+						triggers: z.array(z.string()).max(5).optional(),
+						scope: z.enum(["chat", "global"]).optional(),
+						reset: z.boolean().optional(),
+						get_only: z.boolean().optional(),
+					})
+					.parse(rawArgs ?? {});
+				const getOnly = Boolean(args.get_only);
+				let reset = Boolean(args.reset);
+				let triggers = args.triggers;
+				if (!triggers && typeof args.trigger === "string") {
+					const trimmed = args.trigger.trim();
+					if (/^(reset|default)$/i.test(trimmed)) {
+						reset = true;
+					} else if (trimmed) {
+						triggers = [trimmed];
+					}
+				}
+				const result = this.onSetGroupTrigger({
+					chatId: target.chatId,
+					triggers,
+					scope: args.scope,
+					reset,
+					getOnly,
+				});
+				return { content: [{ type: "text", text: JSON.stringify(result) }] };
 			}
 			return {
 				isError: true,
