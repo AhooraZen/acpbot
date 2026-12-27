@@ -398,14 +398,15 @@ export async function buildPromptFromMessages(params: {
 	messages: readonly Message[];
 	cwd: string;
 	overrideText?: string;
+	selfBotId?: number;
 }): Promise<AcpContentBlock[]> {
-	const { api, config, messages, cwd, overrideText } = params;
+	const { api, config, messages, cwd, overrideText, selfBotId } = params;
 	const primary = messages[0];
 	if (!primary) return [];
 
 	const blocks: AcpContentBlock[] = [];
 	const notes: string[] = [];
-	const quotePrefix = formatReplyContextPrefix(primary);
+	const quotePrefix = formatReplyContextPrefix(primary, { selfBotId });
 	const ensureUploadDir = createUploadDirEnsurer(cwd);
 
 	const captions = messages
@@ -480,6 +481,7 @@ export async function buildPromptFromMessage(params: {
 	msg: Message;
 	cwd: string;
 	overrideText?: string;
+	selfBotId?: number;
 }): Promise<AcpContentBlock[]> {
 	return buildPromptFromMessages({
 		api: params.api,
@@ -487,5 +489,6 @@ export async function buildPromptFromMessage(params: {
 		messages: [params.msg],
 		cwd: params.cwd,
 		overrideText: params.overrideText,
+		selfBotId: params.selfBotId,
 	});
 }

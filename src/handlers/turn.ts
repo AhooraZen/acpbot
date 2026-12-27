@@ -553,6 +553,7 @@ async function executeTurn(
 				messages,
 				cwd: storedRec.cwd,
 				overrideText,
+				selfBotId: ctx.me?.id,
 			}),
 		]);
 		sessionId = session.sessionId;

@@ -3,6 +3,11 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.11] - 2026-12-27
+
+### Changed
+- **Skip duplicate self-bot reply dumps**: `formatReplyContextPrefix()` in `src/telegram/utils/quote.ts` skips the full `> [Replying to message]` prefix when replying directly to this bot's own message (already in session history). Explicit partial quotes and replies to other bots/users remain included.
+
 ## [1.3.10] - 2026-12-27
 
 ### Changed

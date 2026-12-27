@@ -89,4 +89,68 @@ describe("multimodal media ingress", () => {
 		const replyText = replyBlocks.find((b) => b.type === "text");
 		expect(replyText?.type === "text" && replyText.text).toContain("Replied message:");
 	});
+
+	test("skips full [Replying to message] dump when replying to this bot itself, keeps other bots and explicit quotes", async () => {
+		const selfBotId = 999_001;
+		const selfBotReply = {
+			message_id: 10,
+			date: 1_700_000_010,
+			chat: { id: 7142972906, type: "private", first_name: "Ahoura" },
+			from: { id: selfBotId, is_bot: true, first_name: "AgyAcp" },
+			text: "HUGE PREVIOUS BOT RESPONSE ALREADY IN HISTORY",
+		} as unknown as Message;
+
+		const replyToSelfMsg = {
+			message_id: 11,
+			date: 1_700_000_011,
+			chat: { id: 7142972906, type: "private", first_name: "Ahoura" },
+			text: "continue from that",
+			reply_to_message: selfBotReply,
+		} as unknown as Message;
+
+		const selfBlocks = await buildPromptFromMessages({
+			api: mockApi,
+			config: mockConfig,
+			messages: [replyToSelfMsg],
+			cwd: cwdDir,
+			selfBotId,
+		});
+		const selfText = selfBlocks.find((b) => b.type === "text");
+		expect(selfText?.type === "text" && selfText.text).toBe("continue from that");
+		expect(selfText?.type === "text" && selfText.text).not.toContain("[Replying to message]");
+		expect(selfText?.type === "text" && selfText.text).not.toContain("HUGE PREVIOUS BOT RESPONSE");
+
+		// Replying to a different bot still includes its text
+		const otherBotReply = {
+			...selfBotReply,
+			from: { id: 888_002, is_bot: true, first_name: "OtherBot" },
+			text: "OTHER BOT MESSAGE",
+		} as unknown as Message;
+		const otherBlocks = await buildPromptFromMessages({
+			api: mockApi,
+			config: mockConfig,
+			messages: [{ ...replyToSelfMsg, reply_to_message: otherBotReply } as unknown as Message],
+			cwd: cwdDir,
+			selfBotId,
+		});
+		const otherText = otherBlocks.find((b) => b.type === "text");
+		expect(otherText?.type === "text" && otherText.text).toContain("[Replying to message]");
+		expect(otherText?.type === "text" && otherText.text).toContain("OTHER BOT MESSAGE");
+
+		// Explicit partial quote on a self-bot message is still preserved
+		const quotedSelfMsg = {
+			...replyToSelfMsg,
+			quote: { text: "specific snippet", position: 0 },
+		} as unknown as Message;
+		const quotedBlocks = await buildPromptFromMessages({
+			api: mockApi,
+			config: mockConfig,
+			messages: [quotedSelfMsg],
+			cwd: cwdDir,
+			selfBotId,
+		});
+		const quotedText = quotedBlocks.find((b) => b.type === "text");
+		expect(quotedText?.type === "text" && quotedText.text).toContain("[Quoted message]");
+		expect(quotedText?.type === "text" && quotedText.text).toContain("specific snippet");
+	});
 });

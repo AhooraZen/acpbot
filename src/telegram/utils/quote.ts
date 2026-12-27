@@ -198,7 +198,10 @@ export function extractTelegramQuote(msg: Message | undefined): ExtractedQuote |
 }
 
 /** Build a clean Markdown prefix block for a replied-to or quoted message. */
-export function formatReplyContextPrefix(msg: Message | undefined): string {
+export function formatReplyContextPrefix(
+	msg: Message | undefined,
+	opts?: { selfBotId?: number },
+): string {
 	if (!msg) return "";
 	const quote = extractTelegramQuote(msg);
 	if (quote) {
@@ -209,6 +212,14 @@ export function formatReplyContextPrefix(msg: Message | undefined): string {
 	}
 	const replied = msg.reply_to_message;
 	if (!replied) return "";
+	// Replies to THIS bot are already in the session transcript/history; skip dumping them back.
+	if (
+		opts?.selfBotId !== undefined &&
+		replied.from?.is_bot &&
+		replied.from.id === opts.selfBotId
+	) {
+		return "";
+	}
 	let repliedText = (replied.text ?? replied.caption ?? "").trim();
 	if (!repliedText) {
 		const richMsg = (replied as unknown as Record<string, unknown>).rich_message;
