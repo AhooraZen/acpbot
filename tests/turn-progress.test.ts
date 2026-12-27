@@ -1684,8 +1684,8 @@ describe("Group chat single collapsed <details> wrapper (PV untouched)", () => {
 		expect(gEnd).toBeGreaterThan(gInnerEnd);
 		expect(groupFinal.indexOf("Final answer: healthy.")).toBeGreaterThan(gStart);
 		expect(groupFinal.indexOf("Final answer: healthy.")).toBeLessThan(gInnerStart);
-		expect(groupFinal.indexOf("Let me inspect the config...")).toBeGreaterThan(gStart);
-		expect(groupFinal.indexOf("Let me inspect the config...")).toBeLessThan(gInnerStart);
+		expect(groupFinal).not.toContain("Previous output");
+		expect(groupFinal).not.toContain("Let me inspect the config...");
 		expect(groupFinal.indexOf("Read config")).toBeGreaterThan(gStart);
 		expect(groupFinal.indexOf("Read config")).toBeLessThan(gInnerStart);
 		expect(groupFinal.indexOf("Checking app state first.")).toBeGreaterThan(gInnerStart);
@@ -1704,5 +1704,43 @@ describe("Group chat single collapsed <details> wrapper (PV untouched)", () => {
 		expect(pvFinal.match(/<details\b/g)?.length).toBe(2);
 		expect(pvFinal).not.toContain("Checking app state first.");
 		expect(pvFinal).toContain("Let me inspect the config...");
+	});
+
+	test("Previous output sanitizes <aside>, <cite>, <footer>, and button rows without leaking raw tags", () => {
+		const prev =
+			'<aside>Running...<cite>repo · branch</cite></aside>\n' +
+			'<tg-button-row><tg-button type="callback_data" data="x">Btn</tg-button></tg-button-row>\n' +
+			"Note<footer>footer line</footer>";
+
+		const progressMd = renderGroupProgressRichMarkdown({
+			steps: [],
+			tools: [],
+			tasks: [],
+			previousOutput: prev,
+			includeStopButton: false,
+		});
+		expect(progressMd).toContain("**Previous output**");
+		expect(progressMd).toContain("> Running...\n> — *repo · branch*");
+		expect(progressMd).toContain("*footer line*");
+		expect(progressMd).not.toContain("Btn");
+		expect(progressMd).not.toContain("<tg-button-row>");
+		expect(progressMd).not.toContain("&lt;aside&gt;");
+		expect(progressMd).not.toContain("&lt;cite&gt;");
+		expect(progressMd).not.toContain("<cite>");
+		expect(progressMd).not.toContain("<footer>");
+
+		const wrapped = wrapGroupCollapsedOutput({
+			body: "Working…",
+			intermediateOutput: prev,
+		});
+		expect(wrapped).toContain("**Previous output**");
+		expect(wrapped).toContain("> Running...\n> — *repo · branch*");
+		expect(wrapped).toContain("*footer line*");
+		expect(wrapped).not.toContain("<tg-button-row>");
+		expect(wrapped).not.toContain("<aside>");
+		expect(wrapped).not.toContain("&lt;aside&gt;");
+		expect(wrapped).not.toContain("<cite>");
+		expect(wrapped).not.toContain("&lt;cite&gt;");
+		expect(wrapped).not.toContain("<footer>");
 	});
 });

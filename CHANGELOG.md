@@ -3,6 +3,11 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.9] - 2026-12-27
+
+### Fixed
+- **Group `Previous output` formatting & final cleanup**: added `sanitizePreviousOutput()` in `src/acp/turn-progress.ts` to strip `<tg-thinking>` / `<tg-button-row>` and convert `<aside>`/`<cite>`/`<footer>` to clean Markdown blockquote/italic text (no more raw or escaped tags inside `<details>`). `buildTurnResponseMarkdown()` in `src/handlers/turn.ts` now drops `Previous output` completely once the final response completes (kept for mid-work/running, `/stop`, `/steer`, and question handoff cards).
+
 ## [1.3.8] - 2026-12-26
 
 ### Changed

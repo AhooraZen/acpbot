@@ -637,6 +637,9 @@ function escapeMdTableCell(text: string): string {
 const GROUP_STOP_BUTTON =
 	'<tg-button-row><tg-button type="callback_data" style="danger" data="turn:stop">Stop</tg-button></tg-button-row>';
 const BUTTON_ROW_RE = /<tg-button-row\b[^>]*>[\s\S]*?<\/tg-button-row>/gi;
+const ASIDE_BLOCK_RE = /<aside\b[^>]*>([\s\S]*?)<\/aside>/gi;
+const CITE_TAG_RE = /<cite\b[^>]*>([\s\S]*?)<\/cite>/gi;
+const FOOTER_TAG_RE = /<footer\b[^>]*>([\s\S]*?)<\/footer>/gi;
 const INCOMPLETE_ENTITY_TAIL_RE = /&[A-Za-z0-9#]{0,6}$/;
 const DEFAULT_GROUP_FINAL_MAX_CHARS = 30_000;
 
@@ -648,6 +651,45 @@ function sanitizeDetailsContent(raw: string): string {
 	if (!raw) return "";
 	const redacted = raw.length >= 8 ? redactSensitiveSecrets(raw) : raw;
 	return escapeRichText(redacted).trim();
+}
+
+function sanitizePreviousOutput(raw: string): string {
+	if (!raw) return "";
+	let out = raw.length >= 8 ? redactSensitiveSecrets(raw) : raw;
+	out = stripTgThinkingTags(out);
+	if (out.includes("<")) {
+		out = out.replace(BUTTON_ROW_RE, "");
+		out = out.replace(ASIDE_BLOCK_RE, (_m, inner: string) => {
+			let cite = "";
+			const body = inner
+				.replace(CITE_TAG_RE, (_cm, c: string) => {
+					const trimmedCite = c.trim();
+					if (trimmedCite) cite = cite ? `${cite} · ${trimmedCite}` : trimmedCite;
+					return "";
+				})
+				.trim();
+			const quoteLines = body
+				? body
+						.split("\n")
+						.map((line) => (line.trim() ? `> ${line}` : ">"))
+						.join("\n")
+				: "";
+			if (quoteLines && cite) return `${quoteLines}\n> — *${cite}*`;
+			if (quoteLines) return quoteLines;
+			if (cite) return `> — *${cite}*`;
+			return "";
+		});
+		out = out.replace(CITE_TAG_RE, (_m, c: string) => {
+			const trimmed = c.trim();
+			return trimmed ? ` — *${trimmed}*` : "";
+		});
+		out = out.replace(FOOTER_TAG_RE, (_m, f: string) => {
+			const trimmed = f.trim();
+			return trimmed ? `*${trimmed}*` : "";
+		});
+		out = neutralizeNestedDetailsTags(out);
+	}
+	return out.trim();
 }
 
 /** Clip text cleanly within maxLen without splitting surrogate pairs or HTML entities. */
@@ -871,7 +913,7 @@ export function wrapGroupCollapsedOutput(params: {
 	}
 
 	const cleanIntermediate = params.intermediateOutput
-		? sanitizeDetailsContent(params.intermediateOutput)
+		? sanitizePreviousOutput(params.intermediateOutput)
 		: "";
 	if (cleanIntermediate) {
 		detailSections.push(`**Previous output**\n\n${cleanIntermediate}`);
@@ -1054,7 +1096,7 @@ export function renderGroupProgressRichMarkdown(params: {
 		}
 	}
 
-	const rawPrev = params.previousOutput ? sanitizeDetailsContent(params.previousOutput) : "";
+	const rawPrev = params.previousOutput ? sanitizePreviousOutput(params.previousOutput) : "";
 	if (rawPrev) {
 		const prevCap = hasStructuredBody ? Math.min(1000, Math.floor(maxChars * 0.35)) : maxChars;
 		const clippedPrev = clipTextCleanly(rawPrev, Math.max(120, prevCap));

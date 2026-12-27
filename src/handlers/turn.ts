@@ -823,7 +823,12 @@ async function executeTurn(
 				});
 				const toolParts = renderToolsParts(orderedTools, turnTokens, finalizeTools);
 				const toolsMarkdown = toolParts ? `**${toolParts.summary}**\n\n${toolParts.body}` : "";
-				const intermediateOutput = getGroupIntermediateOutput();
+				const isFinalComplete =
+					Boolean(opts?.finalizeTools) &&
+					!opts?.stillRunning &&
+					!opts?.stoppedByUser &&
+					!opts?.steered;
+				const intermediateOutput = isFinalComplete ? "" : getGroupIntermediateOutput();
 				const markdown = wrapGroupCollapsedOutput({
 					body: baseReplyMarkdown,
 					thoughtText: groupThoughtText,
