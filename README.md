@@ -6,7 +6,7 @@ Telegram frontend for Google Antigravity CLI (`agy acp --stdio`) over ACP (Agent
 
 ## Requirements
 
-- Bun 1.4.4 or newer (`engines.bun` in `package.json`)
+- Bun 1.5.0 or newer (`engines.bun` in `package.json`)
 - Google Antigravity CLI (`agy`) installed and authenticated, available on `PATH` or pointed to by `AGY_BIN`
 - A Telegram bot token from `@BotFather`
 - One or more numeric Telegram user IDs for `ALLOWED_USER_IDS`

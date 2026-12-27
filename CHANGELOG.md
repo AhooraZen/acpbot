@@ -3,6 +3,11 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.10] - 2026-12-27
+
+### Changed
+- **Draft streamer & status cards**: strip `<tg-thinking>` tags from inline labels and `stripHtmlAndNewlinesForStatus`, render live PV tools via `renderToolStatusTable` with `maxRows`, guard `pushDelta` with `!isPrivateChat`, expand `tests/pv-rich-perf.test.ts`, update Bun requirement docs to `1.5.0`, and commit channel `assets/`.
+
 ## [1.3.9] - 2026-12-27
 
 ### Fixed

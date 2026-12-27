@@ -6,7 +6,7 @@
 
 ## پیش‌نیازها
 
-- Bun نسخه 1.4.4 یا بالاتر (`engines.bun` در `package.json`)
+- Bun نسخه 1.5.0 یا بالاتر (`engines.bun` در `package.json`)
 - نصب و لاگین‌شده بودن Google Antigravity CLI (`agy`) در `PATH` یا از طریق متغیر `AGY_BIN`
 - توکن ربات تلگرام از `@BotFather`
 - یک یا چند شناسه عددی کاربر تلگرام برای `ALLOWED_USER_IDS`

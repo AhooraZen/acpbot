@@ -13,6 +13,8 @@ import {
 } from "../src/acp/turn-progress";
 import { SessionStore } from "../src/store";
 import { createLiveDraftStreamer } from "../src/telegram/utils/draft-streamer";
+import { handleCompactCommand } from "../src/handlers/commands";
+import { type BotDeps, runTurn } from "../src/handlers/turn";
 import {
 	formatSmartTelegramRichMarkdown,
 	renderToolStatusTable,
@@ -305,6 +307,184 @@ describe("PV live draft streaming", () => {
 		expect(abortMock.calls.length).toBe(postAbortCount);
 		for (const call of abortMock.calls) {
 			expect(call.payload.text).not.toBe("");
+		}
+	});
+
+	test("renders live PV tools as a 3-column GFM pipe table with earlier count and <tg-thinking> stripped", async () => {
+		const { api, calls } = createMockDraftApi();
+		const streamer = createLiveDraftStreamer({
+			api,
+			chatId: 42_005,
+			throttleMs: 0,
+			keepAliveMs: 5_000,
+		});
+		const now = Date.now();
+		const items: ToolPipelineItem[] = Array.from({ length: 8 }, (_, i) => ({
+			id: `t${i + 1}`,
+			round: i + 1,
+			name: i === 7 ? "run_command" : "read_file",
+			badge: "tool",
+			title: i === 7 ? "<tg-thinking>leak</tg-thinking>bun test" : `src/f${i + 1}.ts`,
+			preview: i === 7 ? "<tg-thinking>leak</tg-thinking>bun test" : `src/f${i + 1}.ts`,
+			status: i === 7 ? "running" : "done",
+			startTime: now - (8 - i) * 200,
+			...(i === 7 ? {} : { endTime: now - (7 - i) * 200, durationMs: 200 }),
+		}));
+
+		streamer.updateTools(items, false);
+		await streamer.waitForInFlight();
+		const content = getDraftRichContent(calls[calls.length - 1]!.payload);
+		expect(content).toContain("| Tool | Target | Time |");
+		expect(content).toContain("| ▸ `run_command` | bun test |");
+		expect(content).toContain("*… 2 earlier*");
+		expect(content).not.toContain("leak");
+		streamer.finalize();
+	});
+
+	test("PV /compact sends can_stop:false draft, hands off draft_id, and falls back to deletable status card", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "acpbot-compact-pv-"));
+		const store = new SessionStore(tempDir);
+		try {
+			store.upsertChatSession("42006", { sessionId: "sess-compact-1", cwd: tempDir });
+			const draftPayloads: Array<Record<string, unknown>> = [];
+			const sendRichPayloads: Array<Record<string, unknown>> = [];
+			const deletedIds: number[] = [];
+
+			const makeDeps = () =>
+				({
+					config: { defaultCwd: tempDir },
+					store,
+					acp: {
+						isSessionAttached: () => true,
+						getSessionCache: () => ({
+							sessionId: "sess-compact-1",
+							configOptions: [],
+							usage: { used: 2000, size: 10000 },
+						}),
+						onSessionUpdate: () => () => {},
+						prompt: async () => ({ stopReason: "end_turn", usage: { totalTokens: 100 } }),
+					},
+					permissions: { bindSession: () => {}, cancelForSession: () => {} },
+					mcpBridge: {
+						registerTarget: () => {},
+						getServerSpec: () => ({ type: "http", name: "telegram", url: "http://127.0.0.1:0", headers: [] }),
+					},
+				}) as unknown as BotDeps;
+
+			const okCtx = {
+				chat: { id: 42006, type: "private" },
+				from: { id: 42, is_bot: false, first_name: "Test" },
+				message: { message_id: 1, chat: { id: 42006, type: "private" }, text: "/compact" },
+				api: {
+					raw: {
+						sendRichMessageDraft: async (p: Record<string, unknown>) => {
+							draftPayloads.push(p);
+							return true;
+						},
+						sendRichMessage: async (p: Record<string, unknown>) => {
+							sendRichPayloads.push(p);
+							return { message_id: 901 };
+						},
+					},
+					deleteMessage: async (_cid: number, mid: number) => {
+						deletedIds.push(mid);
+						return true;
+					},
+				},
+			} as unknown as Parameters<typeof handleCompactCommand>[0];
+
+			await handleCompactCommand(okCtx, makeDeps());
+			expect(draftPayloads.length).toBe(1);
+			expect(draftPayloads[0]?.can_stop).toBe(false);
+			expect(sendRichPayloads.length).toBe(1);
+			expect(sendRichPayloads[0]?.draft_id).toBe(draftPayloads[0]?.draft_id);
+			expect(deletedIds.length).toBe(0);
+
+			// Fallback when draft throws: sends <aside> status card and deletes it in finally
+			sendRichPayloads.length = 0;
+			const fbCtx = {
+				chat: { id: 42006, type: "private" },
+				from: { id: 42, is_bot: false, first_name: "Test" },
+				message: { message_id: 2, chat: { id: 42006, type: "private" }, text: "/compact" },
+				api: {
+					raw: {
+						sendRichMessageDraft: async () => {
+							throw new Error("draft unsupported");
+						},
+						sendRichMessage: async (p: Record<string, unknown>) => {
+							sendRichPayloads.push(p);
+							return { message_id: 902 };
+						},
+					},
+					deleteMessage: async (_cid: number, mid: number) => {
+						deletedIds.push(mid);
+						return true;
+					},
+				},
+			} as unknown as Parameters<typeof handleCompactCommand>[0];
+
+			await handleCompactCommand(fbCtx, makeDeps());
+			expect(sendRichPayloads.length).toBe(2);
+			expect((sendRichPayloads[0]?.rich_message as { markdown?: string })?.markdown).toContain(
+				"Compacting session context",
+			);
+			expect(deletedIds).toEqual([902]);
+			expect(sendRichPayloads[1]?.draft_id).toBeUndefined();
+		} finally {
+			store.close();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	test("PV turn falls back to rich status card with Stop button when drafts are unsupported", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "acpbot-pv-nodraft-"));
+		const store = new SessionStore(tempDir);
+		try {
+			store.upsertChatSession("42007", { sessionId: "sess-nodraft-1", cwd: tempDir });
+			const sentCards: Array<Record<string, unknown>> = [];
+			const deletedIds: number[] = [];
+			const deps = {
+				config: { defaultCwd: tempDir },
+				store,
+				acp: {
+					isSessionAttached: () => true,
+					getSessionCache: () => ({ sessionId: "sess-nodraft-1", configOptions: [] }),
+					onSessionUpdate: () => () => {},
+					prompt: async () => ({ stopReason: "end_turn", usage: { totalTokens: 10 } }),
+				},
+				permissions: { bindSession: () => {}, cancelForSession: () => {} },
+				mcpBridge: {
+					registerTarget: () => {},
+					getServerSpec: () => ({ type: "http", name: "telegram", url: "http://127.0.0.1:0", headers: [] }),
+				},
+			} as unknown as BotDeps;
+
+			const ctx = {
+				chat: { id: 42007, type: "private" },
+				from: { id: 42, is_bot: false, first_name: "Test" },
+				message: { message_id: 5, chat: { id: 42007, type: "private" }, text: "hi" },
+				api: {
+					raw: {
+						sendRichMessage: async (p: Record<string, unknown>) => {
+							sentCards.push(p);
+							return { message_id: 700 + sentCards.length };
+						},
+					},
+					sendChatAction: async () => true,
+					deleteMessage: async (_cid: number, mid: number) => {
+						deletedIds.push(mid);
+						return true;
+					},
+				},
+			} as unknown as Parameters<typeof runTurn>[0];
+
+			await runTurn(ctx, deps, { overrideText: "hi" });
+			expect(sentCards.length).toBe(2);
+			expect((sentCards[0]?.rich_message as { markdown?: string })?.markdown).toContain('data="turn:stop"');
+			expect(deletedIds).toEqual([701]);
+		} finally {
+			store.close();
+			rmSync(tempDir, { recursive: true, force: true });
 		}
 	});
 });

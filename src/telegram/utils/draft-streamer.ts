@@ -4,8 +4,8 @@ import { markTurnDraftSent, registerTurnDraftId } from "./active-turns";
 import {
 	adjustSurrogateBoundary,
 	escapeHtml,
-	formatDurationShort,
 	renderMiraThinkingText,
+	renderToolStatusTable,
 	repairUnclosedMarkdown,
 	sanitizeUnclosedRichTags,
 	type ToolPipelineItem,
@@ -65,6 +65,7 @@ const RETRY_AFTER_NUM_RE = /retry after\s+(\d+)/i;
 const UNSUPPORTED_METHOD_RE = /method not found|unknown method|unsupported|sendRichMessageDraft/i;
 const LABEL_CLEAN_RE = /[\r\n`]+/g;
 const MULTI_SPACE_RE = /\s{2,}/g;
+const TG_THINKING_TAG_RE = /<tg-thinking\b[^>]*>[\s\S]*?<\/tg-thinking>|<\/?tg-thinking\b[^>]*>/gi;
 const STEP_COUNT_RE = /\bSteps\b[^(\n]*\(`?(\d+\/\d+)`?\)/i;
 const ACTIVE_STEP_RE = /^- \[ \] \*\*(.+?)\*\* — \*in progress\*/m;
 
@@ -138,6 +139,7 @@ function formatElapsedCompact(sec: number): string {
 
 function sanitizeInlineLabel(raw: string, maxLen = 72): string {
 	const cleaned = redactSensitiveSecrets(raw)
+		.replace(TG_THINKING_TAG_RE, "")
 		.replace(LABEL_CLEAN_RE, " ")
 		.replace(MULTI_SPACE_RE, " ")
 		.trim();
@@ -471,24 +473,9 @@ export function createLiveDraftStreamer(params: LiveDraftStreamerParams): LiveDr
 		) {
 			return cachedStaticToolsMd;
 		}
-		const start = Math.max(0, len - MAX_LIVE_TOOL_ROWS);
-		const now = Date.now();
-		const lines: string[] = [];
-		for (let i = start; i < len; i++) {
-			const it = currentPipelineItems[i];
-			if (!it) continue;
-			const icon = it.status === "done" ? "✓" : it.status === "error" ? "✗" : "▸";
-			const durMs = it.durationMs ?? Math.max(0, now - it.startTime);
-			const dur = formatDurationShort(durMs, currentIsFa);
-			const safeName = it.name.replace(LABEL_CLEAN_RE, " ").trim() || "tool";
-			const label = sanitizeInlineLabel(it.preview || it.title || safeName, 56);
-			if (label && label !== safeName) {
-				lines.push(`- ${icon} \`${safeName}\` — ${label} *(${dur})*`);
-			} else {
-				lines.push(`- ${icon} \`${safeName}\` *(${dur})*`);
-			}
-		}
-		const rendered = lines.join("\n");
+		const rendered = renderToolStatusTable(currentPipelineItems, currentIsFa, {
+			maxRows: MAX_LIVE_TOOL_ROWS,
+		});
 		if (!currentHasRunningTool) {
 			cachedStaticToolsRef = currentPipelineItems;
 			cachedStaticToolsIsFa = currentIsFa;
@@ -986,7 +973,8 @@ export function createLiveDraftStreamer(params: LiveDraftStreamerParams): LiveDr
 			ensureThinkingTicker(2000);
 		},
 		pushDelta: (accumulatedText: string) => {
-			if ((!richDraftSupported && !plainDraftSupported) || stopped || signal?.aborted) return;
+			if (stopped || signal?.aborted || !isPrivateChat) return;
+			if (!richDraftSupported && !plainDraftSupported) return;
 			if (accumulatedText === latestText && textFrameCount > 0) return;
 			thinkingActive = currentHasRunningTool || currentHasRunningTasks;
 			if (!thinkingActive) {

@@ -129,7 +129,10 @@ export function renderCompactKeyValue(
 export function stripHtmlAndNewlinesForStatus(raw: string): string {
 	if (!raw) return "";
 	let s = raw;
-	if (s.includes("<")) s = s.replace(STRIP_HTML_TAGS_RE, "");
+	if (s.includes("<")) {
+		s = s.replace(TG_THINKING_TAG_RE, "");
+		s = s.replace(STRIP_HTML_TAGS_RE, "");
+	}
 	if (s.includes("&")) s = s.replace(HTML_ENTITY_RE, (m) => HTML_ENTITY_MAP[m] ?? m);
 	if (s.includes("\n") || s.includes("\r")) s = s.replace(NEWLINES_RE, " ");
 	return s.trim();
@@ -183,12 +186,16 @@ function formatElapsedCompactSec(sec: number, isFa: boolean): string {
 export function renderToolStatusTable(
 	items: readonly ToolPipelineItem[],
 	isFa = false,
-	_options?: { chatId?: number; userId?: number },
+	options?: { chatId?: number; userId?: number; maxRows?: number },
 ): string {
 	if (!items || items.length === 0) return "";
 
 	const total = items.length;
-	const startIdx = total > MAX_TOOL_TABLE_ROWS ? total - MAX_TOOL_TABLE_ROWS : 0;
+	const maxRows =
+		options?.maxRows !== undefined && options.maxRows > 0
+			? Math.min(options.maxRows, MAX_TOOL_TABLE_ROWS)
+			: MAX_TOOL_TABLE_ROWS;
+	const startIdx = total > maxRows ? total - maxRows : 0;
 	const now = Date.now();
 	const lines: string[] = isFa
 		? ["| ابزار | هدف | زمان |", "|:------|:----|-----:|"]
