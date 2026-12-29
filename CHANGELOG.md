@@ -3,6 +3,11 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.21] - 2026-12-29
+
+### Changed
+- **Bot API 10.5 guidance in model prompt & MCP tool**: updated `src/acp/telegram-prompt.ts` and `telegram_send_rich_message` description in `src/mcp/telegram-bridge.ts` to document flowing `<p><tg-button>` chips (`RichTextButton`), `<tg-button-row align="...">`, `style="link"` (`callback_data` only), `type="disabled"`, and `<table bordered striped compact>`.
+
 ## [1.3.20] - 2026-12-29
 
 ### Changed

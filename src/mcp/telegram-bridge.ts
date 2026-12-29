@@ -312,13 +312,13 @@ const TOOLS_LIST = [
 	{
 		name: "telegram_send_rich_message",
 		description:
-			"Send a standalone Telegram Bot API 10.4 Rich Message (markdown, html, or direct blocks JSON) to this chat.",
+			"Send a standalone Telegram Bot API 10.5 Rich Message (markdown, html, or direct blocks JSON) to this chat. Supports flowing inline <p><tg-button> chips (RichTextButton), <tg-button-row align=\"left|center|right\">, style=\"link\" (callback_data only), type=\"disabled\", and <table bordered striped compact>.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				markdown: {
 					type: "string",
-					description: "Rich Markdown (GFM + <details>, <aside>, <footer>, <tg-map>, <tg-collage>, <tg-button-row>, $$math$$).",
+					description: "Rich Markdown (GFM + <details>, <aside>, <footer>, <tg-map>, <tg-collage>, <p><tg-button> flowing chips, <tg-button-row align=\"...\">, <table bordered striped compact>, $$math$$).",
 				},
 				html: {
 					type: "string",
@@ -326,7 +326,7 @@ const TOOLS_LIST = [
 				},
 				blocks: {
 					type: "array",
-					description: "Direct Bot API 10.4 InputRichBlock[] JSON array.",
+					description: "Direct Bot API 10.5 InputRichBlock[] JSON array.",
 					items: { type: "object" },
 				},
 				media: {
