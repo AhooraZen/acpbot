@@ -130,6 +130,7 @@ export async function buildDashboardView(
 		[
 			{ text: "Env", data: "menu:env" },
 			{ text: "Commands", data: "menu:commands" },
+			{ text: "Accounts", data: "menu:account" },
 			{ text: "Refresh", data: "menu:status" },
 		],
 		...(rec.sessionId
@@ -220,6 +221,7 @@ export async function buildUsageView(deps: BotDeps, forceRefresh = false) {
 	const buttons = renderButtonRows([
 		[
 			{ text: "Refresh", data: "menu:usage", style: "primary" },
+			{ text: "Accounts", data: "menu:account" },
 			{ text: "Model", data: "menu:model" },
 			{ text: "Env", data: "menu:env" },
 			{ text: "← Back", data: "menu:status" },
@@ -372,6 +374,7 @@ export function buildStartView(): { md: string } {
 		"- `/status` — live session, model, effort & 512k context usage",
 		"- `/compact` — compact active session context",
 		"- `/usage` — account quota limits & reset timers",
+		"- `/account` — switch & manage Antigravity accounts (agy-auth)",
 		"- `/new [cwd]` — new session (optional directory)",
 		"- `/sessions [page|query]` — browse, search & resume sessions",
 		"- `/resume <id-prefix>` · `/fork` — resume or fork session",
@@ -395,6 +398,7 @@ export function buildStartView(): { md: string } {
 			],
 			[
 				{ text: "Model", data: "menu:model" },
+				{ text: "Accounts", data: "menu:account" },
 				{ text: "New Session", data: "sess:new", style: "success" },
 			],
 		]),

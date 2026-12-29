@@ -133,6 +133,11 @@ const usageInFlight = new Map<string, Promise<AgyUsageData>>();
 const envCache = new Map<string, TtlCacheEntry<AgyEnvironmentInfo>>();
 const envInFlight = new Map<string, Promise<AgyEnvironmentInfo>>();
 
+/** Clear cached `agy usage` responses (e.g. after switching accounts). */
+export function invalidateAgyUsageCache(): void {
+	usageCache.clear();
+}
+
 function agyCacheKey(options: { agyBin: string; proxyUrl?: string }): string {
 	return `${options.agyBin}\0${options.proxyUrl ?? ""}`;
 }

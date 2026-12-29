@@ -16,6 +16,7 @@ import {
 	runTurn,
 	startFreshChatSession,
 } from "../turn";
+import { handleAccountCallback } from "./account-views";
 import {
 	buildCommandsView,
 	buildDashboardView,
@@ -67,6 +68,10 @@ export function registerCallbackQueries(bot: Bot, deps: BotDeps): void {
 					});
 				});
 				if (handled) return;
+			}
+			if (data === "menu:account" || data.startsWith("acc:")) {
+				await handleAccountCallback(ctx, deps, data, msgId);
+				return;
 			}
 			if (data === "menu:status") {
 				const ack = ctx.answerCallbackQuery().catch(() => {});

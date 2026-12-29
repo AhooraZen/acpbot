@@ -5,6 +5,11 @@ import { chatKey } from "../store";
 import { dispatchRichReply } from "../telegram/commands/rich-reply";
 import { sendLocalFileToTelegram } from "../telegram/utils/send-file";
 import { cleanErrorMessage } from "../utils/secret-redactor";
+import {
+	cancelAllAccountInputs,
+	handleAccountCommand,
+	tryCaptureAccountInput,
+} from "./commands/account-views";
 import { registerCallbackQueries } from "./commands/callbacks";
 import {
 	buildCommandsView,
@@ -53,6 +58,8 @@ export {
 	BOT_MENU_COMMANDS,
 	BUILTIN_BOT_COMMANDS,
 	buildContextView,
+	cancelAllAccountInputs,
+	handleAccountCommand,
 	handleCompactCommand,
 	handleContextCommand,
 	handleStatusCommand,
@@ -82,6 +89,10 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 
 	bot.command("usage", async (ctx) => {
 		await handleUsageCommand(ctx, deps);
+	});
+
+	bot.command(["account", "accounts", "acc"], async (ctx) => {
+		await handleAccountCommand(ctx, deps);
 	});
 
 	bot.command("env", async (ctx) => {
@@ -478,17 +489,22 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 			if (BUILTIN_BOT_COMMANDS.has(cmdToken)) {
 				return;
 			}
-		} else if (rawText && deps.questions) {
-			const custom = await deps.questions.tryCaptureCustomAnswer(
-				ctx.chat.id,
-				getThreadId(ctx),
-				rawText,
-			);
-			if (custom.captured) {
-				if (custom.submitText) {
-					await runTurn(ctx, deps, { overrideText: custom.submitText });
-				}
+		} else if (rawText) {
+			if (await tryCaptureAccountInput(ctx, deps, rawText)) {
 				return;
+			}
+			if (deps.questions) {
+				const custom = await deps.questions.tryCaptureCustomAnswer(
+					ctx.chat.id,
+					getThreadId(ctx),
+					rawText,
+				);
+				if (custom.captured) {
+					if (custom.submitText) {
+						await runTurn(ctx, deps, { overrideText: custom.submitText });
+					}
+					return;
+				}
 			}
 		}
 		await runTurn(ctx, deps, { overrideText: rawText || undefined });

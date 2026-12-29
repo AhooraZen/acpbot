@@ -10,6 +10,7 @@ import { expandHome } from "../../telegram/utils/send-file";
 export const BOT_MENU_COMMANDS = [
 	{ command: "start", description: "Dashboard & help" },
 	{ command: "usage", description: "Account quota & reset timers" },
+	{ command: "account", description: "Manage & switch Antigravity accounts" },
 	{ command: "new", description: "New Antigravity session" },
 	{ command: "sessions", description: "Browse, search & resume sessions" },
 	{ command: "model", description: "Switch model" },
@@ -33,6 +34,9 @@ export const BUILTIN_BOT_COMMANDS = new Set<string>([
 	"start",
 	"help",
 	"usage",
+	"account",
+	"accounts",
+	"acc",
 	"new",
 	"sessions",
 	"resume",

@@ -13,6 +13,7 @@ Telegram frontend for Google Antigravity CLI (`agy acp --stdio`) over ACP (Agent
 - Optional: a systemd user session for `./acpbot.sh` (falls back to `setsid` if systemd is unavailable)
 - Optional: a local HTTP/SOCKS proxy if Telegram or Antigravity traffic needs routing
 - Optional: `libbot_core.so` in `bin/` (or via `BOT_CORE_LIB`); the bot falls back to TypeScript formatters when it is absent
+- Optional: `@fikrilal/agy-auth` (`bun add -g @fikrilal/agy-auth`) for `/account` multi-account switching and OAuth login
 
 ## Installation
 
@@ -56,6 +57,7 @@ Telegram frontend for Google Antigravity CLI (`agy acp --stdio`) over ACP (Agent
 | `TELEGRAM_API_ROOT` | No | `https://api.telegram.org` | Telegram Bot API base URL (change if you run a local Bot API server). |
 | `DEFAULT_CWD` | No | `/home/ahoura/Projects` | Initial workspace directory for new chats; must already exist. |
 | `AGY_BIN` | No | `agy` | Path or binary name for the Antigravity CLI. |
+| `AGY_AUTH_BIN` | No | `agy-auth` | Path or binary name for optional `@fikrilal/agy-auth` CLI used by `/account`. |
 | `ACP_SKIP_PERMISSIONS` | No | `false` | Skip interactive permission prompts when set to `true`. |
 | `ACP_SANDBOX` | No | `false` | Run Antigravity ACP in sandbox mode when set to `true`. |
 | `ACP_LOG_FILE` | No | Unset | Optional log file path passed to the ACP client. |
@@ -72,6 +74,7 @@ Telegram frontend for Google Antigravity CLI (`agy acp --stdio`) over ACP (Agent
 | `/start`, `/help` | Show the session dashboard, controls, and command summary. |
 | `/status` | Show active session state, workspace, model, and context usage. |
 | `/usage` | Show account quota pools (5-hour and weekly) with progress bars and reset timers. |
+| `/account`, `/accounts`, `/acc` | Switch & manage Antigravity accounts via optional `@fikrilal/agy-auth` (rotate, quota comparison, OAuth login, aliases, status, clean, import/export). |
 | `/new [cwd]` | Start a fresh session, optionally in a different existing directory. |
 | `/sessions [page\|query]` | Browse, search, and resume CLI-shared Antigravity sessions. |
 | `/resume <id-prefix>` | Resume a session by ID prefix. |

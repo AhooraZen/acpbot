@@ -2,7 +2,7 @@ import { run } from "@grammyjs/runner";
 import { AcpClient } from "./acp/client";
 import { ALLOWED_UPDATES, createAcpBot } from "./bot";
 import { loadConfig } from "./config";
-import { BOT_MENU_COMMANDS } from "./handlers/commands";
+import { BOT_MENU_COMMANDS, cancelAllAccountInputs } from "./handlers/commands";
 import { SessionStore } from "./store";
 import { isNativeFfiAvailable } from "./utils/native-core";
 
@@ -64,6 +64,7 @@ async function main(): Promise<void> {
 		console.log(`[acpbot] shutting down (${signal})...`);
 
 		albums.clear();
+		cancelAllAccountInputs();
 		mcpBridge.stop();
 
 		// Stop runner polling and shut down ACP concurrently (avoids deadlock if an in-flight turn awaits ACP).

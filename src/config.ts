@@ -14,6 +14,7 @@ const RawEnvSchema = z.object({
 	TELEGRAM_API_ROOT: z.string().trim().default("https://api.telegram.org"),
 	DEFAULT_CWD: z.string().trim().optional(),
 	AGY_BIN: z.string().trim().default("agy"),
+	AGY_AUTH_BIN: z.string().trim().default("agy-auth"),
 	ACP_SKIP_PERMISSIONS: z.string().trim().default("false"),
 	ACP_SANDBOX: z.string().trim().default("false"),
 	ACP_LOG_FILE: z.string().trim().optional(),
@@ -27,6 +28,7 @@ export interface AppConfig {
 	readonly telegramApiRoot: string;
 	readonly defaultCwd: string;
 	readonly agyBin: string;
+	readonly agyAuthBin?: string;
 	readonly acpSkipPermissions: boolean;
 	readonly acpSandbox: boolean;
 	readonly acpLogFile?: string;
@@ -71,6 +73,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 		telegramApiRoot: apiRoot,
 		defaultCwd,
 		agyBin: parsed.AGY_BIN || "agy",
+		agyAuthBin: parsed.AGY_AUTH_BIN || "agy-auth",
 		acpSkipPermissions: parsed.ACP_SKIP_PERMISSIONS.toLowerCase() === "true",
 		acpSandbox: parsed.ACP_SANDBOX.toLowerCase() === "true",
 		acpLogFile: parsed.ACP_LOG_FILE ? parsed.ACP_LOG_FILE : undefined,

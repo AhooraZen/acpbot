@@ -730,6 +730,15 @@ export class AcpClient {
 		}
 	}
 
+	hasInFlightRequests(): boolean {
+		return this.pending.size > 0;
+	}
+
+	async restart(): Promise<AcpInitializeResult> {
+		await this.shutdown();
+		return this.ensureConnected();
+	}
+
 	async shutdown(): Promise<void> {
 		this.closing = true;
 		const proc = this.proc;

@@ -3,6 +3,11 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.13] - 2026-12-29
+
+### Added
+- **Multi-account management (`/account`, `/accounts`, `/acc`)**: integrated `@fikrilal/agy-auth` with a Bot API 10.4 Rich Message account hub, 1-tap switch with safe ACP auto-restart, rotate/prev, all-account quota comparison, interactive Google OAuth login (scoped to caller), alias management, status & redacted storage paths, clean/purge maintenance, live-interval config, and import/export (`src/acp/agy-auth.ts`, `src/handlers/commands/account-views.ts`). Optional `AGY_AUTH_BIN` env var added.
+
 ## [1.3.12] - 2026-12-28
 
 ### Added
