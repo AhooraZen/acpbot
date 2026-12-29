@@ -49,6 +49,7 @@ import {
 	getCommandArgs,
 	getThreadId,
 	renderButtonRows,
+	renderInlineButtons,
 	type RichBtnSpec,
 	type RichButtonRowInput,
 	sanitizeFooterText,
@@ -840,61 +841,54 @@ export async function buildAccountDashboardView(
 			? `<table bordered striped compact><tr><th align="right">#</th><th align="left">Account</th><th align="left">5h</th><th align="left">Wk</th></tr>${tableRowsHtml.join("")}</table>`
 			: "_No accounts stored yet. Tap **+ Login** or **+ Add Current**._";
 
-	const btnRows: RichButtonRowInput[] = [];
+	// Bot API 10.3–10.5 layout: flowing RichTextButton chips auto-wrap to exact bubble width
+	// (no clipping, no tall 2-col stacks), plus compact borderless style="link" nav row.
+	const switchChips: RichBtnSpec[] = slice.map((a, i) => {
+		const idx = start + i;
+		const num = a.number || idx + 1;
+		const prefix = a.active ? `✓ #${num}` : `⇄ #${num}`;
+		const shortName = a.alias || (a.email ? a.email.split("@")[0] || a.email : accountLabel(a));
+		return {
+			text: `${prefix} ${clipInlineText(shortName, 12)}`,
+			data: `acc:sw:${idx}:${epoch}`,
+		};
+	});
 
-	// Quick-switch buttons for current page (max 2 per row for clean mobile readability)
-	for (let i = 0; i < slice.length; i += 2) {
-		btnRows.push(
-			slice.slice(i, i + 2).map((a, j) => {
-				const idx = start + i + j;
-				const num = a.number || idx + 1;
-				const prefix = a.active ? `✓ #${num}` : `⇄ #${num}`;
-				const shortName = a.alias || (a.email ? a.email.split("@")[0] || a.email : accountLabel(a));
-				return {
-					text: `${prefix} ${clipInlineText(shortName, 11)}`,
-					data: `acc:sw:${idx}:${epoch}`,
-				};
-			}),
-		);
-	}
+	const actionChips: RichBtnSpec[] = [
+		{ text: "+ Sign In", data: "acc:login", style: "primary" },
+		{ text: "Save Active", data: "acc:add" },
+		{ text: "↻ Best Quota", data: "acc:rot" },
+		{ text: "⇄ Last Used", data: "acc:prev" },
+		{ text: "All Quotas", data: "acc:usage" },
+		{ text: "Edit / Remove", data: "acc:manage:0" },
+		{ text: "Health & Paths", data: "acc:status" },
+		{ text: "Settings", data: "acc:tools" },
+	];
 
+	const specialRows: RichButtonRowInput[] = [];
 	if (totalPages > 1) {
 		const nav: RichBtnSpec[] = [];
 		if (safePage > 0) nav.push({ text: "‹ Prev", data: `acc:pg:${safePage - 1}` });
 		nav.push({ text: `${safePage + 1}/${totalPages}`, type: "disabled" });
 		if (safePage < totalPages - 1) nav.push({ text: "Next ›", data: `acc:pg:${safePage + 1}` });
-		btnRows.push({ buttons: nav, preserve: true });
+		specialRows.push({ buttons: nav, preserve: true });
 	}
-
 	if (opts?.showRestartBtn) {
-		btnRows.push([{ text: "↻ Restart ACP", data: "acc:rst", style: "success" }]);
+		specialRows.push([{ text: "↻ Restart ACP", data: "acc:rst", style: "success" }]);
 	}
 	if (opts?.showForceRotateBtn) {
-		btnRows.push([{ text: "↻ Force Rotate", data: "acc:rotf", style: "success" }]);
+		specialRows.push([{ text: "↻ Force Rotate", data: "acc:rotf", style: "success" }]);
 	}
 
-	btnRows.push(
-		[
-			{ text: "+ Sign In", data: "acc:login", style: "primary" },
-			{ text: "Save Active", data: "acc:add" },
-		],
-		[
-			{ text: "↻ Best Quota", data: "acc:rot" },
-			{ text: "⇄ Last Used", data: "acc:prev" },
-		],
-		[
-			{ text: "All Quotas", data: "acc:usage" },
-			{ text: "Edit / Remove", data: "acc:manage:0" },
-		],
-		[
-			{ text: "Health & Paths", data: "acc:status" },
-			{ text: "Settings", data: "acc:tools" },
-		],
-		[
-			{ text: "↻ Refresh", data: "acc:refresh" },
-			{ text: "← Main Menu", data: "menu:status" },
-		],
-	);
+	const navLinks = renderButtonRows([
+		{
+			align: "center",
+			buttons: [
+				{ text: "↻ Refresh", data: "acc:refresh", style: "link" },
+				{ text: "← Main Menu", data: "menu:status", style: "link" },
+			],
+		},
+	]);
 
 	const footerText = sanitizeFooterText(
 		opts?.syncing
@@ -911,8 +905,12 @@ export async function buildAccountDashboardView(
 		table,
 		"",
 		`<footer>${footerText}</footer>`,
+		...(switchChips.length > 0 ? ["", renderInlineButtons(switchChips)] : []),
+		...(specialRows.length > 0 ? ["", renderButtonRows(specialRows)] : []),
 		"",
-		renderButtonRows(btnRows),
+		renderInlineButtons(actionChips),
+		"",
+		navLinks,
 	].join("\n");
 	return { md };
 }
@@ -1009,12 +1007,16 @@ export async function buildAccountUsageView(
 		"",
 		`<footer>${sanitizeFooterText(`agy-auth quota · ${entries.length} account${entries.length === 1 ? "" : "s"} · ==5h== and ==weekly== pools`)}</footer>`,
 		"",
+		renderInlineButtons([
+			{ text: "↻ Best Quota", data: "acc:rot", style: "primary" },
+			{ text: "↻ Refresh", data: refreshData },
+		]),
+		"",
 		renderButtonRows([
-			[
-				{ text: "↻ Best Quota", data: "acc:rot", style: "primary" },
-				{ text: "↻ Refresh", data: refreshData },
-			],
-			[{ text: "← Accounts", data: "acc:home" }],
+			{
+				align: "center",
+				buttons: [{ text: "← Accounts", data: "acc:home", style: "link" }],
+			},
 		]),
 	].join("\n");
 	return { md };
@@ -1057,33 +1059,31 @@ export async function buildAccountManageView(
 		return `| ${a.number || "-"} | ${glyph} **${label}** | ${plan} | ${state} |`;
 	});
 
-	const btnRows: RichButtonRowInput[] = [];
-	for (let i = 0; i < slice.length; i += 2) {
-		btnRows.push(
-			slice.slice(i, i + 2).map((a, j) => {
-				const idx = start + i + j;
-				const shortName = a.alias || (a.email ? a.email.split("@")[0] || a.email : accountLabel(a));
-				return {
-					text: `${a.active ? "✓" : "○"} #${a.number || idx + 1} ${clipInlineText(shortName, 11)}`,
-					data: `acc:dt:${idx}:${epoch}`,
-					...(a.active ? { style: "primary" as const } : {}),
-				};
-			}),
-		);
-	}
+	const accountChips: RichBtnSpec[] = slice.map((a, i) => {
+		const idx = start + i;
+		const shortName = a.alias || (a.email ? a.email.split("@")[0] || a.email : accountLabel(a));
+		return {
+			text: `${a.active ? "✓" : "○"} #${a.number || idx + 1} ${clipInlineText(shortName, 12)}`,
+			data: `acc:dt:${idx}:${epoch}`,
+			...(a.active ? { style: "primary" as const } : {}),
+		};
+	});
 
+	const navRows: RichButtonRowInput[] = [];
 	if (totalPages > 1) {
 		const nav: RichBtnSpec[] = [];
 		if (safePage > 0) nav.push({ text: "‹ Prev", data: `acc:manage:${safePage - 1}` });
 		nav.push({ text: `${safePage + 1}/${totalPages}`, type: "disabled" });
 		if (safePage < totalPages - 1) nav.push({ text: "Next ›", data: `acc:manage:${safePage + 1}` });
-		btnRows.push({ buttons: nav, preserve: true });
+		navRows.push({ buttons: nav, preserve: true });
 	}
-
-	btnRows.push([
-		{ text: "+ Sign In", data: "acc:login" },
-		{ text: "← Accounts", data: "acc:home" },
-	]);
+	navRows.push({
+		align: "center",
+		buttons: [
+			{ text: "+ Sign In", data: "acc:login", style: "link" },
+			{ text: "← Accounts", data: "acc:home", style: "link" },
+		],
+	});
 
 	const table =
 		rows.length > 0
@@ -1099,8 +1099,9 @@ export async function buildAccountManageView(
 		table,
 		"",
 		`<footer>Page ${safePage + 1} of ${totalPages} · ==${accounts.length} total==</footer>`,
+		...(accountChips.length > 0 ? ["", renderInlineButtons(accountChips)] : []),
 		"",
-		renderButtonRows(btnRows),
+		renderButtonRows(navRows),
 	].join("\n");
 	return { md };
 }
@@ -1166,30 +1167,13 @@ export async function buildAccountDetailView(
 		["Weekly Quota", formatUsageCell(acc.usage?.weekly?.remaining_percent)],
 	];
 
-	const btnRows: RichBtnSpec[][] = [
-		[
-			{ text: "⇄ Switch Here", data: `acc:sw:${idx}:${epoch}`, style: "primary" },
-			{ text: "View Quotas", data: `acc:u:${idx}:${epoch}` },
-		],
-		acc.alias
-			? [
-					{ text: "Rename Alias", data: `acc:als:${idx}:${epoch}` },
-					{ text: "Remove Alias", data: `acc:alc:${idx}:${epoch}` },
-				]
-			: [
-					{ text: "Set Alias", data: `acc:als:${idx}:${epoch}` },
-					{ text: "Export JSON", data: `acc:exp:${idx}:${epoch}` },
-				],
-		acc.alias
-			? [
-					{ text: "Export JSON", data: `acc:exp:${idx}:${epoch}` },
-					{ text: "Delete Account", data: `acc:rmc:${idx}:${epoch}`, style: "danger" },
-				]
-			: [{ text: "Delete Account", data: `acc:rmc:${idx}:${epoch}`, style: "danger" }],
-		[
-			{ text: "← Edit List", data: "acc:manage:0" },
-			{ text: "← Accounts", data: "acc:home" },
-		],
+	const actionChips: RichBtnSpec[] = [
+		{ text: "⇄ Switch Here", data: `acc:sw:${idx}:${epoch}`, style: "primary" },
+		{ text: "View Quotas", data: `acc:u:${idx}:${epoch}` },
+		{ text: acc.alias ? "Rename Alias" : "Set Alias", data: `acc:als:${idx}:${epoch}` },
+		...(acc.alias ? [{ text: "Remove Alias", data: `acc:alc:${idx}:${epoch}` }] : []),
+		{ text: "Export JSON", data: `acc:exp:${idx}:${epoch}` },
+		{ text: "Delete Account", data: `acc:rmc:${idx}:${epoch}`, style: "danger" },
 	];
 
 	const md = [
@@ -1202,7 +1186,17 @@ export async function buildAccountDetailView(
 		"",
 		`<footer>${sanitizeFooterText(`Account #${acc.number || idx + 1} · switch target ==${getChatTarget(key)}==`)}</footer>`,
 		"",
-		renderButtonRows(btnRows),
+		renderInlineButtons(actionChips),
+		"",
+		renderButtonRows([
+			{
+				align: "center",
+				buttons: [
+					{ text: "← Edit List", data: "acc:manage:0", style: "link" },
+					{ text: "← Accounts", data: "acc:home", style: "link" },
+				],
+			},
+		]),
 	].join("\n");
 	return { md };
 }
@@ -1322,12 +1316,16 @@ export async function buildAccountStatusView(
 		"",
 		"<footer>Sensitive key contents and paths are ==never displayed==</footer>",
 		"",
+		renderInlineButtons([
+			{ text: "Check Update", data: "acc:ver", style: "primary" },
+			{ text: "↻ Restart ACP", data: "acc:rst" },
+		]),
+		"",
 		renderButtonRows([
-			[
-				{ text: "Check Update", data: "acc:ver", style: "primary" },
-				{ text: "↻ Restart ACP", data: "acc:rst" },
-			],
-			[{ text: "← Accounts", data: "acc:home" }],
+			{
+				align: "center",
+				buttons: [{ text: "← Accounts", data: "acc:home", style: "link" }],
+			},
 		]),
 	].join("\n");
 	return { md };
@@ -1386,23 +1384,24 @@ export async function buildAccountToolsView(
 		"",
 		"<footer>Use ==Clean Dry-Run== first before pruning backups or rebuilding registry</footer>",
 		"",
+		renderButtonRows([{ buttons: targetRow, preserve: true }]),
+		"",
+		renderInlineButtons(intervalRow),
+		"",
+		renderInlineButtons([
+			{ text: "Clean Backups", data: "acc:clnd" },
+			{ text: "Rebuild Index", data: "acc:prgc", style: "danger" },
+			{ text: "Import JSON", data: "acc:imp" },
+			{ text: "Export All", data: "acc:exp_all" },
+			{ text: "Check Update", data: "acc:ver" },
+			{ text: "↻ Restart ACP", data: "acc:rst" },
+		]),
+		"",
 		renderButtonRows([
-			{ buttons: targetRow, preserve: true },
-			{ buttons: intervalRow.slice(0, 3), preserve: true },
-			{ buttons: intervalRow.slice(3), preserve: true },
-			[
-				{ text: "Clean Backups", data: "acc:clnd" },
-				{ text: "Rebuild Index", data: "acc:prgc", style: "danger" },
-			],
-			[
-				{ text: "Import JSON", data: "acc:imp" },
-				{ text: "Export All", data: "acc:exp_all" },
-			],
-			[
-				{ text: "Check Update", data: "acc:ver" },
-				{ text: "↻ Restart ACP", data: "acc:rst" },
-			],
-			[{ text: "← Accounts", data: "acc:home" }],
+			{
+				align: "center",
+				buttons: [{ text: "← Accounts", data: "acc:home", style: "link" }],
+			},
 		]),
 	].join("\n");
 	return { md };

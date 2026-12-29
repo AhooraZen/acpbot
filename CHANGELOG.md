@@ -3,6 +3,12 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.20] - 2026-12-29
+
+### Changed
+- **Compact Bot API 10.5 flowing chip menus (`RichTextButton` + `style="link"`)**:
+  - Switched `/account` (hub, quotas, manage, detail, status, settings), `/status`, `/usage`, and `/env` from tall 2-column stacked `<tg-button-row>` blocks to native flowing `<p><tg-button>` chips that wrap naturally to exact screen width (no clipping AND dramatically shorter menus), paired with centered borderless `style="link"` navigation rows (`↻ Refresh`, `← Main Menu`, `← Accounts`, `← Back`).
+
 ## [1.3.19] - 2026-12-29
 
 ### Performance
