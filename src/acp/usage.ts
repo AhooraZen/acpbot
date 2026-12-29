@@ -119,13 +119,16 @@ export function parseAgyUsageJson(rawStdout: string): AgyUsageData {
 	return envelope.command.data;
 }
 
-const USAGE_CACHE_TTL_MS = 15_000;
-const ENV_CACHE_TTL_MS = 30_000;
+const USAGE_CACHE_TTL_MS = 60_000;
+const USAGE_STALE_TTL_MS = 10 * 60_000;
+const ENV_CACHE_TTL_MS = 5 * 60_000;
+const ENV_STALE_TTL_MS = 30 * 60_000;
 const MAX_TTL_CACHE_ENTRIES = 32;
 
 interface TtlCacheEntry<T> {
 	readonly data: T;
-	readonly expiresAt: number;
+	readonly freshUntil: number;
+	readonly staleUntil: number;
 }
 
 const usageCache = new Map<string, TtlCacheEntry<AgyUsageData>>();
@@ -142,32 +145,33 @@ function agyCacheKey(options: { agyBin: string; proxyUrl?: string }): string {
 	return `${options.agyBin}\0${options.proxyUrl ?? ""}`;
 }
 
-function getCachedTtl<T>(
+function getCachedSwr<T>(
 	cache: Map<string, TtlCacheEntry<T>>,
 	key: string,
 	now: number,
-): T | undefined {
+): { readonly data: T; readonly stale: boolean } | undefined {
 	const cached = cache.get(key);
 	if (!cached) return undefined;
-	if (cached.expiresAt > now) {
-		return cached.data;
+	if (cached.staleUntil > now) {
+		return { data: cached.data, stale: cached.freshUntil <= now };
 	}
 	cache.delete(key);
 	return undefined;
 }
 
-function setCachedTtl<T>(
+function setCachedSwr<T>(
 	cache: Map<string, TtlCacheEntry<T>>,
 	key: string,
 	data: T,
-	ttlMs: number,
+	freshTtlMs: number,
+	staleTtlMs: number,
 ): void {
 	const now = Date.now();
 	if (cache.has(key)) {
 		cache.delete(key);
 	} else if (cache.size >= MAX_TTL_CACHE_ENTRIES) {
 		for (const [k, v] of cache) {
-			if (v.expiresAt <= now) {
+			if (v.staleUntil <= now) {
 				cache.delete(k);
 			}
 		}
@@ -177,23 +181,19 @@ function setCachedTtl<T>(
 			cache.delete(oldest.value);
 		}
 	}
-	cache.set(key, { data, expiresAt: now + ttlMs });
+	cache.set(key, {
+		data,
+		freshUntil: now + freshTtlMs,
+		staleUntil: now + staleTtlMs,
+	});
 }
 
-/** Fetch live Antigravity quota usage via `agy usage --json` (15s TTL cache + in-flight dedup). */
-export async function fetchAgyUsage(options: {
-	agyBin: string;
-	proxyUrl?: string;
-	forceRefresh?: boolean;
-}): Promise<AgyUsageData> {
-	const key = agyCacheKey(options);
-	const now = Date.now();
-	if (!options.forceRefresh) {
-		const cached = getCachedTtl(usageCache, key, now);
-		if (cached !== undefined) return cached;
-		const pending = usageInFlight.get(key);
-		if (pending) return pending;
-	}
+function fetchAgyUsageFresh(
+	key: string,
+	options: { agyBin: string; proxyUrl?: string },
+): Promise<AgyUsageData> {
+	const existing = usageInFlight.get(key);
+	if (existing) return existing;
 	const promise = runAgyCommand(["usage", "--json"], {
 		agyBin: options.agyBin,
 		proxyUrl: options.proxyUrl,
@@ -201,7 +201,7 @@ export async function fetchAgyUsage(options: {
 	})
 		.then((out) => {
 			const parsed = parseAgyUsageJson(out);
-			setCachedTtl(usageCache, key, parsed, USAGE_CACHE_TTL_MS);
+			setCachedSwr(usageCache, key, parsed, USAGE_CACHE_TTL_MS, USAGE_STALE_TTL_MS);
 			return parsed;
 		})
 		.finally(() => {
@@ -211,6 +211,29 @@ export async function fetchAgyUsage(options: {
 		});
 	usageInFlight.set(key, promise);
 	return promise;
+}
+
+/** Fetch live Antigravity quota usage via `agy usage --json` (60s fresh / 10m SWR cache + in-flight dedup). */
+export async function fetchAgyUsage(options: {
+	agyBin: string;
+	proxyUrl?: string;
+	forceRefresh?: boolean;
+	onRevalidated?: (fresh: AgyUsageData) => void;
+}): Promise<AgyUsageData> {
+	const key = agyCacheKey(options);
+	const now = Date.now();
+	if (!options.forceRefresh) {
+		const cached = getCachedSwr(usageCache, key, now);
+		if (cached !== undefined) {
+			if (cached.stale) {
+				void fetchAgyUsageFresh(key, options)
+					.then((fresh) => options.onRevalidated?.(fresh))
+					.catch(() => {});
+			}
+			return cached.data;
+		}
+	}
+	return fetchAgyUsageFresh(key, options);
 }
 
 /** Parse tabular output produced by `agy mcp list`. */
@@ -234,20 +257,12 @@ export function parseAgyMcpList(rawStdout: string): readonly AgyMcpEntry[] {
 	return rows;
 }
 
-/** Fetch configured Antigravity MCP servers and installed plugins in parallel (30s TTL cache + in-flight dedup). */
-export async function fetchAgyEnvironment(options: {
-	agyBin: string;
-	proxyUrl?: string;
-	forceRefresh?: boolean;
-}): Promise<AgyEnvironmentInfo> {
-	const key = agyCacheKey(options);
-	const now = Date.now();
-	if (!options.forceRefresh) {
-		const cached = getCachedTtl(envCache, key, now);
-		if (cached !== undefined) return cached;
-		const pending = envInFlight.get(key);
-		if (pending) return pending;
-	}
+function fetchAgyEnvironmentFresh(
+	key: string,
+	options: { agyBin: string; proxyUrl?: string },
+): Promise<AgyEnvironmentInfo> {
+	const existing = envInFlight.get(key);
+	if (existing) return existing;
 	const promise = (async (): Promise<AgyEnvironmentInfo> => {
 		const [mcpRes, pluginRes] = await Promise.allSettled([
 			runAgyCommand(["mcp", "list"], { ...options, timeoutMs: 8_000 }),
@@ -269,7 +284,7 @@ export async function fetchAgyEnvironment(options: {
 		}
 
 		const result: AgyEnvironmentInfo = { mcpServers, plugins };
-		setCachedTtl(envCache, key, result, ENV_CACHE_TTL_MS);
+		setCachedSwr(envCache, key, result, ENV_CACHE_TTL_MS, ENV_STALE_TTL_MS);
 		return result;
 	})().finally(() => {
 		if (envInFlight.get(key) === promise) {
@@ -278,6 +293,36 @@ export async function fetchAgyEnvironment(options: {
 	});
 	envInFlight.set(key, promise);
 	return promise;
+}
+
+/** Fetch configured Antigravity MCP servers and installed plugins in parallel (5m fresh / 30m SWR cache). */
+export async function fetchAgyEnvironment(options: {
+	agyBin: string;
+	proxyUrl?: string;
+	forceRefresh?: boolean;
+	onRevalidated?: (fresh: AgyEnvironmentInfo) => void;
+}): Promise<AgyEnvironmentInfo> {
+	const key = agyCacheKey(options);
+	const now = Date.now();
+	if (!options.forceRefresh) {
+		const cached = getCachedSwr(envCache, key, now);
+		if (cached !== undefined) {
+			if (cached.stale) {
+				void fetchAgyEnvironmentFresh(key, options)
+					.then((fresh) => options.onRevalidated?.(fresh))
+					.catch(() => {});
+			}
+			return cached.data;
+		}
+	}
+	return fetchAgyEnvironmentFresh(key, options);
+}
+
+/** Non-blocking startup/post-switch prewarm for `/usage` and `/env` caches. */
+export function warmAgyCaches(options: { agyBin: string; proxyUrl?: string }): void {
+	const key = agyCacheKey(options);
+	void fetchAgyUsageFresh(key, options).catch(() => {});
+	void fetchAgyEnvironmentFresh(key, options).catch(() => {});
 }
 
 /** Antigravity auto-compacts context at 512k tokens. */

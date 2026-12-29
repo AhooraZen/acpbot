@@ -57,10 +57,117 @@ import {
 const ACCOUNTS_PER_PAGE = 6;
 const MAX_ACCOUNT_VIEW_CACHE = 100;
 const ACCOUNT_VIEW_CACHE_TTL_MS = 5 * 60_000;
+const ACCOUNT_LIST_FRESH_MS = 60_000;
+const ACCOUNT_LIST_STALE_MS = 10 * 60_000;
+const ACCOUNT_USAGE_FRESH_MS = 60_000;
+const ACCOUNT_USAGE_STALE_MS = 10 * 60_000;
+const LIVE_INTERVAL_CACHE_MS = 5 * 60_000;
 const MAX_CHAT_PREFS = 200;
 const MAX_PENDING_INPUTS = 100;
 const PENDING_INPUT_TTL_MS = 5 * 60_000;
 const CONFIG_INTERVAL_PRESETS = [15, 30, 60, 120, 300] as const;
+
+interface SwrCacheEntry<T> {
+	readonly data: T;
+	readonly freshUntil: number;
+	readonly staleUntil: number;
+}
+
+const globalListCache = new Map<string, SwrCacheEntry<AgyAuthListResult>>();
+const globalListInFlight = new Map<string, Promise<AgyAuthListResult>>();
+const globalUsageCache = new Map<string, SwrCacheEntry<AgyAuthAccountUsage[]>>();
+const globalUsageInFlight = new Map<string, Promise<AgyAuthAccountUsage[]>>();
+const globalLiveIntervalCache = new Map<string, { readonly value: number; readonly expiresAt: number }>();
+
+function runnerCacheKey(runner: AgyAuthRunnerOptions): string {
+	return `${runner.agyAuthBin ?? "agy-auth"}\0${runner.proxyUrl ?? ""}`;
+}
+
+function invalidateAgyAuthCaches(): void {
+	globalListCache.clear();
+	globalUsageCache.clear();
+	accountViewCache.clear();
+}
+
+function fetchAccountListFresh(runner: AgyAuthRunnerOptions): Promise<AgyAuthListResult> {
+	const key = runnerCacheKey(runner);
+	const existing = globalListInFlight.get(key);
+	if (existing) return existing;
+	const promise = agyAuthList(runner)
+		.then((res) => {
+			const now = Date.now();
+			setBounded(
+				globalListCache,
+				key,
+				{ data: res, freshUntil: now + ACCOUNT_LIST_FRESH_MS, staleUntil: now + ACCOUNT_LIST_STALE_MS },
+				16,
+			);
+			return res;
+		})
+		.finally(() => {
+			if (globalListInFlight.get(key) === promise) globalListInFlight.delete(key);
+		});
+	globalListInFlight.set(key, promise);
+	return promise;
+}
+
+async function resolveAccountListFast(
+	runner: AgyAuthRunnerOptions,
+	opts?: { forceRefresh?: boolean; allowFastPartial?: boolean },
+): Promise<{
+	readonly list: AgyAuthListResult;
+	readonly syncing: boolean;
+	readonly refreshPromise?: Promise<AgyAuthListResult>;
+}> {
+	const key = runnerCacheKey(runner);
+	const now = Date.now();
+	if (!opts?.forceRefresh) {
+		const cached = globalListCache.get(key);
+		if (cached && cached.staleUntil > now) {
+			if (cached.freshUntil > now) {
+				return { list: cached.data, syncing: false };
+			}
+			return { list: cached.data, syncing: true, refreshPromise: fetchAccountListFresh(runner) };
+		}
+		if (opts?.allowFastPartial) {
+			const fastList = await agyAuthList({ ...runner, noUsage: true, noSync: true });
+			return { list: fastList, syncing: true, refreshPromise: fetchAccountListFresh(runner) };
+		}
+	}
+	const fresh = await fetchAccountListFresh(runner);
+	return { list: fresh, syncing: false };
+}
+
+function fetchAccountUsageFresh(
+	runner: AgyAuthRunnerOptions,
+	query?: string,
+): Promise<AgyAuthAccountUsage[]> {
+	const key = `${runnerCacheKey(runner)}\0${query ?? "__all__"}`;
+	const existing = globalUsageInFlight.get(key);
+	if (existing) return existing;
+	const promise = agyAuthUsage({ ...runner, ...(query ? { query } : { all: true }) })
+		.then((res) => {
+			const now = Date.now();
+			setBounded(
+				globalUsageCache,
+				key,
+				{ data: res, freshUntil: now + ACCOUNT_USAGE_FRESH_MS, staleUntil: now + ACCOUNT_USAGE_STALE_MS },
+				32,
+			);
+			return res;
+		})
+		.finally(() => {
+			if (globalUsageInFlight.get(key) === promise) globalUsageInFlight.delete(key);
+		});
+	globalUsageInFlight.set(key, promise);
+	return promise;
+}
+
+/** Non-blocking background prewarm for `/account` and `/account usage` caches. */
+export function warmAgyAuthCaches(runner: AgyAuthRunnerOptions): void {
+	void fetchAccountListFresh(runner).catch(() => {});
+	void fetchAccountUsageFresh(runner).catch(() => {});
+}
 
 interface AccountViewCacheEntry {
 	readonly accounts: readonly AgyAuthAccountSummary[];
@@ -491,6 +598,7 @@ async function maybeRestartAcpAfterAuthChange(
 	userId?: number,
 ): Promise<{ restarted: boolean; busy: boolean; message: string }> {
 	invalidateAgyUsageCache();
+	invalidateAgyAuthCaches();
 	if (deps.acp.hasInFlightRequests() || Boolean(getActiveTurn(chatId, userId))) {
 		return {
 			restarted: false,
@@ -634,6 +742,8 @@ export async function buildAccountDashboardView(
 		showForceRotateBtn?: boolean;
 		listResult?: AgyAuthListResult;
 		reuseCache?: boolean;
+		forceRefresh?: boolean;
+		syncing?: boolean;
 	},
 ): Promise<{ md: string }> {
 	const key = chatKey(chatId, threadId);
@@ -657,12 +767,14 @@ export async function buildAccountDashboardView(
 				current: accounts.find((a) => a.active),
 			};
 		} else {
-			list = await agyAuthList(getRunnerOpts(deps));
+			const res = await resolveAccountListFast(getRunnerOpts(deps), { forceRefresh: opts?.forceRefresh });
+			list = res.list;
 			accounts = list.accounts;
 			epoch = cacheAccounts(key, accounts);
 		}
 	} else {
-		list = await agyAuthList(getRunnerOpts(deps));
+		const res = await resolveAccountListFast(getRunnerOpts(deps), { forceRefresh: opts?.forceRefresh });
+		list = res.list;
 		accounts = list.accounts;
 		epoch = cacheAccounts(key, accounts);
 	}
@@ -785,7 +897,9 @@ export async function buildAccountDashboardView(
 	);
 
 	const footerText = sanitizeFooterText(
-		`Tap # to switch · target ==${target}== · ==${accounts.length}== saved`,
+		opts?.syncing
+			? `Syncing live quotas… · target ==${target}== · ==${accounts.length}== saved`
+			: `Tap # to switch · target ==${target}== · ==${accounts.length}== saved`,
 	);
 
 	const md = [
@@ -809,14 +923,25 @@ export async function buildAccountUsageView(
 	_chatId: number,
 	_threadId?: number,
 	query?: string,
-	opts?: { usage?: readonly AgyAuthAccountUsage[]; banner?: string },
+	opts?: { usage?: readonly AgyAuthAccountUsage[]; banner?: string; forceRefresh?: boolean },
 ): Promise<{ md: string }> {
-	const entries =
-		opts?.usage ??
-		(await agyAuthUsage({
-			...getRunnerOpts(deps),
-			...(query ? { query } : { all: true }),
-		}));
+	let entries: readonly AgyAuthAccountUsage[];
+	if (opts?.usage) {
+		entries = opts.usage;
+	} else {
+		const runner = getRunnerOpts(deps);
+		const cacheKey = `${runnerCacheKey(runner)}\0${query ?? "__all__"}`;
+		const now = Date.now();
+		const cached = !opts?.forceRefresh ? globalUsageCache.get(cacheKey) : undefined;
+		if (cached && cached.staleUntil > now) {
+			entries = cached.data;
+			if (cached.freshUntil <= now) {
+				void fetchAccountUsageFresh(runner, query).catch(() => {});
+			}
+		} else {
+			entries = await fetchAccountUsageFresh(runner, query);
+		}
+	}
 
 	const sections: string[] = [];
 	const modelNotes: string[] = [];
@@ -872,7 +997,7 @@ export async function buildAccountUsageView(
 			? ["<details><summary>≡ Models per pool</summary>", "", ...modelNotes, "", "</details>"].join("\n")
 			: "";
 
-	const refreshData = query ? "acc:home" : "acc:usage";
+	const refreshData = query ? "acc:home" : "acc:usage:refresh";
 	const title = query ? `## ◈ Quota · ${escapeCell(query)}` : "## ◈ All-Account Quota";
 
 	const md = [
@@ -904,7 +1029,12 @@ export async function buildAccountManageView(
 	opts?: { listResult?: AgyAuthListResult; banner?: string },
 ): Promise<{ md: string }> {
 	const key = chatKey(chatId, threadId);
-	const list = opts?.listResult ?? (await agyAuthList({ ...getRunnerOpts(deps), noUsage: true }));
+	const cached = !opts?.listResult ? globalListCache.get(runnerCacheKey(getRunnerOpts(deps))) : undefined;
+	const list =
+		opts?.listResult ??
+		(cached && cached.staleUntil > Date.now()
+			? cached.data
+			: await agyAuthList({ ...getRunnerOpts(deps), noUsage: true, noSync: true }));
 	const accounts = list.accounts;
 	const epoch = cacheAccounts(key, accounts);
 
@@ -1214,12 +1344,21 @@ export async function buildAccountToolsView(
 	const target = getChatTarget(key);
 
 	let liveInterval = opts?.liveIntervalSeconds;
-	if (liveInterval === undefined) {
-		try {
-			const cfg = await agyAuthConfigLive(getRunnerOpts(deps));
-			liveInterval = cfg.live_interval_seconds;
-		} catch (err) {
-			if (err instanceof AgyAuthError && err.notInstalled) return buildAccountMissingView();
+	const intervalKey = runnerCacheKey(getRunnerOpts(deps));
+	if (liveInterval !== undefined) {
+		setBounded(globalLiveIntervalCache, intervalKey, { value: liveInterval, expiresAt: Date.now() + LIVE_INTERVAL_CACHE_MS }, 16);
+	} else {
+		const cachedInterval = globalLiveIntervalCache.get(intervalKey);
+		if (cachedInterval && cachedInterval.expiresAt > Date.now()) {
+			liveInterval = cachedInterval.value;
+		} else {
+			try {
+				const cfg = await agyAuthConfigLive(getRunnerOpts(deps));
+				liveInterval = cfg.live_interval_seconds;
+				setBounded(globalLiveIntervalCache, intervalKey, { value: liveInterval, expiresAt: Date.now() + LIVE_INTERVAL_CACHE_MS }, 16);
+			} catch (err) {
+				if (err instanceof AgyAuthError && err.notInstalled) return buildAccountMissingView();
+			}
 		}
 	}
 
@@ -1549,6 +1688,7 @@ export async function tryCaptureAccountInput(
 				return true;
 			}
 			await agyAuthAliasSet(pending.accountId, alias, getRunnerOpts(deps));
+			invalidateAgyAuthCaches();
 			const view = await buildAccountDetailView(deps, chatId, threadId, pending.accountId, {
 				banner: `✓ Alias updated to "${alias}"`,
 			});
@@ -1558,6 +1698,7 @@ export async function tryCaptureAccountInput(
 		if (pending.kind === "import") {
 			const targetPath = expandHome(text);
 			await agyAuthImport({ ...getRunnerOpts(deps), path: targetPath });
+			invalidateAgyAuthCaches();
 			const dash = await buildAccountDashboardView(deps, chatId, threadId, {
 				banner: `✓ Imported credentials from ${targetPath}`,
 			});
@@ -1586,8 +1727,25 @@ export async function handleAccountCommand(ctx: Context, deps: BotDeps): Promise
 	try {
 		switch (parsed.kind) {
 			case "list": {
-				const dash = await buildAccountDashboardView(deps, chatId, threadId);
-				await dispatchRichReply(ctx, dash.md, { noCollapse: true });
+				const fast = await resolveAccountListFast(getRunnerOpts(deps), { allowFastPartial: true });
+				const dash = await buildAccountDashboardView(deps, chatId, threadId, {
+					listResult: fast.list,
+					syncing: fast.syncing,
+				});
+				const sent = await dispatchRichReply(ctx, dash.md, { noCollapse: true });
+				if (fast.syncing && fast.refreshPromise && sent?.message_id) {
+					const sentMsgId = sent.message_id;
+					void fast.refreshPromise
+						.then(async (freshList) => {
+							const updated = await buildAccountDashboardView(deps, chatId, threadId, {
+								listResult: freshList,
+							});
+							if (updated.md !== dash.md) {
+								await dispatchRichEdit(ctx, sentMsgId, updated.md, { noCollapse: true }).catch(() => {});
+							}
+						})
+						.catch(() => {});
+				}
 				return;
 			}
 			case "help": {
@@ -1659,6 +1817,7 @@ export async function handleAccountCommand(ctx: Context, deps: BotDeps): Promise
 					alias: parsed.alias,
 					target: parsed.target ?? getChatTarget(key),
 				});
+				invalidateAgyAuthCaches();
 				const addedAcct =
 					addRes.data.account && typeof addRes.data.account === "object"
 						? (addRes.data.account as Record<string, unknown>)
@@ -1677,6 +1836,7 @@ export async function handleAccountCommand(ctx: Context, deps: BotDeps): Promise
 				const res = await resolveAccountRef(deps, parsed.query);
 				const targetQuery = res?.account.id || parsed.query;
 				await agyAuthRemove([targetQuery], { ...getRunnerOpts(deps), logout: parsed.logout });
+				invalidateAgyAuthCaches();
 				let banner = `✓ Removed ${res ? accountLabel(res.account) : parsed.query}`;
 				let showRestartBtn = false;
 				if (parsed.logout) {
@@ -1717,6 +1877,7 @@ export async function handleAccountCommand(ctx: Context, deps: BotDeps): Promise
 			}
 			case "alias_set": {
 				await agyAuthAliasSet(parsed.query, parsed.alias, getRunnerOpts(deps));
+				invalidateAgyAuthCaches();
 				const view = await buildAccountDetailView(deps, chatId, threadId, parsed.query, {
 					banner: `✓ Alias set to "${parsed.alias}"`,
 				});
@@ -1725,6 +1886,7 @@ export async function handleAccountCommand(ctx: Context, deps: BotDeps): Promise
 			}
 			case "alias_clear": {
 				await agyAuthAliasClear(parsed.query, getRunnerOpts(deps));
+				invalidateAgyAuthCaches();
 				const view = await buildAccountDetailView(deps, chatId, threadId, parsed.query, {
 					banner: "✓ Alias cleared",
 				});
@@ -1862,9 +2024,29 @@ export async function handleAccountCallback(
 			return;
 		}
 		if (data === "menu:account" || data === "acc:home" || data === "acc:refresh") {
-			const ackP = ack();
-			const view = await buildAccountDashboardView(deps, chatId, threadId);
+			const isExplicitRefresh = data === "acc:refresh";
+			const ackP = ack(isExplicitRefresh ? "Refreshing accounts..." : undefined);
+			const fast = await resolveAccountListFast(getRunnerOpts(deps), {
+				forceRefresh: isExplicitRefresh,
+				allowFastPartial: !isExplicitRefresh,
+			});
+			const view = await buildAccountDashboardView(deps, chatId, threadId, {
+				listResult: fast.list,
+				syncing: fast.syncing,
+			});
 			await Promise.all([ackP, editView(view.md)]);
+			if (fast.syncing && fast.refreshPromise) {
+				void fast.refreshPromise
+					.then(async (freshList) => {
+						const updated = await buildAccountDashboardView(deps, chatId, threadId, {
+							listResult: freshList,
+						});
+						if (updated.md !== view.md) {
+							await editView(updated.md).catch(() => {});
+						}
+					})
+					.catch(() => {});
+			}
 			return;
 		}
 		if (data.startsWith("acc:pg:")) {
@@ -1911,9 +2093,10 @@ export async function handleAccountCallback(
 			await editView(view.md);
 			return;
 		}
-		if (data === "acc:usage") {
-			const ackP = ack("Fetching all quotas...");
-			const view = await buildAccountUsageView(deps, chatId, threadId);
+		if (data === "acc:usage" || data === "acc:usage:refresh") {
+			const force = data === "acc:usage:refresh";
+			const ackP = ack(force ? "Refreshing quotas..." : undefined);
+			const view = await buildAccountUsageView(deps, chatId, threadId, undefined, { forceRefresh: force });
 			await Promise.all([ackP, editView(view.md)]);
 			return;
 		}
@@ -1929,6 +2112,7 @@ export async function handleAccountCallback(
 		if (data === "acc:add") {
 			await ack("Saving active account...");
 			const addRes = await agyAuthAdd({ ...getRunnerOpts(deps), target: getChatTarget(key) });
+			invalidateAgyAuthCaches();
 			const addedAcct =
 				addRes.data.account && typeof addRes.data.account === "object"
 					? (addRes.data.account as Record<string, unknown>)
@@ -2010,6 +2194,7 @@ export async function handleAccountCallback(
 		if (data === "acc:prgr") {
 			await ack("Rebuilding registry...");
 			await agyAuthImport({ ...getRunnerOpts(deps), purge: true });
+			invalidateAgyAuthCaches();
 			const view = await buildAccountDashboardView(deps, chatId, threadId, {
 				banner: "✓ Registry rebuilt (--purge)",
 			});
@@ -2103,7 +2288,14 @@ export async function handleAccountCallback(
 			}
 			if (op === "dt") {
 				const ackP = ack();
-				const view = await buildAccountDetailView(deps, chatId, threadId, account.id);
+				const cachedEntry = accountViewCache.get(key);
+				const listResult = cachedEntry
+					? {
+							accounts: [...cachedEntry.accounts],
+							current: cachedEntry.accounts.find((a) => a.active),
+						}
+					: undefined;
+				const view = await buildAccountDetailView(deps, chatId, threadId, account.id, { listResult });
 				await Promise.all([ackP, editView(view.md)]);
 				return;
 			}
@@ -2121,6 +2313,7 @@ export async function handleAccountCallback(
 				const logout = op === "rml";
 				await ack(logout ? "Removing & logging out..." : "Removing snapshot...");
 				await agyAuthRemove([account.id], { ...getRunnerOpts(deps), logout });
+				invalidateAgyAuthCaches();
 				let banner = `✓ Removed ${accountLabel(account)}`;
 				let showRestartBtn = false;
 				if (logout) {
@@ -2156,6 +2349,7 @@ export async function handleAccountCallback(
 			if (op === "alc") {
 				await ack("Clearing alias...");
 				await agyAuthAliasClear(account.id, getRunnerOpts(deps));
+				invalidateAgyAuthCaches();
 				const view = await buildAccountDetailView(deps, chatId, threadId, account.id, {
 					banner: "✓ Alias cleared",
 				});

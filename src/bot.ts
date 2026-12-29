@@ -5,6 +5,9 @@ import type { AppConfig } from "./config";
 import { AlbumCollector } from "./handlers/album";
 import {
 	BUILTIN_BOT_COMMANDS,
+	handleAccountCommand,
+	handleContextCommand,
+	handleEnvCommand,
 	handleStatusCommand,
 	handleSteerCommand,
 	handleStopCommand,
@@ -510,6 +513,18 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 			}
 			if (cmd === "usage") {
 				await handleUsageCommand(ctx, deps);
+				return;
+			}
+			if (cmd === "context" || cmd === "ctx") {
+				await handleContextCommand(ctx, deps);
+				return;
+			}
+			if (cmd === "env") {
+				await handleEnvCommand(ctx, deps);
+				return;
+			}
+			if ((cmd === "account" || cmd === "accounts" || cmd === "acc") && !text.includes(" ")) {
+				await handleAccountCommand(ctx, deps);
 				return;
 			}
 			if (cmd === "steer" || cmd === "s") {

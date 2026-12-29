@@ -10,12 +10,14 @@ import {
 	handleAccountCommand,
 	hasPendingAccountInput,
 	tryCaptureAccountInput,
+	warmAgyAuthCaches,
 } from "./commands/account-views";
 import { registerCallbackQueries } from "./commands/callbacks";
 import {
 	buildCommandsView,
 	buildEnvView,
 	buildStartView,
+	handleEnvCommand,
 	handleStatusCommand,
 	handleUsageCommand,
 } from "./commands/info-views";
@@ -63,11 +65,13 @@ export {
 	handleAccountCommand,
 	handleCompactCommand,
 	handleContextCommand,
+	handleEnvCommand,
 	handleStatusCommand,
 	handleSteerCommand,
 	handleStopCommand,
 	handleUsageCommand,
 	hasPendingAccountInput,
+	warmAgyAuthCaches,
 };
 
 /** Register all bot commands, inline menu callbacks, and Antigravity slash pass-through. */

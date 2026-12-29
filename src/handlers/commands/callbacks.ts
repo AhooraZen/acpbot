@@ -109,9 +109,10 @@ export function registerCallbackQueries(bot: Bot, deps: BotDeps): void {
 				await dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true });
 				return;
 			}
-			if (data === "menu:usage") {
-				const ack = ctx.answerCallbackQuery().catch(() => {});
-				const view = await buildUsageView(deps, true);
+			if (data === "menu:usage" || data === "menu:usage:refresh") {
+				const force = data === "menu:usage:refresh";
+				const ack = ctx.answerCallbackQuery(force ? { text: "Refreshing quota..." } : undefined).catch(() => {});
+				const view = await buildUsageView(deps, force);
 				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
 				return;
 			}
@@ -122,9 +123,10 @@ export function registerCallbackQueries(bot: Bot, deps: BotDeps): void {
 				]);
 				return;
 			}
-			if (data === "menu:env") {
-				const ack = ctx.answerCallbackQuery().catch(() => {});
-				const view = await buildEnvView(deps, chatId, threadId, true);
+			if (data === "menu:env" || data === "menu:env:refresh") {
+				const force = data === "menu:env:refresh";
+				const ack = ctx.answerCallbackQuery(force ? { text: "Refreshing env..." } : undefined).catch(() => {});
+				const view = await buildEnvView(deps, chatId, threadId, force);
 				await Promise.all([ack, dispatchRichEdit(ctx, msgId, view.md, { noCollapse: true })]);
 				return;
 			}

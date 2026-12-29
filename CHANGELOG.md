@@ -3,6 +3,15 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.19] - 2026-12-29
+
+### Performance
+- **Instant `/account`, `/usage`, `/env`, `/sessions`, and `/context` commands**:
+  - Upgraded `fetchAgyUsage` (60s fresh / 10m SWR), `fetchAgyEnvironment` (5m fresh / 30m SWR), and `AcpClient.listSessions` (45s fresh / 3m SWR) to stale-while-revalidate caches with in-flight deduplication.
+  - Added instant 2-phase rendering on `/account` (33ms `--no-usage --no-sync` local render + silent in-place edit when live quotas arrive), SWR caches for account list/quotas/settings, zero-fetch navigation on `acc:home`/`acc:manage`/`acc:dt`, and explicit refresh callbacks (`menu:usage:refresh`, `menu:env:refresh`, `acc:usage:refresh`).
+  - Added fast-command bypass in `src/bot.ts` for `/context`, `/ctx`, `/env`, and bare `/account` so read-only menus never queue behind active turns.
+  - Added non-blocking startup cache prewarm (`warmAgyCaches` + `warmAgyAuthCaches`) in `src/index.ts`.
+
 ## [1.3.18] - 2026-12-29
 
 ### Fixed

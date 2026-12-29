@@ -58,7 +58,8 @@ const SetConfigResultSchema = z.object({
 });
 
 const DEFAULT_CANCEL_GRACE_MS = 1_500;
-const LIST_SESSIONS_CACHE_TTL_MS = 8_000;
+const LIST_SESSIONS_CACHE_TTL_MS = 45_000;
+const LIST_SESSIONS_STALE_TTL_MS = 3 * 60_000;
 const MAX_SESSION_CACHE_ENTRIES = 64;
 
 /** Persistent JSON-RPC 2.0 client over `agy acp --stdio`. */
@@ -73,7 +74,8 @@ export class AcpClient {
 	private listSessionsVersion = 0;
 	private listSessionsCache: {
 		readonly sessions: readonly AcpSessionSummary[];
-		readonly expiresAt: number;
+		readonly freshUntil: number;
+		readonly staleUntil: number;
 	} | null = null;
 	private listSessionsInFlight: Promise<readonly AcpSessionSummary[]> | null = null;
 
@@ -556,7 +558,10 @@ export class AcpClient {
 	async listSessions(options?: { readonly forceRefresh?: boolean }): Promise<readonly AcpSessionSummary[]> {
 		const now = Date.now();
 		if (!options?.forceRefresh) {
-			if (this.listSessionsCache && this.listSessionsCache.expiresAt > now) {
+			if (this.listSessionsCache && this.listSessionsCache.staleUntil > now) {
+				if (this.listSessionsCache.freshUntil <= now && !this.listSessionsInFlight) {
+					void this.listSessions({ forceRefresh: true }).catch(() => {});
+				}
 				return this.listSessionsCache.sessions;
 			}
 			if (this.listSessionsInFlight) {
@@ -568,9 +573,11 @@ export class AcpClient {
 		const promise = this.fetchAllSessions()
 			.then((sessions) => {
 				if (this.listSessionsVersion === version) {
+					const doneAt = Date.now();
 					this.listSessionsCache = {
 						sessions,
-						expiresAt: Date.now() + LIST_SESSIONS_CACHE_TTL_MS,
+						freshUntil: doneAt + LIST_SESSIONS_CACHE_TTL_MS,
+						staleUntil: doneAt + LIST_SESSIONS_STALE_TTL_MS,
 					};
 				}
 				return sessions;

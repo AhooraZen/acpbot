@@ -224,7 +224,7 @@ export async function buildUsageView(deps: BotDeps, forceRefresh = false) {
 
 	const buttons = renderButtonRows([
 		[
-			{ text: "↻ Refresh", data: "menu:usage", style: "primary" },
+			{ text: "↻ Refresh", data: "menu:usage:refresh", style: "primary" },
 			{ text: "Accounts", data: "menu:account" },
 		],
 		[
@@ -303,7 +303,7 @@ export async function buildEnvView(deps: BotDeps, chatId: number, threadId?: num
 
 	const buttons = renderButtonRows([
 		[
-			{ text: "↻ Refresh", data: "menu:env", style: "primary" },
+			{ text: "↻ Refresh", data: "menu:env:refresh", style: "primary" },
 			{ text: "Commands", data: "menu:commands" },
 		],
 		[
@@ -420,6 +420,13 @@ export async function handleStatusCommand(ctx: Context, deps: BotDeps): Promise<
 	if (!chatId) return;
 	const dash = await buildDashboardView(deps, chatId, getThreadId(ctx), undefined, ctx.from?.id);
 	await dispatchRichReply(ctx, dash.md, { noCollapse: true });
+}
+
+export async function handleEnvCommand(ctx: Context, deps: BotDeps): Promise<void> {
+	const chatId = ctx.chat?.id;
+	if (!chatId) return;
+	const view = await buildEnvView(deps, chatId, getThreadId(ctx), false);
+	await dispatchRichReply(ctx, view.md, { noCollapse: true });
 }
 
 export async function handleUsageCommand(ctx: Context, deps: BotDeps): Promise<void> {

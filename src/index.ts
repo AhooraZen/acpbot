@@ -1,8 +1,9 @@
 import { run } from "@grammyjs/runner";
 import { AcpClient } from "./acp/client";
+import { warmAgyCaches } from "./acp/usage";
 import { ALLOWED_UPDATES, createAcpBot } from "./bot";
 import { loadConfig } from "./config";
-import { BOT_MENU_COMMANDS, cancelAllAccountInputs } from "./handlers/commands";
+import { BOT_MENU_COMMANDS, cancelAllAccountInputs, warmAgyAuthCaches } from "./handlers/commands";
 import { SessionStore } from "./store";
 import { isNativeFfiAvailable } from "./utils/native-core";
 
@@ -42,6 +43,10 @@ async function main(): Promise<void> {
 	void registerBotCommands(bot).catch((err) => {
 		console.warn("[acpbot] setMyCommands failed:", err);
 	});
+
+	// Pre-warm slow CLI caches (/usage, /env, /account) in background so first tap is instant.
+	warmAgyCaches({ agyBin: config.agyBin, proxyUrl: config.acpProxyUrl });
+	warmAgyAuthCaches({ agyAuthBin: config.agyAuthBin, agyBin: config.agyBin, proxyUrl: config.acpProxyUrl });
 
 	const runner = run(bot, {
 		runner: {
