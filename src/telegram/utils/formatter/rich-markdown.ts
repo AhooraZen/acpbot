@@ -40,15 +40,17 @@ export function sanitizeButtonUrl(rawUrl: string): string | null {
 	return sanitizeButtonUrlNative(rawUrl);
 }
 
+const EMPTY_P_TAG_RE = /<p\b[^>]*>\s*<\/p>/gi;
+
 export function stripRichButtons(markdown: string): string {
 	if (!markdown) return markdown;
-	if (!isNativeFormatterAvailable()) {
-		const stripped = transformOutsideCodeBlocks(markdown, (input) =>
-			stripRichButtonsNative(input),
-		);
+	const stripped = transformOutsideCodeBlocks(markdown, (input) =>
+		stripRichButtonsNative(input).replace(EMPTY_P_TAG_RE, ""),
+	);
+	if (!isNativeFormatterAvailable() || stripped.includes("\n\n\n")) {
 		return stripped.replace(/\n{3,}/g, "\n\n").trim();
 	}
-	return transformOutsideCodeBlocks(markdown, (input) => stripRichButtonsNative(input));
+	return stripped.trim();
 }
 
 /** Wrap/strip bare or unclosed RichMessage XML tags outside code blocks before retry. */

@@ -50,6 +50,7 @@ import {
 	getThreadId,
 	renderButtonRows,
 	type RichBtnSpec,
+	type RichButtonRowInput,
 	sanitizeFooterText,
 } from "./shared";
 
@@ -528,11 +529,11 @@ export function buildAccountLoginView(authUrl: string, alias?: string): { md: st
 		"<footer>Paste only the ==code== or callback URL · never share OAuth codes publicly</footer>",
 		"",
 		renderButtonRows([
+			[{ text: "Open Google Sign-In", type: "url", url: authUrl, style: "primary" }],
 			[
-				{ text: "Open Google Sign-In", type: "url", url: authUrl, style: "primary" },
 				{ text: "⌘ Copy URL", type: "copy_text", copyText: authUrl },
+				{ text: "✗ Cancel", data: "acc:cancel_input", style: "danger" },
 			],
-			[{ text: "✗ Cancel", data: "acc:cancel_input", style: "danger" }],
 		]),
 	].join("\n");
 	return { md };
@@ -633,46 +634,64 @@ export async function buildAccountDashboardView(
 	const storedCount = accounts.filter((a) => a.stored).length;
 	const acpStatus = deps.acp.pid ? `PID ${deps.acp.pid}` : "standby";
 
+	const activeReset = formatIsoTimestampTag(
+		active?.usage?.five_hour?.resets_at ?? active?.usage?.weekly?.resets_at,
+	);
 	const asideText = [
 		`● <b>${activeLabel}</b>${activePlan}`,
 		`Expiry: ${activeExpiry}`,
+		...(activeReset !== "-" ? [`Reset: ${activeReset}`] : []),
 		`${storedCount} stored`,
 		`ACP: <code>${escapeHtml(acpStatus)}</code>`,
 		`Target: <code>${escapeHtml(target)}</code>`,
 	].join(" · ");
 
-	const tableRows = slice.map((a) => {
+	const formatCompactQuotaHtml = (pct: number | undefined): string => {
+		if (pct === undefined || !Number.isFinite(pct)) return "<i>-</i>";
+		const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+		const bar = renderProgressBar(clamped / 100, 5);
+		const num = clamped <= 0 ? "<mark>0%</mark>" : `<b>${clamped}%</b>`;
+		return `<code>${bar}</code> ${num}`;
+	};
+
+	const formatCompactAccountHtml = (a: AgyAuthAccountSummary): string => {
 		const glyph = a.active ? "●" : "○";
-		const email = escapeCell(a.email || a.id.slice(0, 12) || "unknown");
+		const primary = a.alias
+			? escapeHtml(clipInlineText(a.alias, 18))
+			: escapeHtml(clipInlineText(a.email || a.id.slice(0, 12) || "unknown", 22));
 		const meta: string[] = [];
-		if (a.alias) meta.push(escapeCell(a.alias));
-		if (a.plan) meta.push(escapeCell(a.plan));
-		const accountCell = `${glyph} **${email}**${meta.length > 0 ? ` (${meta.join(" · ")})` : ""}`;
-		const fiveH = formatUsageCell(a.usage?.five_hour?.remaining_percent);
-		const weekly = formatUsageCell(a.usage?.weekly?.remaining_percent);
-		const reset = formatIsoTimestampTag(a.usage?.five_hour?.resets_at ?? a.usage?.weekly?.resets_at);
-		return `| ${a.number || "-"} | ${accountCell} | ${fiveH} | ${weekly} | ${reset} |`;
+		if (a.alias && a.email) {
+			const local = a.email.split("@")[0] ?? a.email;
+			meta.push(escapeHtml(clipInlineText(local, 14)));
+		}
+		if (a.plan) meta.push(escapeHtml(a.plan));
+		return `${glyph} <b>${primary}</b>${meta.length > 0 ? ` <i>(${meta.join(" · ")})</i>` : ""}`;
+	};
+
+	const tableRowsHtml = slice.map((a) => {
+		const num = a.number || "-";
+		const accCell = formatCompactAccountHtml(a);
+		const fiveH = formatCompactQuotaHtml(a.usage?.five_hour?.remaining_percent);
+		const weekly = formatCompactQuotaHtml(a.usage?.weekly?.remaining_percent);
+		return `<tr><td align="right">${num}</td><td>${accCell}</td><td>${fiveH}</td><td>${weekly}</td></tr>`;
 	});
 
 	const table =
 		slice.length > 0
-			? [
-					"| # | Account | 5h | Weekly | Reset |",
-					"|--:|:--------|:---|:-------|:------|",
-					...tableRows,
-				].join("\n")
+			? `<table bordered striped compact><tr><th align="right">#</th><th align="left">Account</th><th align="left">5h</th><th align="left">Wk</th></tr>${tableRowsHtml.join("")}</table>`
 			: "_No accounts stored yet. Tap **+ Login** or **+ Add Current**._";
 
-	const btnRows: RichBtnSpec[][] = [];
+	const btnRows: RichButtonRowInput[] = [];
 
-	// Quick-switch buttons for current page (max 3 per row for crisp mobile fit)
-	for (let i = 0; i < slice.length; i += 3) {
+	// Quick-switch buttons for current page (max 2 per row for clean mobile readability)
+	for (let i = 0; i < slice.length; i += 2) {
 		btnRows.push(
-			slice.slice(i, i + 3).map((a, j) => {
+			slice.slice(i, i + 2).map((a, j) => {
 				const idx = start + i + j;
 				const prefix = a.active ? `● #${a.number || idx + 1}` : `#${a.number || idx + 1}`;
+				const shortName = a.alias || (a.email ? a.email.split("@")[0] || a.email : accountLabel(a));
 				return {
-					text: `${prefix} ${clipInlineText(accountLabel(a), 14)}`,
+					text: `${prefix} ${clipInlineText(shortName, 11)}`,
 					data: `acc:sw:${idx}:${epoch}`,
 				};
 			}),
@@ -682,31 +701,37 @@ export async function buildAccountDashboardView(
 	if (totalPages > 1) {
 		const nav: RichBtnSpec[] = [];
 		if (safePage > 0) nav.push({ text: "‹ Prev", data: `acc:pg:${safePage - 1}` });
-		nav.push({ text: `${safePage + 1}/${totalPages}`, data: "acc:noop" });
+		nav.push({ text: `${safePage + 1}/${totalPages}`, type: "disabled" });
 		if (safePage < totalPages - 1) nav.push({ text: "Next ›", data: `acc:pg:${safePage + 1}` });
-		btnRows.push(nav);
+		btnRows.push({ buttons: nav, preserve: true });
 	}
 
 	if (opts?.showRestartBtn) {
 		btnRows.push([{ text: "↻ Restart ACP", data: "acc:rst", style: "success" }]);
 	}
 
-	btnRows.push([
-		{ text: "↻ Rotate", data: "acc:rot" },
-		{ text: "⇄ Prev", data: "acc:prev" },
-		{ text: "◈ All Quota", data: "acc:usage" },
-		{ text: "+ Login", data: "acc:login", style: "primary" },
-	]);
-	btnRows.push([
-		{ text: "+ Add Current", data: "acc:add" },
-		{ text: "⚙\uFE0E Manage", data: "acc:manage:0" },
-		{ text: "ℹ\uFE0E Status", data: "acc:status" },
-		{ text: "⌘ Tools", data: "acc:tools" },
-	]);
-	btnRows.push([
-		{ text: "↻ Refresh", data: "acc:refresh" },
-		{ text: "← Dashboard", data: "menu:status" },
-	]);
+	btnRows.push(
+		[
+			{ text: "+ Login", data: "acc:login", style: "primary" },
+			{ text: "+ Add Current", data: "acc:add" },
+		],
+		[
+			{ text: "↻ Rotate", data: "acc:rot" },
+			{ text: "⇄ Previous", data: "acc:prev" },
+		],
+		[
+			{ text: "◈ Quota", data: "acc:usage" },
+			{ text: "✎ Manage", data: "acc:manage:0" },
+		],
+		[
+			{ text: "✦ Status", data: "acc:status" },
+			{ text: "⌘ Tools", data: "acc:tools" },
+		],
+		[
+			{ text: "↻ Refresh", data: "acc:refresh" },
+			{ text: "← Dashboard", data: "menu:status" },
+		],
+	);
 
 	const footerText = sanitizeFooterText(
 		`agy-auth · ${accounts.length} account${accounts.length === 1 ? "" : "s"} · target ==${target}==`,
@@ -812,8 +837,8 @@ export async function buildAccountUsageView(
 			[
 				{ text: "↻ Rotate Best", data: "acc:rot", style: "primary" },
 				{ text: "↻ Refresh", data: refreshData },
-				{ text: "← Accounts", data: "acc:home" },
 			],
+			[{ text: "← Accounts", data: "acc:home" }],
 		]),
 	].join("\n");
 	return { md };
@@ -845,13 +870,13 @@ export async function buildAccountManageView(
 		return `| ${a.number || "-"} | ${glyph} **${label}** | ${plan} | ${expiry} |`;
 	});
 
-	const btnRows: RichBtnSpec[][] = [];
+	const btnRows: RichButtonRowInput[] = [];
 	for (let i = 0; i < slice.length; i += 2) {
 		btnRows.push(
 			slice.slice(i, i + 2).map((a, j) => {
 				const idx = start + i + j;
 				return {
-					text: `${a.active ? "●" : "○"} #${a.number || idx + 1} ${clipInlineText(accountLabel(a), 18)}`,
+					text: `${a.active ? "●" : "○"} #${a.number || idx + 1} ${clipInlineText(accountLabel(a), 12)}`,
 					data: `acc:dt:${idx}:${epoch}`,
 					...(a.active ? { style: "primary" as const } : {}),
 				};
@@ -862,9 +887,9 @@ export async function buildAccountManageView(
 	if (totalPages > 1) {
 		const nav: RichBtnSpec[] = [];
 		if (safePage > 0) nav.push({ text: "‹ Prev", data: `acc:manage:${safePage - 1}` });
-		nav.push({ text: `${safePage + 1}/${totalPages}`, data: "acc:noop" });
+		nav.push({ text: `${safePage + 1}/${totalPages}`, type: "disabled" });
 		if (safePage < totalPages - 1) nav.push({ text: "Next ›", data: `acc:manage:${safePage + 1}` });
-		btnRows.push(nav);
+		btnRows.push({ buttons: nav, preserve: true });
 	}
 
 	btnRows.push([
@@ -929,7 +954,7 @@ export async function buildAccountDetailView(
 				"",
 				renderButtonRows([
 					[
-						{ text: "⚙\uFE0E Manage", data: "acc:manage:0", style: "primary" },
+						{ text: "✎ Manage", data: "acc:manage:0", style: "primary" },
 						{ text: "← Accounts", data: "acc:home" },
 					],
 				]),
@@ -958,13 +983,22 @@ export async function buildAccountDetailView(
 			{ text: "⇄ Switch Here", data: `acc:sw:${idx}:${epoch}`, style: "primary" },
 			{ text: "◈ Full Quota", data: `acc:u:${idx}:${epoch}` },
 		],
+		acc.alias
+			? [
+					{ text: "✎ Set Alias", data: `acc:als:${idx}:${epoch}` },
+					{ text: "Clear Alias", data: `acc:alc:${idx}:${epoch}` },
+				]
+			: [
+					{ text: "✎ Set Alias", data: `acc:als:${idx}:${epoch}` },
+					{ text: "Export JSON", data: `acc:exp:${idx}:${epoch}` },
+				],
+		acc.alias
+			? [
+					{ text: "Export JSON", data: `acc:exp:${idx}:${epoch}` },
+					{ text: "Remove", data: `acc:rmc:${idx}:${epoch}`, style: "danger" },
+				]
+			: [{ text: "Remove", data: `acc:rmc:${idx}:${epoch}`, style: "danger" }],
 		[
-			{ text: "✎ Set Alias", data: `acc:als:${idx}:${epoch}` },
-			...(acc.alias ? [{ text: "Clear Alias", data: `acc:alc:${idx}:${epoch}` }] : []),
-			{ text: "Export JSON", data: `acc:exp:${idx}:${epoch}` },
-		],
-		[
-			{ text: "Remove", data: `acc:rmc:${idx}:${epoch}`, style: "danger" },
 			{ text: "← Manage", data: "acc:manage:0" },
 			{ text: "← Accounts", data: "acc:home" },
 		],
@@ -1098,10 +1132,10 @@ export async function buildAccountStatusView(
 		"",
 		renderButtonRows([
 			[
-				{ text: "Version Check", data: "acc:ver", style: "primary" },
+				{ text: "Check Update", data: "acc:ver", style: "primary" },
 				{ text: "↻ Restart ACP", data: "acc:rst" },
-				{ text: "← Accounts", data: "acc:home" },
 			],
+			[{ text: "← Accounts", data: "acc:home" }],
 		]),
 	].join("\n");
 	return { md };
@@ -1152,19 +1186,22 @@ export async function buildAccountToolsView(
 		"<footer>Use ==Clean Dry-Run== first before pruning backups or rebuilding registry</footer>",
 		"",
 		renderButtonRows([
-			targetRow,
-			intervalRow,
+			{ buttons: targetRow, preserve: true },
+			{ buttons: intervalRow.slice(0, 3), preserve: true },
+			{ buttons: intervalRow.slice(3), preserve: true },
 			[
 				{ text: "Clean Dry-Run", data: "acc:clnd" },
 				{ text: "Rebuild (--purge)", data: "acc:prgc", style: "danger" },
+			],
+			[
 				{ text: "Import Path", data: "acc:imp" },
 				{ text: "Export All", data: "acc:exp_all" },
 			],
 			[
 				{ text: "Check Update", data: "acc:ver" },
 				{ text: "↻ Restart ACP", data: "acc:rst" },
-				{ text: "← Accounts", data: "acc:home" },
 			],
+			[{ text: "← Accounts", data: "acc:home" }],
 		]),
 	].join("\n");
 	return { md };
@@ -1244,10 +1281,10 @@ function buildVersionView(ver: AgyAuthVersionResult): { md: string } {
 		`<footer>Checked ==${sanitizeFooterText(ver.checked_at ?? "now")}==</footer>`,
 		"",
 		renderButtonRows([
+			...(ver.update_available
+				? [[{ text: "⌘ Copy Update", type: "copy_text" as const, copyText: "bun add -g @fikrilal/agy-auth@latest", style: "primary" as const }]]
+				: []),
 			[
-				...(ver.update_available
-					? [{ text: "⌘ Copy Update", type: "copy_text" as const, copyText: "bun add -g @fikrilal/agy-auth@latest", style: "primary" as const }]
-					: []),
 				{ text: "← Status", data: "acc:status" },
 				{ text: "← Accounts", data: "acc:home" },
 			],

@@ -598,9 +598,12 @@ export function sanitizeFallbackInlineKeyboard(
 		const cleanRow: Array<Record<string, unknown>> = [];
 		for (const btn of row) {
 			if (!btn || typeof btn !== "object") continue;
-			// Strip RichMessageButton-only fields (`disabled`, `link`):
+			// Strip RichMessageButton-only fields (`disabled`, `link`, and `style: "link"`):
 			// Telegram rejects them on standard sendMessage InlineKeyboardButton with HTTP 400.
 			const { disabled: _disabled, link: _link, ...rest } = btn;
+			if (rest.style === "link") {
+				delete rest.style;
+			}
 			const hasAction = VALID_INLINE_BUTTON_ACTION_KEYS.some(
 				(k) => rest[k] !== undefined && rest[k] !== null && rest[k] !== "",
 			);

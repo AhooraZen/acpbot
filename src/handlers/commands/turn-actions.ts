@@ -182,7 +182,18 @@ export async function buildContextView(deps: BotDeps, chatId: number, threadId?:
 		: `<aside>✓ Measured directly from SQLite: **${summary.ratioText}** (${summary.pctText}) — zero turns spent.<cite>${escapeCell(sidShort)}</cite></aside>`;
 
 	if (measured.compactedAfterLastGen) {
-		buttons[0]?.unshift({ text: "Exact Probe", data: "ctx:probe", style: "success" });
+		buttons.splice(
+			0,
+			buttons.length,
+			[
+				{ text: "Exact Probe", data: "ctx:probe", style: "success" },
+				{ text: "Re-measure", data: "menu:context", style: "primary" },
+			],
+			[
+				{ text: "Compact", data: "menu:compact" },
+				{ text: "Status", data: "menu:status" },
+			],
+		);
 	}
 
 	const rows = [

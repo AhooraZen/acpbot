@@ -3,6 +3,14 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.15] - 2026-12-29
+
+### Changed
+- **Mobile-first Rich Message button layouts & Bot API 10.4 button upgrades**:
+  - Added smart mobile row auto-packing (`packButtonsForMobile`), `<tg-button-row align="left|center|right">`, `<tg-button type="disabled">`, `<tg-button style="link">`, `icon-custom-emoji-id`, and `renderInlineButtons()` (`<p><tg-button>`) in `src/handlers/commands/shared.ts`.
+  - Redesigned `/account`, `/status`, `/usage`, `/env`, `/context`, `/model`, `/effort`, and `/undo` button grids into spacious 2-column / 3-short-column mobile layouts (no clipped 4–5 button rows, no color-emoji leaks in button labels, compact `<table bordered striped compact>` on `/account`, native `disabled` page indicator pills).
+  - Updated `src/telegram/utils/formatter/code-parser.ts` (strip RichMessageButton-only `style: "link"` on standard `InlineKeyboardButton` fallback) and `rich-markdown.ts` (clean empty `<p></p>` shells when stripping inline buttons).
+
 ## [1.3.14] - 2026-12-29
 
 ### Added

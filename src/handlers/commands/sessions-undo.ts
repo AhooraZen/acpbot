@@ -11,6 +11,7 @@ import {
 	MAX_UNDO_PROMPT_CACHE,
 	renderButtonRows,
 	type RichBtnSpec,
+	type RichButtonRowInput,
 	SESSION_PAGE_CACHE_TTL_MS,
 	sessionPageCache,
 	SESSIONS_PER_PAGE,
@@ -84,7 +85,7 @@ export async function buildUndoView(
 	});
 
 	// One button per row stacked vertically, each with a short prompt preview
-	const btnRows: RichBtnSpec[][] = slice.map((p, idx) => {
+	const btnRows: RichButtonRowInput[] = slice.map((p, idx) => {
 		const globalIdx = start + idx;
 		const num = globalIdx + 1;
 		const label = `${num === 1 ? "●" : "↩"} ${num}. ${clipInlineText(p.text, 28)}`;
@@ -100,13 +101,13 @@ export async function buildUndoView(
 	if (totalPages > 1) {
 		const nav: RichBtnSpec[] = [];
 		if (safePage > 0) {
-			nav.push({ text: "← Prev", data: `undo:page:${safePage - 1}` });
+			nav.push({ text: "‹ Prev", data: `undo:page:${safePage - 1}` });
 		}
-		nav.push({ text: `${safePage + 1}/${totalPages}`, data: "undo:noop" });
+		nav.push({ text: `${safePage + 1}/${totalPages}`, type: "disabled" });
 		if (safePage < totalPages - 1) {
-			nav.push({ text: "Next →", data: `undo:page:${safePage + 1}` });
+			nav.push({ text: "Next ›", data: `undo:page:${safePage + 1}` });
 		}
-		btnRows.push(nav);
+		btnRows.push({ buttons: nav, preserve: true });
 	}
 	btnRows.push([
 		{ text: "↻ Refresh", data: `undo:refresh:${safePage}`, style: "success" },
