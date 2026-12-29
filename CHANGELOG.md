@@ -3,6 +3,13 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.17] - 2026-12-29
+
+### Fixed
+- **`/account` interactive login & `/cancel` in groups**:
+  - Allowed `/cancel` to reach `tryCaptureAccountInput()` in `src/handlers/commands.ts` (previously swallowed as a slash command before reaching the account input broker).
+  - Exported `hasPendingAccountInput()` and wired it in `src/bot.ts` group middleware so users with an active OAuth login / alias / import prompt can paste the code (or `/cancel`) directly in groups without needing to reply to the card or add a trigger word.
+
 ## [1.3.16] - 2026-12-29
 
 ### Fixed

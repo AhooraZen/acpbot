@@ -9,6 +9,7 @@ import {
 	handleSteerCommand,
 	handleStopCommand,
 	handleUsageCommand,
+	hasPendingAccountInput,
 	registerCommandsAndCallbacks,
 } from "./handlers/commands";
 import { PermissionBroker } from "./handlers/permissions";
@@ -393,6 +394,19 @@ export function createAcpBot(config: AppConfig, store: SessionStore, acp: AcpCli
 				addressed = true;
 				if (groupKey) {
 					setBoundedExpiry(addressedMediaGroups, groupKey, Date.now() + ADDRESSED_MEDIA_GROUP_TTL_MS);
+				}
+			}
+
+			// Allow exact user with a live pending /account login/alias/import prompt to reply directly in groups.
+			if (!addressed && hasPendingAccountInput(groupChatId, threadId, userId)) {
+				const isOtherBotCmd =
+					trimmedContent.charCodeAt(0) === 47 &&
+					(() => {
+						const targetBot = GROUP_CMD_RE.exec(trimmedContent)?.[2]?.toLowerCase();
+						return Boolean(targetBot && me.usernameLower && targetBot !== me.usernameLower);
+					})();
+				if (!isOtherBotCmd) {
+					addressed = true;
 				}
 			}
 

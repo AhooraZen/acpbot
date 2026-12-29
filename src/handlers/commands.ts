@@ -8,6 +8,7 @@ import { cleanErrorMessage } from "../utils/secret-redactor";
 import {
 	cancelAllAccountInputs,
 	handleAccountCommand,
+	hasPendingAccountInput,
 	tryCaptureAccountInput,
 } from "./commands/account-views";
 import { registerCallbackQueries } from "./commands/callbacks";
@@ -66,6 +67,7 @@ export {
 	handleSteerCommand,
 	handleStopCommand,
 	handleUsageCommand,
+	hasPendingAccountInput,
 };
 
 /** Register all bot commands, inline menu callbacks, and Antigravity slash pass-through. */
@@ -484,6 +486,11 @@ export function registerCommandsAndCallbacks(bot: Bot, deps: BotDeps): void {
 	// All text, slash pass-throughs (e.g. /compact, /plan, /goal, skills), and attachments
 	bot.on("message", async (ctx) => {
 		const rawText = ctx.message.text?.trim() ?? "";
+		if (rawText && /^\/cancel(?:@\S+)?$/i.test(rawText)) {
+			if (await tryCaptureAccountInput(ctx, deps, rawText)) {
+				return;
+			}
+		}
 		if (rawText.startsWith("/")) {
 			const cmdToken = rawText.slice(1).split(/[\s@]/)[0]?.toLowerCase() ?? "";
 			if (BUILTIN_BOT_COMMANDS.has(cmdToken)) {

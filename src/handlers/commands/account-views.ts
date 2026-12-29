@@ -345,6 +345,23 @@ function setPendingInput(inputKey: string, entry: PendingInputEntry): void {
 	setBounded(pendingAccountInputs, inputKey, entry, MAX_PENDING_INPUTS);
 }
 
+/** Check whether `(chatId, threadId, userId)` has a live pending account input prompt. */
+export function hasPendingAccountInput(
+	chatId: number,
+	threadId: number | undefined,
+	userId: number | undefined,
+): boolean {
+	if (!userId) return false;
+	const inputKey = getInputKey(chatId, threadId, userId);
+	const entry = pendingAccountInputs.get(inputKey);
+	if (!entry) return false;
+	if (Date.now() - entry.createdAt > PENDING_INPUT_TTL_MS) {
+		clearPendingInput(inputKey);
+		return false;
+	}
+	return true;
+}
+
 /** Cancel all live OAuth login processes and clear pending interactive prompts. */
 export function cancelAllAccountInputs(): void {
 	for (const entry of pendingAccountInputs.values()) {
