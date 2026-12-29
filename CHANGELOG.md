@@ -3,6 +3,12 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.14] - 2026-12-29
+
+### Added
+- Interactive optional multi-account (`@fikrilal/agy-auth`) setup in `install.sh` and `update.sh` (Linux/macOS): prompts `y/N` (or `--with-agy-auth` / `--no-agy-auth`), checks prerequisites (`agy`, `bun`, `node` >= 18, `agy-auth`), installs `@fikrilal/agy-auth` on confirmation, and automatically links the bundled native Go binary into `~/.local/bin/agy-auth` when Node.js is absent.
+- Documented optional `AGY_AUTH_BIN` in `.env.example`.
+
 ## [1.3.13] - 2026-12-29
 
 ### Added

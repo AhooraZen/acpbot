@@ -6,6 +6,7 @@ INSTALL_DIR="${ACPBOT_DIR:-$HOME/acpbot}"
 AUTO_START=0
 NO_PROMPT=0
 CORE_MODE="ask"
+AGY_AUTH_MODE="ask"
 CORE_RELEASE_URL="${ACPBOT_CORE_URL:-https://github.com/AhooraZen/acpbot/releases/download/bot-core-latest}"
 
 while [ $# -gt 0 ]; do
@@ -19,6 +20,10 @@ while [ $# -gt 0 ]; do
       CORE_MODE="yes"; shift ;;
     --no-core)
       CORE_MODE="no"; shift ;;
+    --with-agy-auth)
+      AGY_AUTH_MODE="yes"; shift ;;
+    --no-agy-auth)
+      AGY_AUTH_MODE="no"; shift ;;
     --yes|-y)
       NO_PROMPT=1; shift ;;
     -h|--help)
@@ -26,15 +31,17 @@ while [ $# -gt 0 ]; do
 acpbot installer (Linux / macOS)
 
 Usage:
-  install.sh [--dir <path>] [--with-core|--no-core] [--start] [--yes]
+  install.sh [--dir <path>] [--with-core|--no-core] [--with-agy-auth|--no-agy-auth] [--start] [--yes]
 
 Options:
-  --dir <path>  Target directory when cloning (default: ~/acpbot)
-  --with-core   Download optional native Rust libbot_core.so without asking
-  --no-core     Skip downloading libbot_core.so
-  --start       Start ./acpbot.sh daemon after setup
-  --yes, -y     Skip interactive prompts (auto-install Bun if missing)
-  -h, --help    Show this help
+  --dir <path>     Target directory when cloning (default: ~/acpbot)
+  --with-core      Download optional native Rust libbot_core.so without asking
+  --no-core        Skip downloading libbot_core.so
+  --with-agy-auth  Check & install optional multi-account support (@fikrilal/agy-auth)
+  --no-agy-auth    Skip optional @fikrilal/agy-auth setup
+  --start          Start ./acpbot.sh daemon after setup
+  --yes, -y        Skip interactive prompts (auto-install Bun if missing)
+  -h, --help       Show this help
 EOF
       exit 0 ;;
     *)
@@ -42,6 +49,15 @@ EOF
       exit 1 ;;
   esac
 done
+
+# Ensure common user toolchains are on PATH
+for extra in "$HOME/.local/bin" "$HOME/.bun/bin" "$HOME/.cargo/bin"; do
+  case ":$PATH:" in
+    *":$extra:"*) ;;
+    *) [ -d "$extra" ] && PATH="$extra:$PATH" ;;
+  esac
+done
+export PATH
 
 # Formatting (respect NO_COLOR and non-TTY)
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -87,11 +103,152 @@ version_ge_1_5() {
   [ "$maj" -gt 1 ] || { [ "$maj" -eq 1 ] && [ "$min" -ge 5 ]; }
 }
 
+node_ge_18() {
+  local ver maj
+  ver="$(node -v 2>/dev/null | sed 's/^v//')"
+  maj="${ver%%.*}"
+  [[ "$maj" =~ ^[0-9]+$ ]] && [ "$maj" -ge 18 ]
+}
+
+agy_auth_vendor_binary() {
+  local os_tag arch_tag bun_root vendor_dir
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+    Linux) os_tag="linux" ;;
+    Darwin) os_tag="darwin" ;;
+    *) return 1 ;;
+  esac
+  case "$(uname -m 2>/dev/null || echo unknown)" in
+    x86_64|amd64) arch_tag="x64" ;;
+    aarch64|arm64) arch_tag="arm64" ;;
+    *) return 1 ;;
+  esac
+  bun_root="${BUN_INSTALL:-$HOME/.bun}"
+  vendor_dir="$bun_root/install/global/node_modules/@fikrilal/agy-auth/npm/vendor"
+  if [ -f "$vendor_dir/agy-auth-${os_tag}-${arch_tag}" ]; then
+    printf '%s\n' "$vendor_dir/agy-auth-${os_tag}-${arch_tag}"
+    return 0
+  fi
+  return 1
+}
+
+find_agy_auth_bin() {
+  local candidate
+  if command -v agy-auth >/dev/null 2>&1; then
+    command -v agy-auth
+    return 0
+  fi
+  for candidate in "$HOME/.local/bin/agy-auth" "${BUN_INSTALL:-$HOME/.bun}/bin/agy-auth" "/usr/local/bin/agy-auth"; do
+    if [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+setup_agy_auth() {
+  local want=0 ans="" has_agy=0 has_node=0 has_bin=0 bin_works=0 bin_path="" bin_ver=""
+  local vendor_bin="" missing=()
+
+  if [ "$AGY_AUTH_MODE" = "yes" ]; then
+    want=1
+  elif [ "$AGY_AUTH_MODE" = "no" ]; then
+    want=0
+  elif [ "$CAN_PROMPT" -eq 1 ]; then
+    prompt_read ans "  Enable multi-account support (/account via @fikrilal/agy-auth)? [y/N] " "n"
+    [[ "$ans" =~ ^[Yy]$ ]] && want=1
+  fi
+
+  if [ "$want" -ne 1 ]; then
+    echo "  $DIM  Skipped (you can install later: bun add -g @fikrilal/agy-auth)$RESET"
+    return 0
+  fi
+
+  # Check prerequisites
+  if command -v agy >/dev/null 2>&1; then
+    has_agy=1
+    echo "  $OK agy CLI found ($(command -v agy))"
+  else
+    echo "  $WARN agy CLI missing — required for agy-auth login/add/switch"
+  fi
+
+  if command -v node >/dev/null 2>&1 && node_ge_18; then
+    has_node=1
+    echo "  $OK Node.js $(node -v 2>/dev/null) (shim runtime ready)"
+  else
+    echo "  $WARN Node.js 18+ not found — will link prebuilt native Go binary directly (no Node needed)"
+  fi
+
+  if bin_path="$(find_agy_auth_bin)"; then
+    has_bin=1
+    if bin_ver="$(AGY_AUTH_NO_UPDATE_CHECK=1 "$bin_path" version 2>/dev/null | head -n 1)" && [ -n "$bin_ver" ]; then
+      bin_works=1
+      echo "  $OK $bin_ver ($bin_path)"
+    else
+      echo "  $WARN Found $bin_path but it failed to run (likely missing Node.js for JS shim)"
+      missing+=("direct native binary link for agy-auth")
+    fi
+  else
+    echo "  $WARN @fikrilal/agy-auth is not installed"
+    missing+=("@fikrilal/agy-auth (via bun add -g @fikrilal/agy-auth)")
+  fi
+
+  if [ "$bin_works" -eq 1 ]; then
+    echo "  $OK Multi-account support (/account) is ready"
+    return 0
+  fi
+
+  local do_fix=0
+  if [ "$AGY_AUTH_MODE" = "yes" ] || [ "$NO_PROMPT" -eq 1 ]; then
+    do_fix=1
+  elif [ "$CAN_PROMPT" -eq 1 ]; then
+    printf '  Missing/broken: %s\n' "${missing[*]}"
+    prompt_read ans "  Install & configure @fikrilal/agy-auth now? [Y/n] " "y"
+    [[ "$ans" =~ ^[Yy]$ ]] && do_fix=1
+  fi
+
+  if [ "$do_fix" -ne 1 ]; then
+    echo "  $DIM  Skipped — run: bun add -g @fikrilal/agy-auth$RESET"
+    return 0
+  fi
+
+  if [ "$has_bin" -eq 0 ]; then
+    echo "  Installing @fikrilal/agy-auth via bun..."
+    if ! bun add -g @fikrilal/agy-auth; then
+      echo "  $ERR Failed to install @fikrilal/agy-auth (check network/proxy and retry)"
+      return 0
+    fi
+    bin_path="$(find_agy_auth_bin || true)"
+  fi
+
+  # Verify execution; if JS shim fails without Node 18+, link native Go binary directly into ~/.local/bin/agy-auth
+  if [ -n "$bin_path" ] && bin_ver="$(AGY_AUTH_NO_UPDATE_CHECK=1 "$bin_path" version 2>/dev/null | head -n 1)" && [ -n "$bin_ver" ]; then
+    echo "  $OK Ready: $bin_ver ($bin_path)"
+  elif vendor_bin="$(agy_auth_vendor_binary)"; then
+    mkdir -p "$HOME/.local/bin"
+    chmod 755 "$vendor_bin" 2>/dev/null || true
+    ln -sf "$vendor_bin" "$HOME/.local/bin/agy-auth"
+    if bin_ver="$(AGY_AUTH_NO_UPDATE_CHECK=1 "$HOME/.local/bin/agy-auth" version 2>/dev/null | head -n 1)" && [ -n "$bin_ver" ]; then
+      echo "  $OK Linked native Go binary: $bin_ver ($HOME/.local/bin/agy-auth)"
+    else
+      echo "  $WARN Linked $vendor_bin but 'agy-auth version' failed"
+    fi
+  else
+    echo "  $WARN Installed @fikrilal/agy-auth, but could not execute it. Install Node.js 18+ or check PATH."
+  fi
+
+  if [ "$has_agy" -eq 0 ]; then
+    echo "  $WARN Remember to install & sign in to 'agy' CLI before using /account"
+  else
+    echo "  $DIM  Tip: run 'agy-auth add' or use /account -> + Add Current in Telegram$RESET"
+  fi
+}
+
 printf '\n%s◈ acpbot installer%s\n' "$BOLD" "$RESET"
 printf '%sGoogle Antigravity CLI -> Telegram Bot API 10.4 (MCP auto-attached per session)%s\n\n' "$DIM" "$RESET"
 
-# [1/6] Runtime check (Bun >= 1.5)
-printf '%s[1/6]%s Checking runtime...\n' "$BOLD" "$RESET"
+# [1/7] Runtime check (Bun >= 1.5)
+printf '%s[1/7]%s Checking runtime...\n' "$BOLD" "$RESET"
 if ! command -v bun >/dev/null 2>&1; then
   if [ "$NO_PROMPT" -eq 1 ]; then
     ans="y"
@@ -126,8 +283,8 @@ else
   echo "  $WARN agy CLI not on PATH — install & sign in before starting (or set AGY_BIN in .env)"
 fi
 
-# [2/6] Repo setup
-printf '%s[2/6]%s Preparing repository...\n' "$BOLD" "$RESET"
+# [2/7] Repo setup
+printf '%s[2/7]%s Preparing repository...\n' "$BOLD" "$RESET"
 if [ -f "package.json" ] && [ -f "src/index.ts" ]; then
   TARGET_DIR="$(pwd)"
   echo "  $OK Using existing checkout: $TARGET_DIR"
@@ -143,15 +300,15 @@ else
   echo "  $OK Cloned to $TARGET_DIR"
 fi
 
-# [3/6] Dependencies
-printf '%s[3/6]%s Installing dependencies...\n' "$BOLD" "$RESET"
+# [3/7] Dependencies
+printf '%s[3/7]%s Installing dependencies...\n' "$BOLD" "$RESET"
 cd "$TARGET_DIR"
 bun install --frozen-lockfile 2>/dev/null || bun install
 chmod +x acpbot.sh 2>/dev/null || true
 echo "  $OK Dependencies installed"
 
-# [4/6] Optional native Rust libbot_core.so
-printf '%s[4/6]%s Optional native Rust core...\n' "$BOLD" "$RESET"
+# [4/7] Optional native Rust libbot_core.so
+printf '%s[4/7]%s Optional native Rust core...\n' "$BOLD" "$RESET"
 OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
 ARCH_NAME="$(uname -m 2>/dev/null || echo unknown)"
 CORE_ASSET=""
@@ -211,8 +368,12 @@ else
   fi
 fi
 
-# [5/6] Environment config
-printf '%s[5/6]%s Configuring .env...\n' "$BOLD" "$RESET"
+# [5/7] Optional multi-account support (@fikrilal/agy-auth)
+printf '%s[5/7]%s Optional multi-account support (@fikrilal/agy-auth)...\n' "$BOLD" "$RESET"
+setup_agy_auth
+
+# [6/7] Environment config
+printf '%s[6/7]%s Configuring .env...\n' "$BOLD" "$RESET"
 if [ ! -f ".env" ]; then
   cp .env.example .env
   chmod 600 .env
@@ -253,8 +414,8 @@ if [ "$CAN_PROMPT" -eq 1 ]; then
   fi
 fi
 
-# [6/6] Launch or summary
-printf '%s[6/6]%s Finishing up...\n' "$BOLD" "$RESET"
+# [7/7] Launch or summary
+printf '%s[7/7]%s Finishing up...\n' "$BOLD" "$RESET"
 echo "  $OK Internal MCP bridge auto-starts on every ACP session (no extra config)"
 
 if [ "$AUTO_START" -eq 1 ]; then
