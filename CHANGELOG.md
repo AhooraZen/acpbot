@@ -3,6 +3,12 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.16] - 2026-12-29
+
+### Fixed
+- **`/account` misleading `expired ⚠︎` status**: `agy-auth` marks cached 1-hour OAuth access tokens as `expired: true` even when the refresh token is valid and auto-refreshes on use. Replaced scary `Expiry: expired ⚠︎` labels with accurate state (`● Active` / `↻ Standby` / `↻ auto-refreshes` / `↻ refreshes on switch`), reserving `needs sign-in ⚠︎` strictly for accounts without a refresh token or snapshot.
+- **Clearer `/account` button labels**: renamed ambiguous/jargon buttons across all `/account` screens (`+ Sign In`, `Save Active`, `↻ Best Quota`, `⇄ Last Used`, `All Quotas`, `Edit / Remove`, `Health & Paths`, `Settings`, `Clean Backups`, `Rebuild Index`, `Import JSON`, `Delete Account`, `✓ #1`/`⇄ #2` switch cues, `← Main Menu`) while keeping balanced mobile 2-column rows.
+
 ## [1.3.15] - 2026-12-29
 
 ### Changed

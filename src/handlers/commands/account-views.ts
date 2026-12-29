@@ -402,11 +402,39 @@ function formatUsageCell(pct: number | undefined): string {
 	return `\`${renderProgressBar(clamped / 100, 8)}\` ${formatPctBadge(clamped)}`;
 }
 
-function formatExpiryHtml(expired?: boolean, expiresAt?: string, expiresIn?: string): string {
-	if (expired) return "expired ⚠\uFE0E";
-	if (expiresIn) return escapeHtml(expiresIn);
-	if (expiresAt) return formatIsoTimestampTag(expiresAt);
-	return "unknown";
+function formatTokenStatusHtml(
+	expired?: boolean,
+	expiresAt?: string,
+	expiresIn?: string,
+	opts?: { stored?: boolean; hasRefresh?: boolean; active?: boolean },
+): string {
+	const hasRefresh = opts?.hasRefresh ?? Boolean(opts?.stored);
+	if (expired) {
+		if (hasRefresh) {
+			return opts?.active
+				? "↻ auto-refreshes"
+				: "↻ refreshes on switch";
+		}
+		return "needs sign-in ⚠\uFE0E";
+	}
+	if (expiresIn) return `● valid (${escapeHtml(expiresIn)})`;
+	if (expiresAt) return `● valid · refreshes ${formatIsoTimestampTag(expiresAt)}`;
+	return "● active";
+}
+
+function formatTokenStatusMd(
+	expired?: boolean,
+	expiresAt?: string,
+	opts?: { stored?: boolean; active?: boolean },
+): string {
+	if (expired) {
+		if (opts?.stored) {
+			return opts.active ? "↻ auto-refreshes" : "↻ refreshes on switch";
+		}
+		return "needs sign-in ⚠\uFE0E";
+	}
+	if (expiresAt) return `● valid · ${formatIsoTimestampTag(expiresAt)}`;
+	return "● active";
 }
 
 function makeBannerAside(text: string): string {
@@ -630,18 +658,18 @@ export async function buildAccountDashboardView(
 
 	const activeLabel = active ? escapeHtml(accountLabel(active)) : "none";
 	const activePlan = active?.plan ? ` · ${escapeHtml(active.plan)}` : "";
-	const activeExpiry = active ? formatExpiryHtml(active.expired, active.expires_at) : "n/a";
 	const storedCount = accounts.filter((a) => a.stored).length;
 	const acpStatus = deps.acp.pid ? `PID ${deps.acp.pid}` : "standby";
 
 	const activeReset = formatIsoTimestampTag(
 		active?.usage?.five_hour?.resets_at ?? active?.usage?.weekly?.resets_at,
 	);
+	const needsRelogin = Boolean(active && active.expired && !active.stored);
 	const asideText = [
 		`● <b>${activeLabel}</b>${activePlan}`,
-		`Expiry: ${activeExpiry}`,
-		...(activeReset !== "-" ? [`Reset: ${activeReset}`] : []),
-		`${storedCount} stored`,
+		...(needsRelogin ? ["needs sign-in ⚠\uFE0E"] : []),
+		...(activeReset !== "-" ? [`Resets ${activeReset}`] : []),
+		`${storedCount} saved`,
 		`ACP: <code>${escapeHtml(acpStatus)}</code>`,
 		`Target: <code>${escapeHtml(target)}</code>`,
 	].join(" · ");
@@ -688,7 +716,8 @@ export async function buildAccountDashboardView(
 		btnRows.push(
 			slice.slice(i, i + 2).map((a, j) => {
 				const idx = start + i + j;
-				const prefix = a.active ? `● #${a.number || idx + 1}` : `#${a.number || idx + 1}`;
+				const num = a.number || idx + 1;
+				const prefix = a.active ? `✓ #${num}` : `⇄ #${num}`;
 				const shortName = a.alias || (a.email ? a.email.split("@")[0] || a.email : accountLabel(a));
 				return {
 					text: `${prefix} ${clipInlineText(shortName, 11)}`,
@@ -712,29 +741,29 @@ export async function buildAccountDashboardView(
 
 	btnRows.push(
 		[
-			{ text: "+ Login", data: "acc:login", style: "primary" },
-			{ text: "+ Add Current", data: "acc:add" },
+			{ text: "+ Sign In", data: "acc:login", style: "primary" },
+			{ text: "Save Active", data: "acc:add" },
 		],
 		[
-			{ text: "↻ Rotate", data: "acc:rot" },
-			{ text: "⇄ Previous", data: "acc:prev" },
+			{ text: "↻ Best Quota", data: "acc:rot" },
+			{ text: "⇄ Last Used", data: "acc:prev" },
 		],
 		[
-			{ text: "◈ Quota", data: "acc:usage" },
-			{ text: "✎ Manage", data: "acc:manage:0" },
+			{ text: "All Quotas", data: "acc:usage" },
+			{ text: "Edit / Remove", data: "acc:manage:0" },
 		],
 		[
-			{ text: "✦ Status", data: "acc:status" },
-			{ text: "⌘ Tools", data: "acc:tools" },
+			{ text: "Health & Paths", data: "acc:status" },
+			{ text: "Settings", data: "acc:tools" },
 		],
 		[
 			{ text: "↻ Refresh", data: "acc:refresh" },
-			{ text: "← Dashboard", data: "menu:status" },
+			{ text: "← Main Menu", data: "menu:status" },
 		],
 	);
 
 	const footerText = sanitizeFooterText(
-		`agy-auth · ${accounts.length} account${accounts.length === 1 ? "" : "s"} · target ==${target}==`,
+		`Tap # to switch · target ==${target}== · ==${accounts.length}== saved`,
 	);
 
 	const md = [
@@ -835,7 +864,7 @@ export async function buildAccountUsageView(
 		"",
 		renderButtonRows([
 			[
-				{ text: "↻ Rotate Best", data: "acc:rot", style: "primary" },
+				{ text: "↻ Best Quota", data: "acc:rot", style: "primary" },
 				{ text: "↻ Refresh", data: refreshData },
 			],
 			[{ text: "← Accounts", data: "acc:home" }],
@@ -866,8 +895,14 @@ export async function buildAccountManageView(
 		const glyph = a.active ? "●" : "○";
 		const label = escapeCell(accountLabel(a));
 		const plan = escapeCell(a.plan ?? "-");
-		const expiry = a.expired ? "expired ⚠\uFE0E" : formatIsoTimestampTag(a.expires_at);
-		return `| ${a.number || "-"} | ${glyph} **${label}** | ${plan} | ${expiry} |`;
+		const state = a.active
+			? a.expired && !a.stored
+				? "needs sign-in ⚠\uFE0E"
+				: "● Active"
+			: a.stored
+				? "↻ Standby"
+				: "○ Live only";
+		return `| ${a.number || "-"} | ${glyph} **${label}** | ${plan} | ${state} |`;
 	});
 
 	const btnRows: RichButtonRowInput[] = [];
@@ -875,8 +910,9 @@ export async function buildAccountManageView(
 		btnRows.push(
 			slice.slice(i, i + 2).map((a, j) => {
 				const idx = start + i + j;
+				const shortName = a.alias || (a.email ? a.email.split("@")[0] || a.email : accountLabel(a));
 				return {
-					text: `${a.active ? "●" : "○"} #${a.number || idx + 1} ${clipInlineText(accountLabel(a), 12)}`,
+					text: `${a.active ? "✓" : "○"} #${a.number || idx + 1} ${clipInlineText(shortName, 11)}`,
 					data: `acc:dt:${idx}:${epoch}`,
 					...(a.active ? { style: "primary" as const } : {}),
 				};
@@ -893,20 +929,20 @@ export async function buildAccountManageView(
 	}
 
 	btnRows.push([
-		{ text: "+ Login", data: "acc:login" },
+		{ text: "+ Sign In", data: "acc:login" },
 		{ text: "← Accounts", data: "acc:home" },
 	]);
 
 	const table =
 		rows.length > 0
-			? ["| # | Account | Plan | Expiry |", "|--:|:--------|:-----|:-------|", ...rows].join("\n")
+			? ["| # | Account | Plan | State |", "|--:|:--------|:-----|:------|", ...rows].join("\n")
 			: "_No stored accounts._";
 
 	const md = [
-		"## ⚙\uFE0E Manage Accounts",
+		"## ✎ Edit & Remove Accounts",
 		...(opts?.banner ? ["", makeBannerAside(opts.banner)] : []),
 		"",
-		"<aside>Select an account to inspect details, switch, edit alias, export JSON, or remove.</aside>",
+		"<aside>Pick an account to view details, rename its alias, export a backup JSON, or delete it.</aside>",
 		"",
 		table,
 		"",
@@ -971,7 +1007,7 @@ export async function buildAccountDetailView(
 		["Auth Method", escapeCell(acc.auth_method ?? "-")],
 		...(acc.project_id ? [["Project", `\`${escapeCell(acc.project_id)}\``] as [string, string]] : []),
 		...(acc.region ? [["Region", `\`${escapeCell(acc.region)}\``] as [string, string]] : []),
-		["Token Expiry", acc.expired ? "expired ⚠\uFE0E" : formatIsoTimestampTag(acc.expires_at)],
+		["Access Token", formatTokenStatusMd(acc.expired, acc.expires_at, { stored: acc.stored, active: acc.active })],
 		["Added", formatIsoTimestampTag(acc.added_at)],
 		["Last Used", formatIsoTimestampTag(acc.last_used_at)],
 		["5h Quota", formatUsageCell(acc.usage?.five_hour?.remaining_percent)],
@@ -981,25 +1017,25 @@ export async function buildAccountDetailView(
 	const btnRows: RichBtnSpec[][] = [
 		[
 			{ text: "⇄ Switch Here", data: `acc:sw:${idx}:${epoch}`, style: "primary" },
-			{ text: "◈ Full Quota", data: `acc:u:${idx}:${epoch}` },
+			{ text: "View Quotas", data: `acc:u:${idx}:${epoch}` },
 		],
 		acc.alias
 			? [
-					{ text: "✎ Set Alias", data: `acc:als:${idx}:${epoch}` },
-					{ text: "Clear Alias", data: `acc:alc:${idx}:${epoch}` },
+					{ text: "Rename Alias", data: `acc:als:${idx}:${epoch}` },
+					{ text: "Remove Alias", data: `acc:alc:${idx}:${epoch}` },
 				]
 			: [
-					{ text: "✎ Set Alias", data: `acc:als:${idx}:${epoch}` },
+					{ text: "Set Alias", data: `acc:als:${idx}:${epoch}` },
 					{ text: "Export JSON", data: `acc:exp:${idx}:${epoch}` },
 				],
 		acc.alias
 			? [
 					{ text: "Export JSON", data: `acc:exp:${idx}:${epoch}` },
-					{ text: "Remove", data: `acc:rmc:${idx}:${epoch}`, style: "danger" },
+					{ text: "Delete Account", data: `acc:rmc:${idx}:${epoch}`, style: "danger" },
 				]
-			: [{ text: "Remove", data: `acc:rmc:${idx}:${epoch}`, style: "danger" }],
+			: [{ text: "Delete Account", data: `acc:rmc:${idx}:${epoch}`, style: "danger" }],
 		[
-			{ text: "← Manage", data: "acc:manage:0" },
+			{ text: "← Edit List", data: "acc:manage:0" },
 			{ text: "← Accounts", data: "acc:home" },
 		],
 	];
@@ -1029,19 +1065,19 @@ function buildAccountRemoveConfirmView(
 		? " Because this is the <b>active</b> account, <b>Remove + Logout</b> will also sign out the live CLI/desktop session."
 		: "";
 	const btnRow1: RichBtnSpec[] = [
-		{ text: "Remove Snapshot", data: `acc:rm:${idx}:${epoch}`, style: "danger" },
+		{ text: "Delete Saved", data: `acc:rm:${idx}:${epoch}`, style: "danger" },
 		...(acc.active
-			? [{ text: "Remove + Logout", data: `acc:rml:${idx}:${epoch}`, style: "danger" as const }]
+			? [{ text: "Delete + Sign Out", data: `acc:rml:${idx}:${epoch}`, style: "danger" as const }]
 			: []),
 	];
 
 	const md = [
-		"### ⚠\uFE0E Confirm Account Removal",
+		"### ⚠\uFE0E Confirm Account Deletion",
 		"",
-		`<aside>Remove stored snapshot for <b>${label}</b>?${activeNote}</aside>`,
+		`<aside>Delete saved snapshot for <b>${label}</b>?${activeNote}</aside>`,
 		"",
-		"- **Remove Snapshot**: deletes only the saved copy in `agy-auth`.",
-		...(acc.active ? ["- **Remove + Logout**: also logs out the active live `agy` session."] : []),
+		"- **Delete Saved**: removes only the saved copy in `agy-auth`.",
+		...(acc.active ? ["- **Delete + Sign Out**: also signs out the active live `agy` session."] : []),
 		"",
 		"<footer>Destructive action · ==cannot be undone==</footer>",
 		"",
@@ -1073,7 +1109,11 @@ export async function buildAccountStatusView(
 	const liveLabel = cur?.alias
 		? `${cur.alias} (${cur.email ?? ""})`
 		: cur?.email || cur?.account_id || "none";
-	const expiry = formatExpiryHtml(cur?.expired, cur?.expires_at, cur?.expires_in);
+	const expiry = formatTokenStatusHtml(cur?.expired, cur?.expires_at, cur?.expires_in, {
+		stored: cur?.stored,
+		hasRefresh: cur?.has_refresh,
+		active: true,
+	});
 	const keyringState =
 		status.keyring_available === undefined
 			? "-"
@@ -1086,7 +1126,7 @@ export async function buildAccountStatusView(
 		["Slot", `\`${escapeCell(status.slot ?? paths.slot ?? "-")}\``],
 		["Mirror", `\`${escapeCell(status.mirror ?? "-")}\``],
 		["Keyring", keyringState],
-		["Token Expiry", expiry],
+		["Access Token", expiry],
 		["Stored Count", String(status.stored_accounts ?? 0)],
 		["Running agy", String(status.running_agy ?? 0)],
 		["Desktop Running", status.desktop_running ? "● yes" : "○ no"],
@@ -1190,11 +1230,11 @@ export async function buildAccountToolsView(
 			{ buttons: intervalRow.slice(0, 3), preserve: true },
 			{ buttons: intervalRow.slice(3), preserve: true },
 			[
-				{ text: "Clean Dry-Run", data: "acc:clnd" },
-				{ text: "Rebuild (--purge)", data: "acc:prgc", style: "danger" },
+				{ text: "Clean Backups", data: "acc:clnd" },
+				{ text: "Rebuild Index", data: "acc:prgc", style: "danger" },
 			],
 			[
-				{ text: "Import Path", data: "acc:imp" },
+				{ text: "Import JSON", data: "acc:imp" },
 				{ text: "Export All", data: "acc:exp_all" },
 			],
 			[
@@ -1221,9 +1261,9 @@ function buildAccountCleanView(result: AgyAuthCleanResult): { md: string } {
 	const btnRows: RichBtnSpec[][] = [
 		[
 			...(result.dry_run && total > 0
-				? [{ text: "Run Clean", data: "acc:clnr", style: "danger" as const }]
+				? [{ text: "Delete Stale", data: "acc:clnr", style: "danger" as const }]
 				: []),
-			{ text: "← Tools", data: "acc:tools" },
+			{ text: "← Settings", data: "acc:tools" },
 			{ text: "← Accounts", data: "acc:home" },
 		],
 	];
@@ -1253,7 +1293,7 @@ function buildPurgeConfirmView(): { md: string } {
 		"",
 		renderButtonRows([
 			[
-				{ text: "Confirm Rebuild (--purge)", data: "acc:prgr", style: "danger" },
+				{ text: "Confirm Rebuild", data: "acc:prgr", style: "danger" },
 				{ text: "Cancel", data: "acc:tools" },
 			],
 		]),
