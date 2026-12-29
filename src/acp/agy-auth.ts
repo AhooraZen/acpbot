@@ -163,6 +163,7 @@ export interface AgyAuthCommandResult {
 
 export interface AgyAuthRunnerOptions {
 	readonly agyAuthBin?: string;
+	readonly agyBin?: string;
 	readonly proxyUrl?: string;
 	readonly timeoutMs?: number;
 }
@@ -492,12 +493,59 @@ export function normalizeOAuthCodeInput(raw: string): string {
 	return trimmed;
 }
 
-function buildAgyAuthEnv(proxyUrl?: string): Record<string, string | undefined> {
-	return {
-		...buildAgyChildEnv(proxyUrl),
-		AGY_AUTH_NO_UPDATE_CHECK: "1",
-		NO_COLOR: "1",
-	};
+/** Resolve the `agy` CLI absolute executable path for `agy-auth` OAuth discovery (`--agy` / `AGY_AUTH_AGY_PATH`). */
+export function resolveAgyBinPath(configured?: string): string | null {
+	const trimmed = configured?.trim();
+	if (trimmed) {
+		const isPath = trimmed.includes("/") || trimmed.includes("\\");
+		if (isPath) {
+			return resolveExplicitPath(trimmed);
+		}
+		const found = Bun.which(trimmed);
+		if (found) return found;
+		if (trimmed !== "agy") return null;
+	}
+
+	const onPath = Bun.which("agy");
+	if (onPath) return onPath;
+
+	const home = homedir();
+	const names = process.platform === "win32" ? ["agy.exe", "agy.cmd", "agy"] : ["agy"];
+	const dirs = [
+		join(home, ".local", "bin"),
+		join(home, ".bun", "bin"),
+		...(process.platform === "win32" ? [] : ["/usr/local/bin", "/usr/bin"]),
+	];
+	for (const dir of dirs) {
+		for (const name of names) {
+			const candidate = join(dir, name);
+			if (isRegularFile(candidate)) return candidate;
+		}
+	}
+	return null;
+}
+
+function buildAgyAuthEnv(proxyUrl?: string, agyBin?: string): Record<string, string | undefined> {
+	const env = buildAgyChildEnv(proxyUrl);
+	const home = homedir();
+	const sep = process.platform === "win32" ? ";" : ":";
+	const extraDirs = [join(home, ".local", "bin"), join(home, ".bun", "bin")];
+	const currentPath = env.PATH ?? env.Path ?? "";
+	const pathParts = currentPath ? currentPath.split(sep) : [];
+	for (const dir of extraDirs) {
+		if (!pathParts.includes(dir)) pathParts.unshift(dir);
+	}
+	env.PATH = pathParts.join(sep);
+
+	if (!env.AGY_AUTH_AGY_PATH) {
+		const resolvedAgy = resolveAgyBinPath(agyBin);
+		if (resolvedAgy) {
+			env.AGY_AUTH_AGY_PATH = resolvedAgy;
+		}
+	}
+	env.AGY_AUTH_NO_UPDATE_CHECK = "1";
+	env.NO_COLOR = "1";
+	return env;
 }
 
 function requireAgyAuthBin(configured?: string): string {
@@ -550,7 +598,7 @@ async function runAgyAuthJson(
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",
-		env: buildAgyAuthEnv(opts?.proxyUrl),
+		env: buildAgyAuthEnv(opts?.proxyUrl, opts?.agyBin),
 	});
 
 	let timedOut = false;
@@ -850,7 +898,8 @@ export async function startAgyAuthLogin(
 	if (opts?.gcp) args.push("--gcp");
 	if (opts?.project) args.push("--project", opts.project);
 	if (opts?.region) args.push("--region", opts.region);
-	if (opts?.agyBin) args.push("--agy", opts.agyBin);
+	const resolvedAgyPath = resolveAgyBinPath(opts?.agyBin);
+	if (resolvedAgyPath) args.push("--agy", resolvedAgyPath);
 	if (opts?.relaunch) args.push("--relaunch");
 	if (opts?.closeDesktop) args.push("--close-desktop");
 
@@ -859,7 +908,7 @@ export async function startAgyAuthLogin(
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
-		env: buildAgyAuthEnv(opts?.proxyUrl),
+		env: buildAgyAuthEnv(opts?.proxyUrl, opts?.agyBin),
 	});
 
 	let stdoutBuf = "";

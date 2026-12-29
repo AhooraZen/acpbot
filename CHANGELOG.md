@@ -3,6 +3,15 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.18] - 2026-12-29
+
+### Fixed
+- **`/account` Google OAuth login (`--agy` discovery bug)**: resolved bare `AGY_BIN=agy` to an absolute executable path via `resolveAgyBinPath()` before passing `--agy` and set `AGY_AUTH_AGY_PATH` + enriched `PATH` (`~/.local/bin`, `~/.bun/bin`) in `buildAgyAuthEnv()`. Previously passing literal `--agy agy` failed `agy-auth`'s OAuth client discovery (`could not discover the Antigravity OAuth client`).
+- **Accurate `rotate`, `add`, and active-account `switch` handling**:
+  - `↻ Best Quota` (`acc:rot`) now respects `rotated: false` (`active_healthy`), skips unnecessary ACP restarts, and offers a `↻ Force Rotate` (`acc:rotf`) button.
+  - `Save Active` (`acc:add`) distinguishes newly saved vs already-saved snapshot refresh.
+  - Tapping the already-active account (`✓ #1`) no longer triggers a redundant switch or ACP restart.
+
 ## [1.3.17] - 2026-12-29
 
 ### Fixed

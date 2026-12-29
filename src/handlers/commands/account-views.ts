@@ -311,6 +311,7 @@ export function parseAccountSubcommand(rawArgs: string): ParsedAccountSubcommand
 function getRunnerOpts(deps: BotDeps): AgyAuthRunnerOptions {
 	return {
 		agyAuthBin: deps.config.agyAuthBin,
+		agyBin: deps.config.agyBin,
 		proxyUrl: deps.config.acpProxyUrl,
 	};
 }
@@ -630,6 +631,7 @@ export async function buildAccountDashboardView(
 		page?: number;
 		banner?: string;
 		showRestartBtn?: boolean;
+		showForceRotateBtn?: boolean;
 		listResult?: AgyAuthListResult;
 		reuseCache?: boolean;
 	},
@@ -754,6 +756,9 @@ export async function buildAccountDashboardView(
 
 	if (opts?.showRestartBtn) {
 		btnRows.push([{ text: "↻ Restart ACP", data: "acc:rst", style: "success" }]);
+	}
+	if (opts?.showForceRotateBtn) {
+		btnRows.push([{ text: "↻ Force Rotate", data: "acc:rotf", style: "success" }]);
 	}
 
 	btnRows.push(
@@ -1608,11 +1613,19 @@ export async function handleAccountCommand(ctx: Context, deps: BotDeps): Promise
 			case "rotate": {
 				const listBefore = await agyAuthList({ ...getRunnerOpts(deps), noUsage: true });
 				const prevActiveId = (listBefore.current ?? listBefore.accounts.find((a) => a.active))?.id;
-				await agyAuthRotate({
+				const rotRes = await agyAuthRotate({
 					...getRunnerOpts(deps),
 					force: parsed.force,
 					target: parsed.target ?? getChatTarget(key),
 				});
+				if (rotRes.data.rotated === false) {
+					const dash = await buildAccountDashboardView(deps, chatId, threadId, {
+						banner: "ℹ\uFE0E Active account still has healthy 5h quota — tap Force Rotate to switch anyway.",
+						showForceRotateBtn: true,
+					});
+					await dispatchRichReply(ctx, dash.md, { noCollapse: true });
+					return;
+				}
 				rememberLastActive(key, prevActiveId);
 				const restart = await maybeRestartAcpAfterAuthChange(deps, chatId, userId);
 				const dash = await buildAccountDashboardView(deps, chatId, threadId, {
@@ -1641,13 +1654,21 @@ export async function handleAccountCommand(ctx: Context, deps: BotDeps): Promise
 				return;
 			}
 			case "add": {
-				await agyAuthAdd({
+				const addRes = await agyAuthAdd({
 					...getRunnerOpts(deps),
 					alias: parsed.alias,
 					target: parsed.target ?? getChatTarget(key),
 				});
+				const addedAcct =
+					addRes.data.account && typeof addRes.data.account === "object"
+						? (addRes.data.account as Record<string, unknown>)
+						: undefined;
+				const addedEmail = typeof addedAcct?.email === "string" ? addedAcct.email : "active account";
+				const created = addRes.data.created !== false;
 				const dash = await buildAccountDashboardView(deps, chatId, threadId, {
-					banner: `✓ Added current active account${parsed.alias ? ` as "${parsed.alias}"` : ""}`,
+					banner: created
+						? `✓ Saved ${addedEmail}${parsed.alias ? ` as "${parsed.alias}"` : ""}`
+						: `✓ Refreshed saved snapshot for ${addedEmail} (already saved)`,
 				});
 				await dispatchRichReply(ctx, dash.md, { noCollapse: true });
 				return;
@@ -1853,11 +1874,24 @@ export async function handleAccountCallback(
 			await Promise.all([ackP, editView(view.md)]);
 			return;
 		}
-		if (data === "acc:rot") {
-			await ack("Rotating account...");
+		if (data === "acc:rot" || data === "acc:rotf") {
+			const force = data === "acc:rotf";
+			await ack(force ? "Force rotating account..." : "Checking quotas...");
 			const listBefore = await agyAuthList({ ...getRunnerOpts(deps), noUsage: true });
 			const prevActiveId = (listBefore.current ?? listBefore.accounts.find((a) => a.active))?.id;
-			await agyAuthRotate({ ...getRunnerOpts(deps), target: getChatTarget(key) });
+			const rotRes = await agyAuthRotate({
+				...getRunnerOpts(deps),
+				target: getChatTarget(key),
+				force,
+			});
+			if (rotRes.data.rotated === false) {
+				const view = await buildAccountDashboardView(deps, chatId, threadId, {
+					banner: "ℹ\uFE0E Active account still has healthy 5h quota — tap Force Rotate to switch anyway.",
+					showForceRotateBtn: true,
+				});
+				await editView(view.md);
+				return;
+			}
 			rememberLastActive(key, prevActiveId);
 			const restart = await maybeRestartAcpAfterAuthChange(deps, chatId, userId);
 			const view = await buildAccountDashboardView(deps, chatId, threadId, {
@@ -1893,10 +1927,18 @@ export async function handleAccountCallback(
 			return;
 		}
 		if (data === "acc:add") {
-			await ack("Capturing current account...");
-			await agyAuthAdd({ ...getRunnerOpts(deps), target: getChatTarget(key) });
+			await ack("Saving active account...");
+			const addRes = await agyAuthAdd({ ...getRunnerOpts(deps), target: getChatTarget(key) });
+			const addedAcct =
+				addRes.data.account && typeof addRes.data.account === "object"
+					? (addRes.data.account as Record<string, unknown>)
+					: undefined;
+			const addedEmail = typeof addedAcct?.email === "string" ? addedAcct.email : "active account";
+			const created = addRes.data.created !== false;
 			const view = await buildAccountDashboardView(deps, chatId, threadId, {
-				banner: "✓ Captured current active account",
+				banner: created
+					? `✓ Saved ${addedEmail} to accounts`
+					: `✓ Refreshed saved snapshot for ${addedEmail} (already saved)`,
 			});
 			await editView(view.md);
 			return;
@@ -2037,6 +2079,15 @@ export async function handleAccountCallback(
 			const { account, idx, epoch } = resolved;
 
 			if (op === "sw") {
+				if (account.active) {
+					await ack("Already active");
+					const view = await buildAccountDashboardView(deps, chatId, threadId, {
+						banner: `✓ ${accountLabel(account)} is already active.`,
+						reuseCache: true,
+					});
+					await editView(view.md);
+					return;
+				}
 				await ack(`Switching to ${clipInlineText(accountLabel(account), 20)}...`);
 				const listBefore = await agyAuthList({ ...getRunnerOpts(deps), noUsage: true });
 				const prevActiveId = (listBefore.current ?? listBefore.accounts.find((a) => a.active))?.id;
