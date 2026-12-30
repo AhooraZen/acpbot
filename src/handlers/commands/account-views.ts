@@ -672,6 +672,21 @@ export function buildAccountMissingView(): { md: string } {
 /** Render interactive Google OAuth login card with URL + copy + cancel controls. */
 export function buildAccountLoginView(authUrl: string, alias?: string): { md: string } {
 	const aliasNote = alias ? ` (alias: <code>${escapeHtml(alias)}</code>)` : "";
+	const canCopyButton = authUrl.length > 0 && [...authUrl].length <= 250;
+	const buttons: RichBtnSpec[][] = canCopyButton
+		? [
+				[{ text: "Open Google Sign-In", type: "url", url: authUrl, style: "primary" }],
+				[
+					{ text: "⌘ Copy URL", type: "copy_text", copyText: authUrl },
+					{ text: "✗ Cancel", data: "acc:cancel_input", style: "danger" },
+				],
+			]
+		: [
+				[
+					{ text: "Open Google Sign-In", type: "url", url: authUrl, style: "primary" },
+					{ text: "✗ Cancel", data: "acc:cancel_input", style: "danger" },
+				],
+			];
 	const md = [
 		"## ✦ Google OAuth Login",
 		"",
@@ -680,16 +695,22 @@ export function buildAccountLoginView(authUrl: string, alias?: string): { md: st
 		"- Scoped strictly to your Telegram user in this chat/topic.",
 		"- Session expires automatically after **5 minutes**.",
 		"- Send `/cancel` or tap **Cancel** to abort.",
+		...(!canCopyButton
+			? [
+					"",
+					"<details><summary>⌘ Copy Sign-In URL (tap code to copy)</summary>",
+					"",
+					"```text",
+					authUrl,
+					"```",
+					"",
+					"</details>",
+				]
+			: []),
 		"",
 		"<footer>Paste only the ==code== or callback URL · never share OAuth codes publicly</footer>",
 		"",
-		renderButtonRows([
-			[{ text: "Open Google Sign-In", type: "url", url: authUrl, style: "primary" }],
-			[
-				{ text: "⌘ Copy URL", type: "copy_text", copyText: authUrl },
-				{ text: "✗ Cancel", data: "acc:cancel_input", style: "danger" },
-			],
-		]),
+		renderButtonRows(buttons),
 	].join("\n");
 	return { md };
 }

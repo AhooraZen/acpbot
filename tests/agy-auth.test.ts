@@ -30,7 +30,9 @@ import {
 	parseAccountSubcommand,
 	tryCaptureAccountInput,
 } from "../src/handlers/commands/account-views";
+import { clipCopyText, renderButtonRows } from "../src/handlers/commands/shared";
 import type { BotDeps } from "../src/handlers/turn";
+import { prepareRichMessageDispatchPayload } from "../src/telegram/utils/rich-media";
 
 afterEach(() => {
 	cancelAllAccountInputs();
@@ -443,6 +445,37 @@ describe("account-views Rich Message cards and subcommand parser", () => {
 			"work",
 		);
 		assertRichCardInvariants("login", login.md, [SECRET_KEY_VALUE]);
+		expect(login.md).toContain('type="copy_text"');
+
+		const longAuthUrl = `https://accounts.google.com/o/oauth2/auth?client_id=123&scope=${"openid%20".repeat(80)}&state=xyz`;
+		expect(longAuthUrl.length).toBeGreaterThan(256);
+		const longLogin = buildAccountLoginView(longAuthUrl, "work");
+		assertRichCardInvariants("login-long", longLogin.md, [SECRET_KEY_VALUE]);
+		expect(longLogin.md).not.toContain('type="copy_text"');
+		expect(longLogin.md).not.toContain('type="disabled"');
+		expect(longLogin.md).toContain(longAuthUrl);
+		const preparedLongLogin = prepareRichMessageDispatchPayload(longLogin.md, {
+			noCollapse: true,
+			isFa: false,
+		}).finalRichMarkdown;
+		expect(preparedLongLogin).not.toContain('type="disabled"');
+		expect(preparedLongLogin).toContain('type="url"');
+		expect(preparedLongLogin).toContain(longAuthUrl);
+
+		const quotedBtnMd = renderButtonRows([
+			[{ text: "⌘ Copy", type: "copy_text", copyText: 'echo "hello" && <ok>' }],
+		]);
+		const preparedQuotedBtn = prepareRichMessageDispatchPayload(quotedBtnMd, {
+			noCollapse: true,
+			isFa: false,
+		}).finalRichMarkdown;
+		expect(preparedQuotedBtn).toContain('type="copy_text"');
+		expect(preparedQuotedBtn).toContain("echo &quot;hello&quot; &amp;&amp; &lt;ok&gt;");
+		expect(preparedQuotedBtn).not.toContain('type="disabled"');
+
+		const emojiStr = `🔥`.repeat(260);
+		const clipped = clipCopyText(emojiStr, 250);
+		expect([...clipped].length).toBe(250);
 
 		const missing = buildAccountMissingView();
 		assertRichCardInvariants("missing", missing.md, [SECRET_KEY_VALUE]);

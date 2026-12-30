@@ -4,6 +4,7 @@ import { chatKey } from "../../store";
 import { setBounded } from "../../utils/bounded-cache";
 import { type BotDeps, ensureChatSession } from "../turn";
 import {
+	clipCopyText,
 	clipInlineText,
 	escapeCell,
 	formatIsoTimestampTag,
@@ -150,7 +151,7 @@ export function buildUndoConfirmView(
 	const rollbackCount = globalIdx + 1;
 	const keptCount = Math.max(0, prompts.length - rollbackCount);
 	const preview = escapeCell(clipInlineText(entry.text, 280));
-	const copyVal = entry.text.length <= 250 ? entry.text : entry.text.slice(0, 250);
+	const copyVal = clipCopyText(entry.text, 250);
 	const when = formatIsoTimestampTag(entry.createdAt);
 
 	const md = [

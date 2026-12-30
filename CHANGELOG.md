@@ -3,6 +3,14 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [1.3.22] - 2026-12-30
+
+### Fixed
+- **Copy button disabled/truncated fixes (`/account` login & `/undo`)**:
+  - Real Google OAuth URLs (`~714` chars) exceeded Telegram's `256`-char `CopyTextButton` limit, causing `libbot_core.so` to turn `⌘ Copy URL` into a disabled button (`type="disabled"`). `buildAccountLoginView` now renders long URLs inside a collapsible one-tap-copy code block (`<details><summary>⌘ Copy Sign-In URL</summary>`) while keeping the `Open Google Sign-In` and `✗ Cancel` buttons active. Short URLs (`<=250` code points) keep the `copy_text` button.
+  - Switched `renderSingleTgButton` attribute escaping to `escapeBtnAttr` (`&`, `<`, `>`, `"`) so quotes inside `copy_text` (or `url`/`data`) never break/truncate the HTML attribute without double-encoding newlines.
+  - Added Unicode code-point-safe `clipCopyText()` in `/undo` (`sessions-undo.ts` & `callbacks.ts`) so slicing at `250` code points never splits emoji surrogate pairs.
+
 ## [1.3.21] - 2026-12-29
 
 ### Changed

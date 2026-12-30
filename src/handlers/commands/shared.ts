@@ -295,25 +295,40 @@ export function packButtonsForMobile(row: ReadonlyArray<RichBtnSpec>): RichBtnSp
 	return packed;
 }
 
+const ESCAPE_BTN_ATTR_RE = /[&<>"]/g;
+
+function escapeBtnAttr(s: string): string {
+	if (!s.includes("&") && !s.includes("<") && !s.includes(">") && !s.includes('"')) return s;
+	return s.replace(ESCAPE_BTN_ATTR_RE, (ch) =>
+		ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : "&quot;",
+	);
+}
+
+/** Clip text by Unicode code points to fit Telegram's CopyTextButton limit safely. */
+export function clipCopyText(text: string, max = 250): string {
+	if (text.length <= max) return text;
+	return Array.from(text).slice(0, max).join("");
+}
+
 function renderSingleTgButton(b: RichBtnSpec): string {
 	const type = b.type ?? "callback_data";
 	// Bot API 10.3+: style="link" is valid only on callback_data buttons
 	const effectiveStyle = b.style === "link" && type !== "callback_data" ? undefined : b.style;
 	const styleAttr = effectiveStyle ? ` style="${effectiveStyle}"` : "";
 	const iconAttr = b.iconCustomEmojiId
-		? ` icon-custom-emoji-id="${escapeHtml(b.iconCustomEmojiId)}"`
+		? ` icon-custom-emoji-id="${escapeBtnAttr(b.iconCustomEmojiId)}"`
 		: "";
 	const label = escapeHtml(b.text);
 	if (type === "disabled") {
 		return `<tg-button type="disabled"${styleAttr}${iconAttr}>${label}</tg-button>`;
 	}
 	if (type === "copy_text") {
-		return `<tg-button type="copy_text"${styleAttr}${iconAttr} text="${escapeHtml(b.copyText ?? "")}">${label}</tg-button>`;
+		return `<tg-button type="copy_text"${styleAttr}${iconAttr} text="${escapeBtnAttr(b.copyText ?? "")}">${label}</tg-button>`;
 	}
 	if (type === "url") {
-		return `<tg-button type="url"${styleAttr}${iconAttr} url="${escapeHtml(b.url ?? "")}">${label}</tg-button>`;
+		return `<tg-button type="url"${styleAttr}${iconAttr} url="${escapeBtnAttr(b.url ?? "")}">${label}</tg-button>`;
 	}
-	return `<tg-button type="callback_data"${styleAttr}${iconAttr} data="${escapeHtml(b.data ?? "")}">${label}</tg-button>`;
+	return `<tg-button type="callback_data"${styleAttr}${iconAttr} data="${escapeBtnAttr(b.data ?? "")}">${label}</tg-button>`;
 }
 
 /** Render Bot API 10.3+ inline flowing chip buttons (`RichTextButton` inside `<p>`) that wrap naturally on mobile. */

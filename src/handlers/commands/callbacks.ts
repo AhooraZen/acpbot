@@ -36,6 +36,7 @@ import {
 	getUndoPrompts,
 } from "./sessions-undo";
 import {
+	clipCopyText,
 	escapeCell,
 	modelOptionCache,
 	renderButtonRows,
@@ -264,7 +265,7 @@ export function registerCallbackQueries(bot: Bot, deps: BotDeps): void {
 					activeSid = fresh.sessionId;
 				}
 
-				const copyVal = target.text.length <= 250 ? target.text : target.text.slice(0, 250);
+				const copyVal = clipCopyText(target.text, 250);
 				const asideText = rewoundInPlace
 					? `◈ Rewound in place — kept **${keptCount}** earlier prompt${keptCount === 1 ? "" : "s"}, wiped **${truncated.deletedSteps}** step${truncated.deletedSteps === 1 ? "" : "s"} from step \`${target.stepIndex}\`.`
 					: resumeError
