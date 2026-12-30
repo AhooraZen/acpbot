@@ -55,7 +55,7 @@
 | `TELEGRAM_BOT_TOKEN` | بله | ندارد | توکن ربات گرفته‌شده از `@BotFather`. |
 | `ALLOWED_USER_IDS` | بله | ندارد | شناسه‌های عددی کاربران مجاز تلگرام، جداشده با کاما. |
 | `TELEGRAM_API_ROOT` | خیر | `https://api.telegram.org` | آدرس پایه Bot API تلگرام (برای سرور محلی قابل تغییر است). |
-| `DEFAULT_CWD` | خیر | `/home/ahoura/Projects` | پوشه پیش‌فرض کاری برای چت‌های جدید؛ باید از قبل وجود داشته باشد. |
+| `DEFAULT_CWD` | خیر | `~/Projects` (یا `~`) | پوشه پیش‌فرض کاری برای چت‌های جدید؛ در صورت نبود `~/Projects` به پوشه home می‌رود. |
 | `AGY_BIN` | خیر | `agy` | نام یا مسیر کامل باینری Antigravity CLI. |
 | `AGY_AUTH_BIN` | خیر | `agy-auth` | نام یا مسیر باینری اختیاری `@fikrilal/agy-auth` برای دستور `/account`. |
 | `ACP_SKIP_PERMISSIONS` | خیر | `false` | اگر `true` باشد، کارت‌های تایید دسترسی ابزارها رد می‌شوند. |
