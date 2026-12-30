@@ -44,7 +44,7 @@ Telegram frontend for Google Antigravity CLI (`agy acp --stdio`) over ACP (Agent
 ./acpbot.sh logs 100
 ```
 
-`acpbot.sh` passes `ALL_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` through to the daemon (defaulting to `127.0.0.1:2080` if unset). Override them in your shell environment if you run a different proxy or do not use one.
+`acpbot.sh` forwards `ALL_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` (upper or lower case) when set in your shell environment, and leaves them unset otherwise so `.env` values or direct connections are not overridden.
 
 ## Configuration
 
@@ -65,7 +65,7 @@ Telegram frontend for Google Antigravity CLI (`agy acp --stdio`) over ACP (Agent
 | `DATA_DIR` | No | `./data` | Directory for SQLite state (`acpbot.db`) and PID files. |
 | `BOT_CORE_LIB` | No | Unset | Explicit path to `libbot_core.so` (or platform equivalent). |
 | `AGY_APP_DATA_DIR` | No | Unset | Override for the local Antigravity CLI data directory used in session discovery. |
-| `ALL_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | No | `127.0.0.1:2080` in `acpbot.sh` | Proxy environment variables forwarded by `acpbot.sh` to the background process. |
+| `ALL_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | No | Unset | Optional proxy variables forwarded by `acpbot.sh` when set in the shell environment (or loaded from `.env` by Bun). |
 
 ## Slash commands
 
