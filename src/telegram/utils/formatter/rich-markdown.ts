@@ -279,7 +279,7 @@ const HTML_TABLE_BLOCK_RE =
 	/(?:^[ \t]*\|.+\|[ \t]*\r?\n)+[ \t]*\|\s*:?-{2,}:?[\s|:-]*\|[ \t]*(?:\r?\n[ \t]*\|.+\|[ \t]*)+/gm;
 const TABLE_SEP_RE = /^\|?[\s:|-]+\|?$/;
 
-const HIGHLIGHT_MD_RE = /==([^=\r\n]+)==/g;
+const HIGHLIGHT_MD_RE = /==([^=\r\n](?:[^=\r\n]|=[^=\r\n])*?)==/g;
 const BOLD_ITALIC_STAR_RE = /\*\*\*([^*\n]+)\*\*\*/g;
 const CELL_BOLD_RE = /\*\*([^*]+)\*\*/g;
 const CELL_CODE_RE = /`([^`]+)`/g;

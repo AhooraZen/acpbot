@@ -50,8 +50,8 @@ interface RunnerResponse {
 }
 
 const CWD = resolve(import.meta.dir, "..");
-const UPSTREAM_RELEASE_LIB = "/home/ahoura/AiChatBot/target/release/libbot_core.so";
-const RUST_LIB = existsSync(UPSTREAM_RELEASE_LIB) ? UPSTREAM_RELEASE_LIB : undefined;
+const LOCAL_RELEASE_LIB = resolve(CWD, "target/release/libbot_core.so");
+const RUST_LIB = existsSync(LOCAL_RELEASE_LIB) ? LOCAL_RELEASE_LIB : undefined;
 
 const RUNNER_SCRIPT = `
 import {
@@ -266,7 +266,7 @@ const FOOTER_INPUT =
 	"<footer>**bold** *italic* `code` `==raw==` <u>under</u> ~~strike~~ [docs](https://example.com/a_b) ==highlight== snake_case_var &lt;tag&gt; &amp; ok</footer>";
 
 const ASIDE_INPUT =
-	"<aside>Check ==highlight== and **bold** and *italic* and `code` and [docs](https://example.com/path)<cite>By **Editor** ==Live==</cite></aside>";
+	"<aside>Check ==highlight== and ==EXIT=0== and **bold** and *italic* and `code` and [docs](https://example.com/path)<cite>By **Editor** ==Live==</cite></aside>";
 
 const BACKTICK_ASIDE_HEADING_INPUT = [
 	"## Using `<aside>` safely",
@@ -514,6 +514,7 @@ describe("TS fallback vs Rust libbot_core.so formatter parity", () => {
 		const rustRich = String(rustResp.results.aside_rich);
 		expect(tsRich).toBe(rustRich);
 		expect(tsRich).toContain("<mark>highlight</mark>");
+		expect(tsRich).toContain("<mark>EXIT=0</mark>");
 		expect(tsRich).toContain("<b>bold</b>");
 		expect(tsRich).toContain("<i>italic</i>");
 		expect(tsRich).toContain("<code>code</code>");

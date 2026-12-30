@@ -1,0 +1,122 @@
+name: Build libbot_core Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/bot_core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/build-bot-core.yml"
+    tags:
+      - "bot-core-*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            built_file: target/release/libbot_core.so
+            asset_name: libbot_core-linux-x86_64.so
+          - os: ubuntu-24.04-arm
+            target_name: linux-aarch64
+            built_file: target/release/libbot_core.so
+            asset_name: libbot_core-linux-aarch64.so
+          - os: windows-latest
+            target_name: windows-x86_64
+            built_file: target/release/bot_core.dll
+            asset_name: bot_core-windows-x86_64.dll
+
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4.2.2
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+          key: bot-core-${{ matrix.target_name }}-${{ hashFiles('Cargo.lock', 'crates/bot_core/Cargo.toml') }}
+          restore-keys: |
+            bot-core-${{ matrix.target_name }}-
+
+      - name: Build libbot_core (release)
+        run: cargo build --release --lib -p bot-core
+
+      - name: Test bot-core unit tests
+        run: cargo test --lib -p bot-core
+
+      - name: Stage release asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "${{ matrix.built_file }}" "dist/${{ matrix.asset_name }}"
+          ls -lh "dist/${{ matrix.asset_name }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bot-core-${{ matrix.target_name }}
+          path: dist/${{ matrix.asset_name }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish to bot-core-latest
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/bot-core-') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum libbot_core-linux-x86_64.so libbot_core-linux-aarch64.so bot_core-windows-x86_64.dll > SHA256SUMS
+          cat SHA256SUMS
+          ls -lh
+
+      - name: Upload assets to bot-core-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="bot-core-latest"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber \
+              dist/libbot_core-linux-x86_64.so \
+              dist/libbot_core-linux-aarch64.so \
+              dist/bot_core-windows-x86_64.dll \
+              dist/SHA256SUMS
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+              --title "bot_core Native Libraries" \
+              --notes "Prebuilt optional Rust cdylib binaries for acpbot & codexbot (Linux x86_64, Linux aarch64, Windows x86_64)." \
+              dist/libbot_core-linux-x86_64.so \
+              dist/libbot_core-linux-aarch64.so \
+              dist/bot_core-windows-x86_64.dll \
+              dist/SHA256SUMS
+          fi

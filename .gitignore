@@ -28,6 +28,7 @@ acpbot.log
 .DS_Store
 
 # Optional compiled native core (falls back to TypeScript)
+target/
 bin/*.so
 bin/*.dylib
 bin/*.dll
