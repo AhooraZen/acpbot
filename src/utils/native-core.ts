@@ -639,22 +639,401 @@ export const ALLOWED_TELEGRAM_TAGS = new Set([
 
 export const RICH_MESSAGE_ONLY_TAGS = new Set(["tg-button", "tg-button-row", "details", "summary"]);
 
+const REASONING_TAGS = new Set([
+	"think",
+	"thought",
+	"thinking",
+	"reasoning",
+	"antthinking",
+	"thought_process",
+	"richblockthinking",
+]);
+
+function parseReasoningTagAt(
+	text: string,
+	pos: number,
+): { isClosing: boolean; name: string; end: number; isSelfClosing: boolean } | null {
+	if (pos >= text.length || text.charCodeAt(pos) !== 60) return null;
+	let i = pos + 1;
+	const isClosing = i < text.length && text.charCodeAt(i) === 47;
+	if (isClosing) i += 1;
+	while (i < text.length) {
+		const c = text.charCodeAt(i);
+		if (c === 32 || c === 9 || c === 10 || c === 12 || c === 13) i += 1;
+		else break;
+	}
+	const nameStart = i;
+	while (i < text.length) {
+		const c = text.charCodeAt(i);
+		if (
+			(c >= 48 && c <= 57) ||
+			(c >= 65 && c <= 90) ||
+			(c >= 97 && c <= 122) ||
+			c === 95 ||
+			c === 45
+		) {
+			i += 1;
+		} else break;
+	}
+	const nameEnd = i;
+	if (nameEnd === nameStart) return null;
+	let isSelfClosing = false;
+	while (i < text.length) {
+		const c = text.charCodeAt(i);
+		if (c === 60) return null;
+		if (c === 62) {
+			let prev = i - 1;
+			while (prev >= nameEnd) {
+				const pc = text.charCodeAt(prev);
+				if (pc === 32 || pc === 9 || pc === 10 || pc === 12 || pc === 13) prev -= 1;
+				else break;
+			}
+			isSelfClosing = prev >= nameEnd && text.charCodeAt(prev) === 47;
+			return { isClosing, name: text.slice(nameStart, nameEnd), end: i + 1, isSelfClosing };
+		}
+		i += 1;
+	}
+	return null;
+}
+
+function cleanXmlTagsFallback(input: string): string {
+	if (!input.includes("<")) return input;
+	let out = "";
+	let lastCopy = 0;
+	let cursor = 0;
+	while (cursor < input.length) {
+		const open = input.indexOf("<", cursor);
+		if (open === -1) break;
+		const parsed = parseReasoningTagAt(input, open);
+		if (parsed && REASONING_TAGS.has(parsed.name.toLowerCase())) {
+			out += input.slice(lastCopy, open);
+			if (parsed.isClosing || parsed.isSelfClosing) {
+				cursor = parsed.end;
+				lastCopy = cursor;
+				continue;
+			}
+			let depth = 1;
+			let scan = parsed.end;
+			let closeEnd = -1;
+			while (scan < input.length) {
+				const nextLt = input.indexOf("<", scan);
+				if (nextLt === -1) break;
+				const sub = parseReasoningTagAt(input, nextLt);
+				if (sub) {
+					if (REASONING_TAGS.has(sub.name.toLowerCase())) {
+						if (sub.isClosing) {
+							depth -= 1;
+							if (depth === 0) {
+								closeEnd = sub.end;
+								break;
+							}
+						} else if (!sub.isSelfClosing) {
+							depth += 1;
+						}
+					}
+					scan = sub.end;
+					continue;
+				}
+				scan = nextLt + 1;
+			}
+			cursor = closeEnd !== -1 ? closeEnd : parsed.end;
+			lastCopy = cursor;
+			continue;
+		}
+		cursor = open + 1;
+	}
+	return lastCopy === 0 ? input : out + input.slice(lastCopy);
+}
+
+function matchFenceLine(line: string): { ch: number; count: number; after: number } | null {
+	let spaces = 0;
+	while (spaces < line.length && spaces < 3 && line.charCodeAt(spaces) === 32) spaces += 1;
+	if (spaces >= line.length) return null;
+	const ch = line.charCodeAt(spaces);
+	if (ch !== 96 && ch !== 126) return null;
+	let count = 0;
+	while (spaces + count < line.length && line.charCodeAt(spaces + count) === ch) count += 1;
+	return count >= 3 ? { ch, count, after: spaces + count } : null;
+}
+
+function repairMarkdownFallback(text: string): string {
+	if (!text || (!text.includes("`") && !text.includes("~"))) return text;
+	let out = "";
+	let lastCopy = 0;
+	let inFence: { ch: number; len: number } | null = null;
+	let lineStart = 0;
+	while (lineStart <= text.length) {
+		const nl = text.indexOf("\n", lineStart);
+		const lineEnd = nl === -1 ? text.length : nl;
+		const lineNoCr = lineEnd > lineStart && text.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
+		const line = text.slice(lineStart, lineNoCr);
+		const fence = matchFenceLine(line);
+		if (inFence) {
+			if (fence && fence.ch === inFence.ch && fence.count >= inFence.len) {
+				let onlyWs = true;
+				for (let p = fence.after; p < line.length; p++) {
+					const c = line.charCodeAt(p);
+					if (c !== 32 && c !== 9) {
+						onlyWs = false;
+						break;
+					}
+				}
+				if (onlyWs) inFence = null;
+			}
+		} else if (fence && (fence.ch === 126 || line.indexOf("`", fence.after) === -1)) {
+			inFence = { ch: fence.ch, len: fence.count };
+		} else if (line.includes("`")) {
+			let j = 0;
+			let hasUnclosedSingle = false;
+			while (j < line.length) {
+				if (line.charCodeAt(j) === 96) {
+					let k = 0;
+					while (j + k < line.length && line.charCodeAt(j + k) === 96) k += 1;
+					let p = j + k;
+					let closeEnd = -1;
+					while (p < line.length) {
+						if (line.charCodeAt(p) === 96) {
+							let m = 0;
+							while (p + m < line.length && line.charCodeAt(p + m) === 96) m += 1;
+							if (m === k) {
+								closeEnd = p + m;
+								break;
+							}
+							p += m;
+						} else p += 1;
+					}
+					if (closeEnd !== -1) {
+						j = closeEnd;
+						continue;
+					}
+					if (k === 1) hasUnclosedSingle = true;
+					j += k;
+					continue;
+				}
+				j += 1;
+			}
+			if (hasUnclosedSingle) {
+				out += `${text.slice(lastCopy, lineNoCr)}\``;
+				lastCopy = lineNoCr;
+			}
+		}
+		if (nl === -1) break;
+		lineStart = nl + 1;
+	}
+	if (inFence) {
+		out += text.slice(lastCopy);
+		if (!text.endsWith("\n")) out += "\n";
+		return `${out}${String.fromCharCode(inFence.ch).repeat(inFence.len)}\n`;
+	}
+	return lastCopy === 0 ? text : out + text.slice(lastCopy);
+}
+
+const HTML_TABLE_FALLBACK_RE = /<table\b[^>]*>([\s\S]*?)<\/table>/gi;
+const HTML_TR_FALLBACK_RE = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+const HTML_CELL_FALLBACK_RE = /<(?:td|th)\b[^>]*>([\s\S]*?)<\/(?:td|th)>/gi;
+const HTML_CHECKLIST_LI_FALLBACK_RE = /<li\s+checkbox(\s+checked)?[^>]*>([\s\S]*?)<\/li>/gi;
+const HTML_CHECKLIST_WRAP_FALLBACK_RE = /<\/?tg-checklist[^>]*>/gi;
+const HTML_CHECK_START_FALLBACK_RE = /<(?:table|tg-checklist)[\s>]|<li\s+checkbox/i;
+const HTML_STRIP_ANY_TAG_RE = /<[^>]+>/g;
+
+function repairHtmlFallback(html: string): string {
+	if (!html || !html.includes("<")) return html;
+	let s = html;
+	if (HTML_CHECK_START_FALLBACK_RE.test(s)) {
+		if (/<table/i.test(s)) {
+			s = s.replace(HTML_TABLE_FALLBACK_RE, (_, inner: string) => {
+				const rows: string[] = [];
+				for (const tr of inner.matchAll(HTML_TR_FALLBACK_RE)) {
+					const cells = [...(tr[1] ?? "").matchAll(HTML_CELL_FALLBACK_RE)].map((c) =>
+						(c[1] ?? "").replace(HTML_STRIP_ANY_TAG_RE, "").trim(),
+					);
+					if (cells.length > 0) rows.push(cells.join(" │ "));
+				}
+				return rows.length === 0 ? "" : `<pre><code>${rows.join("\n")}</code></pre>`;
+			});
+		}
+		if (/<tg-checklist/i.test(s) || /<li\s+checkbox/i.test(s)) {
+			s = s
+				.replace(HTML_CHECKLIST_LI_FALLBACK_RE, (_, checked, body) =>
+					`${checked ? "✓" : "○"} ${String(body ?? "").trim()}`,
+				)
+				.replace(HTML_CHECKLIST_WRAP_FALLBACK_RE, "");
+		}
+	}
+	const stack: string[] = [];
+	let out = "";
+	let modified = s !== html;
+	let lastIdx = 0;
+	let i = 0;
+	while (i < s.length) {
+		if (s.charCodeAt(i) !== 60) {
+			i += 1;
+			continue;
+		}
+		const tagStart = i;
+		i += 1;
+		const isClosing = i < s.length && s.charCodeAt(i) === 47;
+		if (isClosing) i += 1;
+		const nameStart = i;
+		if (nameStart >= s.length) break;
+		const fc = s.charCodeAt(nameStart);
+		if (!((fc >= 65 && fc <= 90) || (fc >= 97 && fc <= 122))) {
+			i = tagStart + 1;
+			continue;
+		}
+		while (i < s.length) {
+			const c = s.charCodeAt(i);
+			if (
+				(c >= 48 && c <= 57) ||
+				(c >= 65 && c <= 90) ||
+				(c >= 97 && c <= 122) ||
+				c === 95 ||
+				c === 45
+			) {
+				i += 1;
+			} else break;
+		}
+		const nameEnd = i;
+		if (
+			i >= s.length ||
+			(s.charCodeAt(i) !== 62 && s.charCodeAt(i) !== 47 && s.charCodeAt(i) > 32)
+		) {
+			i = tagStart + 1;
+			continue;
+		}
+		let isSelfClosing = false;
+		let tagFound = false;
+		while (i < s.length) {
+			const c = s.charCodeAt(i);
+			if (c === 60) break;
+			if (c === 62) {
+				let prev = i - 1;
+				while (prev >= nameEnd && s.charCodeAt(prev) <= 32) prev -= 1;
+				isSelfClosing = prev >= nameEnd && s.charCodeAt(prev) === 47;
+				tagFound = true;
+				i += 1;
+				break;
+			}
+			i += 1;
+		}
+		if (!tagFound) {
+			i = tagStart + 1;
+			continue;
+		}
+		const lower = s.slice(nameStart, nameEnd).toLowerCase();
+		if (!ALLOWED_TELEGRAM_TAGS.has(lower)) {
+			out += s.slice(lastIdx, tagStart);
+			lastIdx = i;
+			modified = true;
+			continue;
+		}
+		if (isClosing) {
+			const pos = stack.lastIndexOf(lower);
+			if (pos === -1) {
+				out += s.slice(lastIdx, tagStart);
+				lastIdx = i;
+				modified = true;
+			} else if (pos === stack.length - 1) {
+				stack.pop();
+			} else {
+				out += s.slice(lastIdx, tagStart);
+				for (let k = stack.length - 1; k >= pos; k--) {
+					out += `</${stack[k]}>`;
+				}
+				stack.length = pos;
+				lastIdx = i;
+				modified = true;
+			}
+		} else if (!isSelfClosing) {
+			stack.push(lower);
+		}
+	}
+	if (!modified && stack.length === 0) return html;
+	out += s.slice(lastIdx);
+	for (let k = stack.length - 1; k >= 0; k--) {
+		out += `</${stack[k]}>`;
+	}
+	return out;
+}
+
+function countTokensBytesFallback(text: string): number {
+	const bytes = sharedTextEncoder.encode(text);
+	if (bytes.length === 0) return 0;
+	let tokens = 0;
+	let i = 0;
+	while (i < bytes.length) {
+		const b = bytes[i]!;
+		if (b === 32 || b === 9 || b === 10 || b === 12 || b === 13) {
+			const start = i;
+			let newlines = b === 10 ? 1 : 0;
+			i += 1;
+			while (i < bytes.length) {
+				const nb = bytes[i]!;
+				if (nb !== 32 && nb !== 9 && nb !== 10 && nb !== 12 && nb !== 13) break;
+				if (nb === 10) newlines += 1;
+				i += 1;
+			}
+			const wsLen = i - start;
+			if (newlines > 0) tokens += Math.ceil(newlines / 2);
+			else if (wsLen >= 4) tokens += Math.floor(wsLen / 4);
+			continue;
+		}
+		if ((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) {
+			const start = i;
+			i += 1;
+			while (i < bytes.length) {
+				const nb = bytes[i]!;
+				if (!((nb >= 65 && nb <= 90) || (nb >= 97 && nb <= 122))) break;
+				i += 1;
+			}
+			tokens += Math.ceil((i - start) / 5);
+			continue;
+		}
+		if (b >= 48 && b <= 57) {
+			const start = i;
+			i += 1;
+			while (i < bytes.length && bytes[i]! >= 48 && bytes[i]! <= 57) i += 1;
+			tokens += Math.ceil((i - start) / 3);
+			continue;
+		}
+		const isAsciiPunct = (c: number) =>
+			(c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126);
+		if (isAsciiPunct(b)) {
+			const start = i;
+			i += 1;
+			while (i < bytes.length && isAsciiPunct(bytes[i]!)) i += 1;
+			tokens += Math.ceil((i - start) / 2);
+			continue;
+		}
+		if (b < 0x80) {
+			i += 1;
+			tokens += 1;
+			continue;
+		}
+		const start = i;
+		i += 1;
+		while (i < bytes.length && bytes[i]! >= 0x80) i += 1;
+		tokens += Math.max(1, Math.ceil((i - start) / 4));
+	}
+	return Math.max(1, tokens);
+}
+
 export function fastCleanXmlTags(text: string): string {
 	if (!text?.includes("<")) return text || "";
 	const ffi = loadUnifiedFfi();
-	return (ffi ? invokeNative(ffi.symbols.fast_clean_xml_tags, text) : null) ?? (text || "");
+	return (ffi ? invokeNative(ffi.symbols.fast_clean_xml_tags, text) : null) ?? cleanXmlTagsFallback(text);
 }
 
 export function fastRepairMarkdown(text: string): string {
-	if (!text?.includes("`")) return text || "";
+	if (!text || (!text.includes("`") && !text.includes("~"))) return text || "";
 	const ffi = loadUnifiedFfi();
-	return (ffi ? invokeNative(ffi.symbols.fast_repair_markdown, text) : null) ?? (text || "");
+	return (ffi ? invokeNative(ffi.symbols.fast_repair_markdown, text) : null) ?? repairMarkdownFallback(text);
 }
 
 export function fastRepairHtml(html: string): string {
 	if (!html?.includes("<")) return html || "";
 	const ffi = loadUnifiedFfi();
-	return (ffi ? invokeNative(ffi.symbols.fast_repair_html, html) : null) ?? (html || "");
+	return (ffi ? invokeNative(ffi.symbols.fast_repair_html, html) : null) ?? repairHtmlFallback(html);
 }
 
 export function fastCountTokens(text: string, model = "gpt-4o"): number {
@@ -680,12 +1059,7 @@ export function fastCountTokens(text: string, model = "gpt-4o"): number {
 			}
 		} catch {}
 	}
-	// Multilingual-aware heuristic fallback (Persian/Arabic UTF-8 bytes vs ASCII)
-	const byteLen = Buffer.byteLength(text, "utf-8");
-	const charLen = text.length;
-	const nonAsciiBytes = Math.max(0, byteLen - charLen);
-	const asciiChars = Math.max(0, charLen - nonAsciiBytes);
-	return Math.ceil(asciiChars / 3.8 + nonAsciiBytes * 0.45);
+	return countTokensBytesFallback(text);
 }
 
 export function reclaimPageCacheNative(): Record<string, unknown> {
@@ -960,23 +1334,284 @@ export function formatSmartTelegramMessageNative(
 	);
 }
 
+const SPLIT_CLEAN_CUT_RE =
+	/<\/(?:p|blockquote|pre|code|details|summary|aside|footer|table|tr|tg-button-row)>\n?/gi;
+const SPLIT_HTML_TAG_RE = /<\/?([a-zA-Z0-9_-]+)(?:\s+[^>]*)?>/g;
+const ALLOWED_SPLIT_TAGS = new Set([
+	"b",
+	"i",
+	"u",
+	"s",
+	"a",
+	"em",
+	"tr",
+	"td",
+	"pre",
+	"ins",
+	"del",
+	"code",
+	"aside",
+	"table",
+	"strong",
+	"strike",
+	"footer",
+	"details",
+	"summary",
+	"tg-emoji",
+	"tg-button",
+	"blockquote",
+	"tg-spoiler",
+	"tg-thinking",
+	"tg-button-row",
+]);
+
+function adjustSurrogateLimit(s: string, limit: number): number {
+	if (limit <= 0 || limit >= s.length) return Math.min(Math.max(0, limit), s.length);
+	const prev = s.charCodeAt(limit - 1);
+	const curr = s.charCodeAt(limit);
+	return prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff ? limit - 1 : limit;
+}
+
+function firstCodePointEnd(s: string): number {
+	if (s.length === 0) return 0;
+	const c = s.charCodeAt(0);
+	return c >= 0xd800 && c <= 0xdbff && s.length > 1 ? 2 : 1;
+}
+
+function splitMessageFallbackCore(text: string): string[] {
+	const MAX = 4000;
+	if (text.length <= MAX) return [text];
+	const chunks: string[] = [];
+	let remaining = text;
+	const half = Math.floor(MAX / 2);
+	while (remaining.length > 0) {
+		if (remaining.length <= MAX) {
+			chunks.push(remaining);
+			break;
+		}
+		const maxIdx = adjustSurrogateLimit(remaining, MAX);
+		let cut = remaining.lastIndexOf("\n", maxIdx);
+		if (cut < half) cut = remaining.lastIndexOf(" ", maxIdx);
+		if (cut < half) cut = maxIdx;
+		const safeCut = adjustSurrogateLimit(remaining, Math.max(firstCodePointEnd(remaining), cut));
+		const finalCut = safeCut === 0 ? firstCodePointEnd(remaining) : safeCut;
+		chunks.push(remaining.slice(0, finalCut));
+		remaining = remaining.slice(finalCut).trimStart();
+	}
+	return chunks;
+}
+
+function openTagStartBefore(s: string, pos: number): number {
+	const open = s.lastIndexOf("<", pos - 1);
+	if (open === -1) return -1;
+	const close = s.lastIndexOf(">", pos - 1);
+	return open > close ? open : -1;
+}
+
+function rfindOutsideHtmlTag(s: string, limit: number, delim: string): number {
+	let cursor = limit;
+	while (cursor > 0) {
+		const pos = s.lastIndexOf(delim, cursor - 1);
+		if (pos === -1) return -1;
+		const open = openTagStartBefore(s, pos);
+		if (open !== -1) {
+			cursor = open;
+			continue;
+		}
+		return pos;
+	}
+	return -1;
+}
+
+function extractOpenTagName(openTag: string): string {
+	let i = openTag.startsWith("<") ? 1 : 0;
+	const start = i;
+	while (i < openTag.length) {
+		const c = openTag.charCodeAt(i);
+		if (
+			(c >= 48 && c <= 57) ||
+			(c >= 65 && c <= 90) ||
+			(c >= 97 && c <= 122) ||
+			c === 95 ||
+			c === 45
+		) {
+			i += 1;
+		} else break;
+	}
+	return openTag.slice(start, i);
+}
+
+function computeSplitSuffix(slice: string, openStack: readonly string[]): { suffix: string; stack: string[] } {
+	const stack = [...openStack];
+	SPLIT_HTML_TAG_RE.lastIndex = 0;
+	let m: RegExpExecArray | null;
+	while ((m = SPLIT_HTML_TAG_RE.exec(slice)) !== null) {
+		const fullTag = m[0];
+		const tagName = m[1] ?? "";
+		if (!ALLOWED_SPLIT_TAGS.has(tagName.toLowerCase())) continue;
+		if (fullTag.startsWith("</")) {
+			const lower = tagName.toLowerCase();
+			for (let i = stack.length - 1; i >= 0; i--) {
+				if (extractOpenTagName(stack[i]!).toLowerCase() === lower) {
+					stack.splice(i, 1);
+					break;
+				}
+			}
+		} else if (!fullTag.endsWith("/>")) {
+			stack.push(fullTag);
+		}
+	}
+	let suffix = "";
+	for (let i = stack.length - 1; i >= 0; i--) {
+		suffix += `</${extractOpenTagName(stack[i]!).toLowerCase()}>`;
+	}
+	return { suffix, stack };
+}
+
+function findHtmlCutPoint(remaining: string, budget: number): number {
+	const budgetIdx = adjustSurrogateLimit(remaining, budget);
+	if (budgetIdx <= 0) return firstCodePointEnd(remaining);
+	const minAccept = Math.floor(budget / 3);
+	const openBefore = openTagStartBefore(remaining, budgetIdx);
+	const safeLimit = openBefore > 0 ? openBefore : budgetIdx;
+
+	SPLIT_CLEAN_CUT_RE.lastIndex = 0;
+	let lastCleanEnd = -1;
+	let m: RegExpExecArray | null;
+	while ((m = SPLIT_CLEAN_CUT_RE.exec(remaining.slice(0, safeLimit))) !== null) {
+		lastCleanEnd = m.index + m[0].length;
+	}
+	if (lastCleanEnd > minAccept) return lastCleanEnd;
+
+	const tagBoundary =
+		safeLimit < remaining.length &&
+		remaining.charCodeAt(safeLimit - 1) === 62 &&
+		remaining.charCodeAt(safeLimit) === 60
+			? safeLimit
+			: (() => {
+					const idx = remaining.slice(0, safeLimit).lastIndexOf("><");
+					return idx !== -1 ? idx + 1 : -1;
+				})();
+	if (tagBoundary > minAccept) return tagBoundary;
+
+	const nlPos = rfindOutsideHtmlTag(remaining, safeLimit, "\n");
+	if (nlPos > minAccept) return nlPos + 1;
+
+	const spPos = rfindOutsideHtmlTag(remaining, safeLimit, " ");
+	if (spPos > minAccept) return spPos + 1;
+
+	let hardCut = budgetIdx;
+	const unclosed = openTagStartBefore(remaining, hardCut);
+	if (unclosed !== -1) hardCut = unclosed;
+	const amp = remaining.lastIndexOf("&", Math.max(0, hardCut - 1));
+	if (amp !== -1 && hardCut - amp <= 10) {
+		const semi = remaining.indexOf(";", amp);
+		if (semi === -1 || semi >= hardCut) hardCut = amp;
+	}
+	if (hardCut <= 0) {
+		if (remaining.startsWith("<")) {
+			const close = remaining.indexOf(">");
+			if (close !== -1) return close + 1;
+		}
+		return Math.max(budgetIdx, firstCodePointEnd(remaining));
+	}
+	return adjustSurrogateLimit(remaining, hardCut);
+}
+
+function splitTelegramHtmlFallback(html: string, maxLen: number): string[] {
+	if (!html) return [];
+	if (html.length <= maxLen) return [repairHtmlFallback(html)];
+	const chunks: string[] = [];
+	let remaining = html.trim();
+	let openStack: string[] = [];
+	const minCut = maxLen >= 100 ? 50 : 1;
+	const backoff = maxLen >= 100 ? 50 : 1;
+
+	while (remaining.length > 0) {
+		const prefix = openStack.join("");
+		if (prefix.length + remaining.length <= maxLen) {
+			chunks.push(repairHtmlFallback(prefix + remaining));
+			break;
+		}
+		const estSuffix = openStack.reduce((sum, t) => sum + extractOpenTagName(t).length + 3, 0);
+		const effMin = prefix.length + estSuffix + minCut > maxLen ? 1 : minCut;
+		const avail = Math.max(effMin, maxLen - prefix.length - estSuffix);
+		let cut = findHtmlCutPoint(remaining, avail);
+		let { suffix, stack: newStack } = computeSplitSuffix(remaining.slice(0, cut), openStack);
+		let lastCut = cut;
+
+		while (prefix.length + cut + suffix.length > maxLen && cut > effMin) {
+			const excess = prefix.length + cut + suffix.length - maxLen;
+			let cand = Math.max(effMin, cut - excess);
+			cut = findHtmlCutPoint(remaining, cand);
+			if (cut >= lastCut) {
+				cand = Math.max(effMin, cand - backoff);
+				let fb = adjustSurrogateLimit(remaining, cand);
+				const openFb = openTagStartBefore(remaining, fb);
+				if (openFb > 0) fb = openFb;
+				else if (openFb === 0) break;
+				cut = Math.min(cut, fb);
+				if (cut >= lastCut) {
+					const forced = Math.max(firstCodePointEnd(remaining), lastCut - backoff);
+					let forcedIdx = adjustSurrogateLimit(remaining, forced);
+					const openForced = openTagStartBefore(remaining, forcedIdx);
+					if (openForced > 0) forcedIdx = openForced;
+					else if (openForced === 0) break;
+					cut = forcedIdx;
+					if (cut >= lastCut) break;
+				}
+			}
+			cut = Math.max(firstCodePointEnd(remaining), cut);
+			lastCut = cut;
+			const next = computeSplitSuffix(remaining.slice(0, cut), openStack);
+			suffix = next.suffix;
+			newStack = next.stack;
+		}
+
+		const safeCut = Math.max(firstCodePointEnd(remaining), adjustSurrogateLimit(remaining, cut));
+		const finalSlice = remaining.slice(0, safeCut);
+		if (safeCut !== cut) {
+			const next = computeSplitSuffix(finalSlice, openStack);
+			suffix = next.suffix;
+			newStack = next.stack;
+		}
+		const insidePre = newStack.some((t) => extractOpenTagName(t).toLowerCase() === "pre");
+		remaining = insidePre ? remaining.slice(safeCut) : remaining.slice(safeCut).trimStart();
+		openStack = newStack;
+		chunks.push(repairHtmlFallback(prefix + finalSlice + suffix));
+	}
+	return chunks;
+}
+
 export function splitTelegramHtmlNative(html: string, maxLen: number): string[] {
-	return callFlaggedScratch(
-		"fast_split_telegram_html",
-		html,
-		Math.max(1, Math.floor(maxLen)),
-		(r) => readScratchJson<string[]>(r, []),
-		html ? [html] : [],
-	);
+	const limit = Math.max(1, Math.floor(maxLen));
+	const ffi = loadUnifiedFfi();
+	if (ffi && typeof ffi.symbols.fast_split_telegram_html === "function") {
+		try {
+			const { ptrVal, len, buf } = encodeArgSafe(html);
+			sharedOutLenBuf[0] = 0n;
+			const resPtr = ffi.symbols.fast_split_telegram_html(ptrVal, len, limit, sharedOutLenPtr);
+			keepAlive(buf, sharedOutLenBuf);
+			const parsed = readScratchJson<string[] | null>(resPtr, null);
+			if (parsed !== null) return parsed;
+		} catch {}
+	}
+	return splitTelegramHtmlFallback(html, limit);
 }
 
 export function splitMessageNative(text: string): string[] {
-	return callUnaryScratch(
-		"fast_split_message",
-		text,
-		(r) => readScratchJson<string[]>(r, []),
-		text ? [text] : [],
-	);
+	const ffi = loadUnifiedFfi();
+	if (ffi && typeof ffi.symbols.fast_split_message === "function") {
+		try {
+			const { ptrVal, len, buf } = encodeArgSafe(text);
+			sharedOutLenBuf[0] = 0n;
+			const resPtr = ffi.symbols.fast_split_message(ptrVal, len, sharedOutLenPtr);
+			keepAlive(buf, sharedOutLenBuf);
+			const parsed = readScratchJson<string[] | null>(resPtr, null);
+			if (parsed !== null) return parsed;
+		} catch {}
+	}
+	return text ? splitMessageFallbackCore(text) : [];
 }
 
 export function sanitizeMarkdownLinksNative(markdown: string): string {
@@ -1023,15 +1658,255 @@ export function stripMarkdownLinkUrlsNative(markdown: string): string {
 	return out;
 }
 
+const NON_IMAGE_EXTENSIONS_SET = new Set([
+	"html", "htm", "php", "jsp", "asp", "aspx", "pdf", "mp4", "mov", "avi", "mkv", "webm", "mp3",
+	"wav", "ogg", "flac", "m4a", "zip", "tar", "gz", "7z", "rar", "bz2", "xz", "exe", "dmg", "pkg",
+	"deb", "rpm", "apk", "iso", "json", "xml", "txt", "csv", "tsv", "doc", "docx", "xls", "xlsx",
+	"ppt", "pptx",
+]);
+const IMAGE_EXTENSIONS_SET = new Set(["jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "ico"]);
+const DANGEROUS_SCHEME_RE = /^(?:javascript|file|data|vbscript|about|blob):/i;
+const HAS_SCHEME_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:javascript|file|data|vbscript|about|blob|mailto|tel):)/i;
+const BARE_DOMAIN_RE = /^(?:www\.|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:\/.*)?$/i;
+const LOCALHOST_BARE_RE = /^(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/.*)?$/i;
+const STRICT_TG_BUTTON_URI_RE =
+	/^tg:\/\/(?:resolve\?domain=[a-z0-9_]{3,}(?:&[a-z0-9_]+=[a-z0-9_.-]+)*|join\?invite=[a-z0-9_-]+|addstickers\?set=[a-z0-9_]+|openmessage\?user_id=\d+&message_id=\d+)$/i;
+const TLD_FALLBACK_RE = /^(?:[a-z]{2,}|xn--[a-z0-9-]+)$/i;
+const HOST_LABEL_FALLBACK_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const IPV4_CANDIDATE_FALLBACK_RE = /^\d+(?:\.\d+){3}$/;
+const INVISIBLE_URL_UNICODE_RE = /[\u200B\u200D-\u200F\u202A-\u202E\u2060\uFEFF]/g;
+const FORBIDDEN_BTN_CHARS_RE = /[<>{}[\]]/;
+const BUTTON_URL_MAX_LEN = 2048;
+
+function decodeHtmlEntitiesLoopFallback(input: string): string {
+	let prev = input;
+	for (let pass = 0; pass < 3; pass++) {
+		if (!prev.includes("&")) break;
+		const next = prev
+			.replace(/&amp;/gi, "&")
+			.replace(/&quot;/gi, '"')
+			.replace(/&apos;/gi, "'")
+			.replace(/&lt;/gi, "<")
+			.replace(/&gt;/gi, ">")
+			.replace(/&#(x[0-9a-f]{1,6}|[0-9]{1,7});/gi, (full, body: string) => {
+				const isHex = body.charCodeAt(0) === 120 || body.charCodeAt(0) === 88;
+				const code = Number.parseInt(isHex ? body.slice(1) : body, isHex ? 16 : 10);
+				if (code >= 1 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)) {
+					return String.fromCodePoint(code);
+				}
+				return full;
+			});
+		if (next === prev) break;
+		prev = next;
+	}
+	return prev;
+}
+
+function hasControlCharFallback(s: string): boolean {
+	for (let i = 0; i < s.length; i++) {
+		const c = s.charCodeAt(i);
+		if (c <= 0x1f || c === 0x7f) return true;
+	}
+	return false;
+}
+
+function isPrivateOrReservedIpv4Fallback(host: string): boolean {
+	const parts = host.split(".");
+	if (parts.length !== 4) return false;
+	const nums: number[] = [];
+	for (const p of parts) {
+		if (!p || (p.length > 1 && p.startsWith("0"))) return true;
+		const n = Number(p);
+		if (!Number.isInteger(n) || n < 0 || n > 255) return true;
+		nums.push(n);
+	}
+	const [a, b] = nums as [number, number, number, number];
+	return (
+		a === 0 ||
+		a === 10 ||
+		a === 127 ||
+		(a === 100 && b >= 64 && b <= 127) ||
+		(a === 169 && b === 254) ||
+		(a === 172 && b >= 16 && b <= 31) ||
+		(a === 192 && b === 168) ||
+		a >= 224
+	);
+}
+
+function isValidPublicHttpHostnameFallback(hostname: string): boolean {
+	const host = hostname.trim().toLowerCase();
+	if (
+		!host ||
+		host === "localhost" ||
+		host.endsWith(".localhost") ||
+		host.endsWith(".local") ||
+		host.endsWith(".internal") ||
+		host.startsWith(".") ||
+		host.endsWith(".") ||
+		host.includes("..") ||
+		!host.includes(".") ||
+		host.includes(":") ||
+		host.startsWith("[") ||
+		host.endsWith("]")
+	) {
+		return false;
+	}
+	if (IPV4_CANDIDATE_FALLBACK_RE.test(host)) {
+		return !isPrivateOrReservedIpv4Fallback(host);
+	}
+	const labels = host.split(".");
+	const tld = labels.pop() ?? "";
+	if (!TLD_FALLBACK_RE.test(tld)) return false;
+	return labels.every((l) => HOST_LABEL_FALLBACK_RE.test(l));
+}
+
+function isLikelyImageUrlFallback(url: string): boolean {
+	const trimmed = (url || "").trim();
+	if (!trimmed || trimmed.startsWith("//")) return false;
+	if (trimmed.startsWith("/")) {
+		const path = trimmed.split(/[?#]/, 1)[0] ?? trimmed;
+		const dot = path.lastIndexOf(".");
+		if (dot === -1) return false;
+		const ext = path.slice(dot + 1).toLowerCase();
+		return !NON_IMAGE_EXTENSIONS_SET.has(ext) && IMAGE_EXTENSIONS_SET.has(ext);
+	}
+	if (!/^https?:\/\//i.test(trimmed)) return false;
+	try {
+		const parsed = new URL(trimmed);
+		if (!isValidPublicHttpHostnameFallback(parsed.hostname)) return false;
+		const pathname = parsed.pathname.toLowerCase();
+		const dot = pathname.lastIndexOf(".");
+		if (dot !== -1 && NON_IMAGE_EXTENSIONS_SET.has(pathname.slice(dot + 1))) return false;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function sanitizeUrlFallback(rawUrl: string): string | null {
+	const trimmed = decodeHtmlEntitiesLoopFallback(rawUrl)
+		.replace(INVISIBLE_URL_UNICODE_RE, "")
+		.trim();
+	if (!trimmed || DANGEROUS_SCHEME_RE.test(trimmed)) return null;
+	const candidate = HAS_SCHEME_RE.test(trimmed)
+		? trimmed
+		: BARE_DOMAIN_RE.test(trimmed) || LOCALHOST_BARE_RE.test(trimmed)
+			? `https://${trimmed}`
+			: "";
+	if (!candidate) return null;
+	if (/^(?:tg|ton):\/\//i.test(candidate)) {
+		if (
+			hasControlCharFallback(candidate) ||
+			FORBIDDEN_BTN_CHARS_RE.test(candidate) ||
+			candidate.includes('"') ||
+			/\s/.test(candidate)
+		) {
+			return null;
+		}
+		return candidate;
+	}
+	if (!/^https?:\/\//i.test(candidate)) return null;
+	try {
+		const parsed = new URL(candidate);
+		if (!parsed.hostname || (!parsed.hostname.includes(".") && parsed.hostname !== "localhost")) {
+			return null;
+		}
+		const href = parsed.href;
+		if (
+			parsed.pathname === "/" &&
+			!parsed.search &&
+			!parsed.hash &&
+			!candidate.endsWith("/") &&
+			href.endsWith("/")
+		) {
+			return href.slice(0, -1);
+		}
+		return href;
+	} catch {
+		return null;
+	}
+}
+
+function sanitizeButtonUrlFallback(rawUrl: string): string | null {
+	const unescaped = decodeHtmlEntitiesLoopFallback(rawUrl)
+		.replace(INVISIBLE_URL_UNICODE_RE, "")
+		.trim();
+	if (!unescaped || unescaped.length > BUTTON_URL_MAX_LEN) return null;
+	if (hasControlCharFallback(unescaped) || FORBIDDEN_BTN_CHARS_RE.test(unescaped)) return null;
+	if (/^ton:\/\//i.test(unescaped)) return null;
+	if (/^tg:\/\//i.test(unescaped)) {
+		return STRICT_TG_BUTTON_URI_RE.test(unescaped) ? unescaped : null;
+	}
+	const normalized = sanitizeUrlFallback(unescaped);
+	if (!normalized || normalized.length > BUTTON_URL_MAX_LEN || !/^https?:\/\//i.test(normalized)) {
+		return null;
+	}
+	try {
+		const parsed = new URL(normalized);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+		if (parsed.username || parsed.password || parsed.port === "0") return null;
+		if (!isValidPublicHttpHostnameFallback(parsed.hostname)) return null;
+		const canonical = parsed.href;
+		if (
+			canonical.length > BUTTON_URL_MAX_LEN ||
+			hasControlCharFallback(canonical) ||
+			FORBIDDEN_BTN_CHARS_RE.test(canonical) ||
+			/\s/.test(canonical)
+		) {
+			return null;
+		}
+		return canonical;
+	} catch {
+		return null;
+	}
+}
+
 export function sanitizeNativeCopyButtonsNative(text: string): string {
 	if (!text || !text.includes("<") || (!text.includes("<tg-button") && !HAS_TG_BTN_CI_RE.test(text))) {
 		return text || "";
 	}
-	return callFormatterUnaryString("fast_sanitize_native_copy_buttons", text);
+	const ffi = loadUnifiedFfi();
+	const fn = ffi?.symbols?.fast_sanitize_native_copy_buttons;
+	if (typeof fn === "function") {
+		try {
+			const { ptrVal, len, buf } = encodeArgSafe(text);
+			sharedOutLenBuf[0] = 0n;
+			const resPtr = fn(ptrVal, len, sharedOutLenPtr);
+			keepAlive(buf, sharedOutLenBuf);
+			return readScratchStringOrUnchanged(resPtr, text);
+		} catch {}
+	}
+	const cleaned = text
+		.replace(/<tg-button((?:\s[^>]*)?)>([\s\S]*?)<\/tg-button>/gi, (_, rawAttrs: string, label: string) => {
+			const attrs = rawAttrs.replace(/(^|\s)copy_text(?=\s*=)/gi, "$1text");
+			const copyMatch = /(?:^|\s)text\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+			if (copyMatch) {
+				const val = decodeHtmlEntitiesLoopFallback(copyMatch[1] ?? copyMatch[2] ?? copyMatch[3] ?? "").trim();
+				if (!val || [...val].length > 256) return "";
+			}
+			const cbMatch = /(?:^|\s)(?:data|callback_data)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+			if (cbMatch) {
+				const cb = decodeHtmlEntitiesLoopFallback(cbMatch[1] ?? cbMatch[2] ?? cbMatch[3] ?? "").trim();
+				if (!cb || Buffer.byteLength(cb, "utf-8") > 64) return "";
+			}
+			return `<tg-button${attrs}>${label}</tg-button>`;
+		})
+		.replace(/<tg-button-row\b[^>]*>\s*<\/tg-button-row>/gi, "");
+	return enforceMaxButtonsPerRowFallback(cleaned);
 }
 
 export function sanitizeButtonUrlNative(rawUrl: string): string | null {
-	return callUnaryScratch("fast_sanitize_button_url", rawUrl, readScratchOptionalString, null);
+	const ffi = loadUnifiedFfi();
+	if (ffi && typeof ffi.symbols.fast_sanitize_button_url === "function") {
+		try {
+			const { ptrVal, len, buf } = encodeArgSafe(rawUrl);
+			sharedOutLenBuf[0] = 0n;
+			const resPtr = ffi.symbols.fast_sanitize_button_url(ptrVal, len, sharedOutLenPtr);
+			keepAlive(buf, sharedOutLenBuf);
+			return readScratchOptionalString(resPtr);
+		} catch {}
+	}
+	return sanitizeButtonUrlFallback(rawUrl);
 }
 
 export function detectCodeLanguageNative(
@@ -1118,19 +1993,44 @@ export function stripSpeakerPrefixesNative(text: string): string {
 }
 
 export function isValidPublicHttpHostnameNative(hostname: string): boolean {
-	return callBoolFfi("fast_is_valid_public_http_hostname", hostname);
+	if (!hostname) return false;
+	const ffi = loadUnifiedFfi();
+	if (ffi && typeof ffi.symbols.fast_is_valid_public_http_hostname === "function") {
+		try {
+			const { ptrVal, len, buf } = encodeArgSafe(hostname);
+			const res = ffi.symbols.fast_is_valid_public_http_hostname(ptrVal, len) !== 0;
+			keepAlive(buf);
+			return res;
+		} catch {}
+	}
+	return isValidPublicHttpHostnameFallback(hostname);
 }
 
 export function isLikelyImageUrlNative(url: string): boolean {
-	if (callBoolFfi("fast_is_likely_image_url", url)) return true;
-	return (
-		!isNativeFfiAvailable() &&
-		/\.(?:jpe?g|png|webp|gif|bmp|svg|ico)(?:[?#].*)?$/i.test((url || "").trim())
-	);
+	const ffi = loadUnifiedFfi();
+	if (ffi && typeof ffi.symbols.fast_is_likely_image_url === "function") {
+		try {
+			const { ptrVal, len, buf } = encodeArgSafe(url);
+			const res = ffi.symbols.fast_is_likely_image_url(ptrVal, len) !== 0;
+			keepAlive(buf);
+			return res;
+		} catch {}
+	}
+	return isLikelyImageUrlFallback(url);
 }
 
 export function sanitizeUrlNative(rawUrl: string): string | null {
-	return callUnaryScratch("fast_sanitize_url", rawUrl, readScratchOptionalString, null);
+	const ffi = loadUnifiedFfi();
+	if (ffi && typeof ffi.symbols.fast_sanitize_url === "function") {
+		try {
+			const { ptrVal, len, buf } = encodeArgSafe(rawUrl);
+			sharedOutLenBuf[0] = 0n;
+			const resPtr = ffi.symbols.fast_sanitize_url(ptrVal, len, sharedOutLenPtr);
+			keepAlive(buf, sharedOutLenBuf);
+			return readScratchOptionalString(resPtr);
+		} catch {}
+	}
+	return sanitizeUrlFallback(rawUrl);
 }
 
 export function stripRichButtonsNative(markdown: string): string {
@@ -1698,6 +2598,21 @@ export function sanitizeUnclosedRichTagsNative(markdown: string): string {
 	return callFormatterUnaryString("fast_sanitize_unclosed_rich_tags", markdown);
 }
 
+function enforceMaxButtonsPerRowFallback(markdown: string): string {
+	return markdown.replace(
+		/<tg-button-row\b[^>]*>([\s\S]*?)<\/tg-button-row>/gi,
+		(full, inner: string) => {
+			const btns = inner.match(/<tg-button\b[^>]*>[\s\S]*?<\/tg-button>/gi);
+			if (!btns || btns.length <= 8) return full;
+			const rows: string[] = [];
+			for (let i = 0; i < btns.length; i += 8) {
+				rows.push(`<tg-button-row>${btns.slice(i, i + 8).join("")}</tg-button-row>`);
+			}
+			return rows.join("\n");
+		},
+	);
+}
+
 export function enforceMaxButtonsPerRowNative(markdown: string): string {
 	if (
 		!markdown ||
@@ -1706,7 +2621,18 @@ export function enforceMaxButtonsPerRowNative(markdown: string): string {
 	) {
 		return markdown || "";
 	}
-	return callFormatterUnaryString("fast_enforce_max_buttons_per_row", markdown);
+	const ffi = loadUnifiedFfi();
+	const fn = ffi?.symbols?.fast_enforce_max_buttons_per_row;
+	if (typeof fn === "function") {
+		try {
+			const { ptrVal, len, buf } = encodeArgSafe(markdown);
+			sharedOutLenBuf[0] = 0n;
+			const resPtr = fn(ptrVal, len, sharedOutLenPtr);
+			keepAlive(buf, sharedOutLenBuf);
+			return readScratchStringOrUnchanged(resPtr, markdown);
+		} catch {}
+	}
+	return enforceMaxButtonsPerRowFallback(markdown);
 }
 
 export function sanitizeUserEnvelopeNative(text: string): string {
@@ -1734,12 +2660,202 @@ export interface ParsedTelegramQuote {
 	external_message_id?: number | null;
 }
 
+const QUOTE_MAX_RICH_DEPTH = 128;
+
+function isQuoteRecord(v: unknown): v is Record<string, unknown> {
+	return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function renderQuoteRichTextFallback(node: unknown, depth = 0): string {
+	if (depth >= QUOTE_MAX_RICH_DEPTH || node === null || node === undefined) return "";
+	if (typeof node === "string") return node;
+	if (Array.isArray(node)) {
+		return node.map((item) => renderQuoteRichTextFallback(item, depth + 1)).join("");
+	}
+	if (!isQuoteRecord(node)) return "";
+	const inner = renderQuoteRichTextFallback(node.text, depth + 1);
+	const type = typeof node.type === "string" ? node.type.toLowerCase() : "";
+	switch (type) {
+		case "bold":
+			return `**${inner}**`;
+		case "italic":
+			return `*${inner}*`;
+		case "underline":
+			return `__${inner}__`;
+		case "strikethrough":
+			return `~~${inner}~~`;
+		case "spoiler":
+			return `||${inner}||`;
+		case "code":
+			return `\`${inner}\``;
+		case "pre":
+			return node.language
+				? `\`\`\`${String(node.language)}\n${inner}\n\`\`\``
+				: `\`\`\`\n${inner}\n\`\`\``;
+		case "url":
+		case "text_link":
+			return node.url ? `[${inner}](${String(node.url)})` : inner;
+		case "marked":
+			return `==${inner}==`;
+		case "mathematical_expression":
+		case "math": {
+			const expr =
+				typeof node.expression === "string" && node.expression ? node.expression : inner;
+			return `$${expr}$`;
+		}
+		case "superscript":
+			return `^(${inner})`;
+		case "subscript":
+			return `~(${inner})`;
+		default:
+			if (inner) return inner;
+			if (typeof node.value === "string") return node.value;
+			if (typeof node.body === "string") return node.body;
+			return "";
+	}
+}
+
+function applyQuoteEntitiesFallback(text: string, entities: readonly unknown[]): string {
+	if (!text || entities.length === 0) return text;
+	const valid = entities
+		.filter((e): e is Record<string, unknown> => isQuoteRecord(e) && typeof e.type === "string" && typeof e.offset === "number" && typeof e.length === "number")
+		.sort((a, b) => (a.offset as number) - (b.offset as number) || (b.length as number) - (a.length as number));
+	let out = "";
+	let last = 0;
+	for (const e of valid) {
+		const offset = Math.trunc(e.offset as number);
+		const length = Math.trunc(e.length as number);
+		if (offset < last) continue;
+		if (offset > last) out += text.slice(last, offset);
+		const end = offset + length;
+		const span = text.slice(offset, end);
+		switch (e.type) {
+			case "bold":
+				out += `**${span}**`;
+				break;
+			case "italic":
+				out += `*${span}*`;
+				break;
+			case "code":
+				out += `\`${span}\``;
+				break;
+			case "pre":
+				out += e.language ? `\`\`\`${String(e.language)}\n${span}\n\`\`\`` : `\`\`\`\n${span}\n\`\`\``;
+				break;
+			case "underline":
+				out += `__${span}__`;
+				break;
+			case "strikethrough":
+				out += `~~${span}~~`;
+				break;
+			case "spoiler":
+				out += `||${span}||`;
+				break;
+			case "text_link":
+				out += e.url ? `[${span}](${String(e.url)})` : span;
+				break;
+			default:
+				out += span;
+				break;
+		}
+		last = end;
+	}
+	if (last < text.length) out += text.slice(last);
+	return out;
+}
+
+function formatQuoteOriginFallback(ext: Record<string, unknown>): string {
+	const origin = isQuoteRecord(ext.origin) ? ext.origin : undefined;
+	const sender = origin && isQuoteRecord(origin.sender_user) ? origin.sender_user : undefined;
+	if (sender) {
+		const name = [sender.first_name, sender.last_name]
+			.filter((x): x is string => Boolean(x))
+			.join(" ");
+		const uname = sender.username ? String(sender.username) : "";
+		const label = name || uname || "User";
+		return uname ? `User ${label} (@${uname})` : `User ${label}`;
+	}
+	if (origin?.sender_user_name) return `User ${String(origin.sender_user_name)}`;
+	const chat =
+		(origin && isQuoteRecord(origin.chat) ? origin.chat : undefined) ??
+		(isQuoteRecord(ext.chat) ? ext.chat : undefined);
+	if (chat?.title) {
+		const chatType = chat.type ? String(chat.type) : "Chat";
+		return chat.username
+			? `${chatType}: "${String(chat.title)}" (@${String(chat.username)})`
+			: `${chatType}: "${String(chat.title)}"`;
+	}
+	return "External Source";
+}
+
+function extractQuoteFromMessageFallback(message: unknown): ParsedTelegramQuote | null {
+	if (!isQuoteRecord(message)) return null;
+	const ext = message.external_reply;
+	const rawQuote =
+		message.quote ?? (isQuoteRecord(ext) ? ext.quote : undefined);
+	if (!rawQuote && !ext) return null;
+	const isExternal = Boolean(ext);
+	const extObj = isQuoteRecord(ext) ? ext : undefined;
+	const originObj = extObj && isQuoteRecord(extObj.origin) ? extObj.origin : undefined;
+	const externalOrigin = isExternal && extObj ? formatQuoteOriginFallback(extObj) : null;
+	const rawExtMsgId = extObj?.message_id ?? originObj?.message_id;
+	const externalMessageId =
+		typeof rawExtMsgId === "number" && Number.isFinite(rawExtMsgId)
+			? Math.trunc(rawExtMsgId)
+			: null;
+	if (!rawQuote || !isQuoteRecord(rawQuote)) {
+		return isExternal
+			? {
+					text: "",
+					formatted_text: "",
+					is_manual: false,
+					position: null,
+					is_rich_message: false,
+					is_external: true,
+					external_origin: externalOrigin,
+					external_message_id: externalMessageId,
+				}
+			: null;
+	}
+	const plainText = rawQuote.text ? String(rawQuote.text).trim() : "";
+	const richTexts = rawQuote.rich_texts;
+	const isRich = Array.isArray(richTexts) && richTexts.length > 0;
+	let formatted = isRich ? renderQuoteRichTextFallback(richTexts).trim() : "";
+	if (!formatted && plainText) {
+		formatted = Array.isArray(rawQuote.entities)
+			? applyQuoteEntitiesFallback(plainText, rawQuote.entities)
+			: plainText;
+	}
+	if (!formatted) formatted = plainText;
+	const finalText = plainText || formatted.replace(/[*_~`|#]/g, "");
+	if (!finalText && !formatted && !isExternal) return null;
+	return {
+		text: finalText,
+		formatted_text: formatted || finalText,
+		is_manual: typeof rawQuote.is_manual === "boolean" ? rawQuote.is_manual : false,
+		position:
+			typeof rawQuote.position === "number" && Number.isFinite(rawQuote.position)
+				? Math.trunc(rawQuote.position)
+				: null,
+		is_rich_message: isRich,
+		is_external: isExternal,
+		external_origin: externalOrigin,
+		external_message_id: externalMessageId,
+	};
+}
+
 export function extractQuoteFromMessageNative(message: unknown): ParsedTelegramQuote | null {
 	if (!message || typeof message !== "object") return null;
-	return callUnaryScratch(
-		"fast_extract_quote_from_message",
-		JSON.stringify(message),
-		(r) => readScratchJson<ParsedTelegramQuote | null>(r, null),
-		null,
-	);
+	const ffi = loadUnifiedFfi();
+	if (ffi && typeof ffi.symbols.fast_extract_quote_from_message === "function") {
+		try {
+			const { ptrVal, len, buf } = encodeArgSafe(JSON.stringify(message));
+			sharedOutLenBuf[0] = 0n;
+			const resPtr = ffi.symbols.fast_extract_quote_from_message(ptrVal, len, sharedOutLenPtr);
+			keepAlive(buf, sharedOutLenBuf);
+			const parsed = readScratchJson<ParsedTelegramQuote | null>(resPtr, null);
+			if (parsed !== null) return parsed;
+		} catch {}
+	}
+	return extractQuoteFromMessageFallback(message);
 }

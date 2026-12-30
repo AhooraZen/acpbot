@@ -3,6 +3,12 @@
 All notable changes to **acpbot** are documented here.
 Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, ...).
 
+## [Unreleased]
+
+### Changed
+- Brought TypeScript fallback implementations in `src/telegram/utils/formatter/{rich-markdown,code-parser,cards}.ts` and `src/utils/native-core.ts` to 1:1 parity with Rust `libbot_core` (`AiChatBot/crates/bot_core/`), including URL/button validation, `copy_text` `1-256` code-point and `callback_data` `1-64` UTF-8 byte limits, `type="disabled"`, reasoning-tag stripping, byte-level token counting, HTML/markdown repair, splitter, cards, and quote parsing.
+- Expanded `tests/ts-rust-parity.test.ts` (13 tests, 85 expects) covering all parity helpers and Bot API 10.5 edge cases, and documented parity + direct official Telegram Bot API fetch rules in `AGENTS.md`.
+
 ## [1.3.22] - 2026-12-30
 
 ### Fixed
