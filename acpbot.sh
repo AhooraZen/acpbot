@@ -48,26 +48,31 @@ case "${1:-status}" in
       exit 0
     fi
     BUN_BIN="$(command -v bun)"
-    PROXY_ALL="${ALL_PROXY:-socks5://127.0.0.1:2080}"
-    PROXY_HTTP="${HTTP_PROXY:-http://127.0.0.1:2080}"
-    PROXY_HTTPS="${HTTPS_PROXY:-http://127.0.0.1:2080}"
-    PROXY_NONE="${NO_PROXY:-localhost,127.0.0.1,::1}"
+    PROXY_ALL="${ALL_PROXY:-${all_proxy:-}}"
+    PROXY_HTTP="${HTTP_PROXY:-${http_proxy:-}}"
+    PROXY_HTTPS="${HTTPS_PROXY:-${https_proxy:-}}"
+    PROXY_NONE="${NO_PROXY:-${no_proxy:-}}"
     if has_systemd_user; then
       systemctl --user stop "$UNIT" 2>/dev/null || true
       systemctl --user reset-failed "$UNIT" 2>/dev/null || true
+      SYSTEMD_ENV_ARGS=(--setenv="PATH=$PATH")
+      if [[ -n "$PROXY_ALL" ]]; then
+        SYSTEMD_ENV_ARGS+=(--setenv="ALL_PROXY=$PROXY_ALL" --setenv="all_proxy=$PROXY_ALL")
+      fi
+      if [[ -n "$PROXY_HTTP" ]]; then
+        SYSTEMD_ENV_ARGS+=(--setenv="HTTP_PROXY=$PROXY_HTTP" --setenv="http_proxy=$PROXY_HTTP")
+      fi
+      if [[ -n "$PROXY_HTTPS" ]]; then
+        SYSTEMD_ENV_ARGS+=(--setenv="HTTPS_PROXY=$PROXY_HTTPS" --setenv="https_proxy=$PROXY_HTTPS")
+      fi
+      if [[ -n "$PROXY_NONE" ]]; then
+        SYSTEMD_ENV_ARGS+=(--setenv="NO_PROXY=$PROXY_NONE" --setenv="no_proxy=$PROXY_NONE")
+      fi
       systemd-run --user \
         --unit=acpbot \
         --service-type=simple \
         --working-directory="$DIR" \
-        --setenv="PATH=$PATH" \
-        --setenv="ALL_PROXY=$PROXY_ALL" \
-        --setenv="all_proxy=$PROXY_ALL" \
-        --setenv="HTTP_PROXY=$PROXY_HTTP" \
-        --setenv="http_proxy=$PROXY_HTTP" \
-        --setenv="HTTPS_PROXY=$PROXY_HTTPS" \
-        --setenv="https_proxy=$PROXY_HTTPS" \
-        --setenv="NO_PROXY=$PROXY_NONE" \
-        --setenv="no_proxy=$PROXY_NONE" \
+        "${SYSTEMD_ENV_ARGS[@]}" \
         -p "StandardOutput=append:$LOG_FILE" \
         -p "StandardError=append:$LOG_FILE" \
         -p "Restart=on-failure" \
@@ -76,10 +81,18 @@ case "${1:-status}" in
       echo "acpbot started (systemd user unit $UNIT)"
     else
       cd "$DIR"
-      export ALL_PROXY="$PROXY_ALL" all_proxy="$PROXY_ALL" \
-        HTTP_PROXY="$PROXY_HTTP" http_proxy="$PROXY_HTTP" \
-        HTTPS_PROXY="$PROXY_HTTPS" https_proxy="$PROXY_HTTPS" \
-        NO_PROXY="$PROXY_NONE" no_proxy="$PROXY_NONE"
+      if [[ -n "$PROXY_ALL" ]]; then
+        export ALL_PROXY="$PROXY_ALL" all_proxy="$PROXY_ALL"
+      fi
+      if [[ -n "$PROXY_HTTP" ]]; then
+        export HTTP_PROXY="$PROXY_HTTP" http_proxy="$PROXY_HTTP"
+      fi
+      if [[ -n "$PROXY_HTTPS" ]]; then
+        export HTTPS_PROXY="$PROXY_HTTPS" https_proxy="$PROXY_HTTPS"
+      fi
+      if [[ -n "$PROXY_NONE" ]]; then
+        export NO_PROXY="$PROXY_NONE" no_proxy="$PROXY_NONE"
+      fi
       setsid "$BUN_BIN" run src/index.ts >> "$LOG_FILE" 2>&1 < /dev/null &
       echo $! > "$PID_FILE"
       echo "acpbot started (PID $!)"
