@@ -1402,7 +1402,7 @@ function sanitizeMarkdownLinksFallback(markdown: string): string {
 				if (typeVal === "callback_data" || (!typeVal && callbackData !== null)) {
 					const cleanCb = decodeHtmlEntitiesLoop(callbackData ?? "").trim();
 					if (!cleanCb || utf8ByteLength(cleanCb) > 64) return demoteTgButtonToDisabled(attrs);
-					return `<tg-button type="callback_data" data="${escapeHtmlAttrFallback(cleanCb)}"${buildCanonicalStyleAndEmoji(attrs, false)}>`;
+					return `<tg-button type="callback_data" data="${escapeHtmlAttrFallback(cleanCb)}"${buildCanonicalStyleAndEmoji(attrs, true)}>`;
 				}
 				if (typeVal === "copy_text" || (!typeVal && copyText !== null)) {
 					const cleanCopy = decodeHtmlEntitiesLoop(copyText ?? "").trim();
@@ -1414,7 +1414,7 @@ function sanitizeMarkdownLinksFallback(markdown: string): string {
 				if (rawUrl !== null) {
 					const safe = sanitizeButtonUrlFallback(rawUrl);
 					if (!safe) return demoteTgButtonToDisabled(attrs);
-					return `<tg-button type="url" url="${escapeHtmlAttrFallback(safe)}"${buildCanonicalStyleAndEmoji(attrs, true)}>`;
+					return `<tg-button type="url" url="${escapeHtmlAttrFallback(safe)}"${buildCanonicalStyleAndEmoji(attrs, false)}>`;
 				}
 				return demoteTgButtonToDisabled(attrs);
 			})
@@ -1469,7 +1469,11 @@ function stripMarkdownLinkUrlsFallback(markdown: string): string {
 				readTagAttr(attrs, "href") !== null ||
 				readTagAttr(attrs, "link") !== null;
 			if (hasUrlAttr || typeVal === "url") return demoteTgButtonToDisabled(attrs);
-			if ((readTagAttr(attrs, "style") ?? "").toLowerCase() === "link") {
+			const isCallback =
+				typeVal === "callback_data" ||
+				(typeVal === "" &&
+					(readTagAttr(attrs, "data") !== null || readTagAttr(attrs, "callback_data") !== null));
+			if (!isCallback && (readTagAttr(attrs, "style") ?? "").toLowerCase() === "link") {
 				return `<tg-button${rewriteTagAttr(attrs, "style", null)}>`;
 			}
 			return `<tg-button${attrs}>`;

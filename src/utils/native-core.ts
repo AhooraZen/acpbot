@@ -2072,21 +2072,27 @@ export function formatAsExpandableQuoteNative(html: string): string {
 }
 
 export function formatConditionalExpandableQuoteNative(html: string, minLength: number): string {
-	if (!html) return "";
+	const trimmed = (html || "").trim();
+	if (!trimmed) return "";
 	const min = Math.max(0, Math.floor(minLength));
-	if (html.length < min) return html;
 	const ffi = loadUnifiedFfi();
 	const fn = ffi?.symbols?.fast_format_conditional_expandable_quote;
 	if (typeof fn === "function") {
 		try {
-			const { ptrVal, len, buf } = encodeArgSafe(html);
+			const { ptrVal, len, buf } = encodeArgSafe(trimmed);
 			sharedOutLenBuf[0] = 0n;
 			const resPtr = fn(ptrVal, len, min, sharedOutLenPtr);
 			keepAlive(buf, sharedOutLenBuf);
-			return readScratchStringOrUnchanged(resPtr, html);
+			return readScratchStringOrUnchanged(resPtr, trimmed);
 		} catch {}
 	}
-	return `<blockquote expandable>${html}</blockquote>`;
+	if (trimmed.startsWith("<blockquote expandable>") && trimmed.endsWith("</blockquote>")) {
+		return trimmed;
+	}
+	const textContent = trimmed.replace(/<[^>]*>/g, "").trim();
+	const lineCount = textContent.split("\n").length - 1;
+	if ([...textContent].length < min && lineCount < 3) return trimmed;
+	return `<blockquote expandable>${trimmed}</blockquote>`;
 }
 
 export function preserveRichMarkdownLineBreaksNative(markdown: string): string {
