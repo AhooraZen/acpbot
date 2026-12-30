@@ -55,7 +55,7 @@ Telegram frontend for Google Antigravity CLI (`agy acp --stdio`) over ACP (Agent
 | `TELEGRAM_BOT_TOKEN` | Yes | None | Bot token from `@BotFather`. |
 | `ALLOWED_USER_IDS` | Yes | None | Comma-separated numeric Telegram user IDs allowed to use the bot. |
 | `TELEGRAM_API_ROOT` | No | `https://api.telegram.org` | Telegram Bot API base URL (change if you run a local Bot API server). |
-| `DEFAULT_CWD` | No | `/home/ahoura/Projects` | Initial workspace directory for new chats; must already exist. |
+| `DEFAULT_CWD` | No | `~/Projects` (or `~`) | Initial workspace directory for new chats; falls back to home directory if `~/Projects` does not exist. |
 | `AGY_BIN` | No | `agy` | Path or binary name for the Antigravity CLI. |
 | `AGY_AUTH_BIN` | No | `agy-auth` | Path or binary name for optional `@fikrilal/agy-auth` CLI used by `/account`. |
 | `ACP_SKIP_PERMISSIONS` | No | `false` | Skip interactive permission prompts when set to `true`. |
