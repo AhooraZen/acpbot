@@ -29,7 +29,11 @@ import {
 } from "../telegram/utils/formatter/cards";
 import { escapeHtml } from "../telegram/utils/formatter/sanitizer";
 import { enhanceReplyToRichMarkdown } from "../telegram/utils/rich-auto";
-import { editRichMessage, sendRichMessage } from "../telegram/utils/rich-dispatch";
+import {
+	editRichMessage,
+	getChatRateLimitRemainingMs,
+	sendRichMessage,
+} from "../telegram/utils/rich-dispatch";
 import { ChatActionHeartbeat } from "../telegram/utils/typing";
 import { cleanErrorMessage } from "../utils/secret-redactor";
 import { buildPromptFromMessages } from "./media";
@@ -919,6 +923,7 @@ async function executeTurn(
 				isFa,
 				noCollapse: true,
 				allowedRoots,
+				skipIfRateLimited: true,
 			}).catch(() => undefined);
 			if (edited && typeof edited === "object" && "message_id" in edited && typeof edited.message_id === "number") {
 				flushedMsgId = edited.message_id;
@@ -1083,6 +1088,17 @@ async function executeTurn(
 				}
 				return;
 			}
+			const rlRemaining = getChatRateLimitRemainingMs(chatId);
+			if (rlRemaining > 0) {
+				if (!groupStatusTimer) {
+					groupStatusTimer = setTimeout(() => {
+						groupStatusTimer = null;
+						maybeUpdateGroupStatus();
+					}, rlRemaining + 250);
+					groupStatusTimer.unref?.();
+				}
+				return;
+			}
 			const now = Date.now();
 			const elapsed = now - lastGroupEditAt;
 			if (elapsed < GROUP_STATUS_THROTTLE_MS) {
@@ -1116,6 +1132,7 @@ async function executeTurn(
 				threadId,
 				isFa,
 				noCollapse: true,
+				skipIfRateLimited: true,
 			})
 				.then((edited) => {
 					if (
@@ -1423,6 +1440,7 @@ async function executeTurn(
 					isFa,
 					noCollapse: true,
 					allowedRoots,
+					retryOnRateLimit: true,
 				}).catch(() => undefined);
 				if (edited && typeof edited === "object" && "message_id" in edited && typeof edited.message_id === "number") {
 					flushedMsgId = edited.message_id;
@@ -1439,6 +1457,7 @@ async function executeTurn(
 				isFa,
 				noCollapse: true,
 				allowedRoots,
+				retryOnRateLimit: true,
 			}).catch(() => {});
 			return;
 		}
@@ -1540,6 +1559,7 @@ async function executeTurn(
 			isFa,
 			noCollapse: hasAuthorStructure ? true : undefined,
 			allowedRoots,
+			retryOnRateLimit: true,
 		});
 	} catch (err) {
 		turnFinished = true;
@@ -1571,6 +1591,7 @@ async function executeTurn(
 			threadId,
 			replyMsgId: flushedMsgId ?? msg.message_id,
 			noCollapse: true,
+			retryOnRateLimit: true,
 		}).catch(() => {});
 	} finally {
 		clearFlushTimers();

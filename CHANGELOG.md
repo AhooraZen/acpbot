@@ -5,6 +5,13 @@ Versioning starts at `1.3.0` and bumps patch on each commit (`1.3.1`, `1.3.2`, .
 
 ## [Unreleased]
 
+### Fixed
+- **Telegram `429 retry_after` handling for Rich Messages & group status cooldown**:
+  - Tracked per-chat rate-limit cooldowns in `src/telegram/utils/rich-dispatch.ts` (`parseRetryAfterMs`, `isRateLimitError`, `recordChatRateLimit`, `getChatRateLimitRemainingMs`, `clearChatRateLimit`) whenever `sendRichMessage` or `editRichMessage` receives HTTP `429`.
+  - Added opt-in `retryOnRateLimit` (waits out `retry_after` with a short buffer and retries without falling back to `sendMessage`, preserving the default immediate-throw invariant) and `skipIfRateLimited` for ephemeral status edits.
+  - Updated `src/handlers/turn.ts` so `maybeUpdateGroupStatus` and `flushOrEditPartial` skip/reschedule edits during active chat cooldowns, while final turn replies, completion cards, final edits, and error cards opt into `retryOnRateLimit: true`.
+  - Added unit tests in `tests/rich-dispatch-rate-limit.test.ts`.
+
 ### Changed
 - Brought TypeScript fallback implementations in `src/telegram/utils/formatter/{rich-markdown,code-parser,cards}.ts` and `src/utils/native-core.ts` to 1:1 parity with Rust `libbot_core` (`AiChatBot/crates/bot_core/`), including URL/button validation, `copy_text` `1-256` code-point and `callback_data` `1-64` UTF-8 byte limits, `type="disabled"`, reasoning-tag stripping, byte-level token counting, HTML/markdown repair, splitter, cards, and quote parsing.
 - Expanded `tests/ts-rust-parity.test.ts` (13 tests, 85 expects) covering all parity helpers and Bot API 10.5 edge cases, and documented parity + direct official Telegram Bot API fetch rules in `AGENTS.md`.

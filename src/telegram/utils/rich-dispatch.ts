@@ -55,6 +55,72 @@ const NETWORK_ERR_CODES = new Set([
 	"ABORT_ERR",
 ]);
 const RATE_LIMIT_RE = /\b429\b|too many requests|retry_after|retry after/i;
+const RETRY_AFTER_TEXT_RE = /retry[-_ ]?after[:\s]+(\d+(?:\.\d+)?)/i;
+const MAX_RATE_LIMIT_WAIT_MS = 35_000;
+const RATE_LIMIT_BUFFER_MS = 500;
+const MAX_RATE_LIMIT_RETRIES = 2;
+const chatRateLimitUntil = new Map<number, number>();
+
+export function parseRetryAfterMs(err: unknown): number | undefined {
+	if (err && typeof err === "object") {
+		const retryAfter = (err as { parameters?: { retry_after?: unknown } }).parameters?.retry_after;
+		if (typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0) {
+			return Math.ceil(retryAfter * 1000);
+		}
+	}
+	const errMsg = err instanceof Error ? err.message : String(err);
+	const match = errMsg.match(RETRY_AFTER_TEXT_RE);
+	if (match?.[1]) {
+		const secs = Number(match[1]);
+		if (Number.isFinite(secs) && secs > 0) {
+			return Math.ceil(secs * 1000);
+		}
+	}
+	return undefined;
+}
+
+export function isRateLimitError(err: unknown): boolean {
+	if (err && typeof err === "object" && (err as { error_code?: unknown }).error_code === 429) {
+		return true;
+	}
+	if (parseRetryAfterMs(err) !== undefined) {
+		return true;
+	}
+	const errMsg = err instanceof Error ? err.message : String(err);
+	return RATE_LIMIT_RE.test(errMsg);
+}
+
+export function recordChatRateLimit(chatId: number, retryAfterMs: number): void {
+	const clamped = Math.min(Math.max(retryAfterMs, 500), MAX_RATE_LIMIT_WAIT_MS);
+	const nextUntil = Date.now() + clamped;
+	const prevUntil = chatRateLimitUntil.get(chatId) ?? 0;
+	if (nextUntil > prevUntil) {
+		setBounded(chatRateLimitUntil, chatId, nextUntil, 500);
+	}
+}
+
+export function getChatRateLimitRemainingMs(chatId: number): number {
+	const until = chatRateLimitUntil.get(chatId);
+	if (!until) return 0;
+	const remaining = until - Date.now();
+	if (remaining <= 0) {
+		chatRateLimitUntil.delete(chatId);
+		return 0;
+	}
+	return remaining;
+}
+
+export function clearChatRateLimit(chatId: number): void {
+	chatRateLimitUntil.delete(chatId);
+}
+
+async function waitForRateLimitCooldown(chatId: number, extraWaitMs?: number): Promise<void> {
+	const remaining = getChatRateLimitRemainingMs(chatId);
+	const waitMs = Math.min(Math.max(remaining, extraWaitMs ?? 0), MAX_RATE_LIMIT_WAIT_MS);
+	if (waitMs > 0) {
+		await new Promise((r) => setTimeout(r, waitMs));
+	}
+}
 const FORBIDDEN_RE = /\b403\b|blocked|kicked|deactivated|chat_write_forbidden/i;
 const CHAT_NOT_FOUND_RE = /chat not found|peer_id_invalid/i;
 const QUOTE_ERROR_RE = /QUOTE_TEXT_INVALID|QUOTE_POSITION_INVALID|\bquote\b/i;
@@ -492,6 +558,7 @@ export async function sendRichMessage(
 		autoRich?: boolean;
 		strictMediaPreflight?: boolean;
 		skipEntityDetection?: boolean;
+		retryOnRateLimit?: boolean;
 	},
 ): Promise<Message.TextMessage | undefined> {
 	if (!api) return undefined;
@@ -633,7 +700,26 @@ export async function sendRichMessage(
 					...(replyParams ? { reply_parameters: replyParams } : {}),
 					...(validThreadId !== undefined ? { message_thread_id: validThreadId } : {}),
 				};
-				const res = await rawApi.sendRichMessage(payload);
+				if (options?.retryOnRateLimit && getChatRateLimitRemainingMs(chatId) > 0) {
+					await waitForRateLimitCooldown(chatId);
+				}
+				let res: RichMessageResult | undefined;
+				for (let attempt = 0; ; attempt++) {
+					try {
+						res = await rawApi.sendRichMessage(payload);
+						break;
+					} catch (sendErr) {
+						if (!isRateLimitError(sendErr)) {
+							throw sendErr;
+						}
+						const retryAfterMs = (parseRetryAfterMs(sendErr) ?? 1000) + RATE_LIMIT_BUFFER_MS;
+						recordChatRateLimit(chatId, retryAfterMs);
+						if (!options?.retryOnRateLimit || attempt >= MAX_RATE_LIMIT_RETRIES) {
+							throw sendErr;
+						}
+						await waitForRateLimitCooldown(chatId, retryAfterMs);
+					}
+				}
 				if (res?.message_id) {
 					recordSentRichMessageText(chatId, res.message_id, safeRaw);
 					if (richMediaOnly.length > 0) {
@@ -802,9 +888,14 @@ export async function editRichMessage(
 		allowedRoots?: readonly string[];
 		strictMediaPreflight?: boolean;
 		skipEntityDetection?: boolean;
+		retryOnRateLimit?: boolean;
+		skipIfRateLimited?: boolean;
 	},
 ): Promise<Message | boolean | undefined> {
 	if (!api) return undefined;
+	if (options?.skipIfRateLimited && getChatRateLimitRemainingMs(chatId) > 0) {
+		return undefined;
+	}
 	const isFa = options?.isFa ?? false;
 	const { text: cleanRaw, noCollapse: directiveNoCollapse } = extractNoCollapseDirective(
 		redactSensitiveSecrets(rawText),
@@ -903,7 +994,26 @@ export async function editRichMessage(
 					message_id: messageId,
 					rich_message: richMessagePayload,
 				};
-				const res = await rawEditFn(payload);
+				if (options?.retryOnRateLimit && getChatRateLimitRemainingMs(chatId) > 0) {
+					await waitForRateLimitCooldown(chatId);
+				}
+				let res: RichMessageResult | boolean | undefined;
+				for (let attempt = 0; ; attempt++) {
+					try {
+						res = await rawEditFn(payload);
+						break;
+					} catch (editErr) {
+						if (!isRateLimitError(editErr)) {
+							throw editErr;
+						}
+						const retryAfterMs = (parseRetryAfterMs(editErr) ?? 1000) + RATE_LIMIT_BUFFER_MS;
+						recordChatRateLimit(chatId, retryAfterMs);
+						if (!options?.retryOnRateLimit || attempt >= MAX_RATE_LIMIT_RETRIES) {
+							throw editErr;
+						}
+						await waitForRateLimitCooldown(chatId, retryAfterMs);
+					}
+				}
 				if (res) {
 					recordSentRichMessageText(chatId, messageId, safeRaw);
 					if (richMediaOnly.length > 0 && typeof res === "object") {
